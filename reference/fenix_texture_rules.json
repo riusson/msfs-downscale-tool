@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "revision": "fenix-v3-conservative-2",
+  "source_version": "3.0.0.7454",
+  "packages": ["fnx-aircraft-319-321", "fnx-aircraft-320", "fnx-aircraft-a32x-common"],
+  "profiles": {"quality-4k": 4096, "balanced-2k": 2048, "performance-1k": 1024, "performance-512": 512},
+  "protected_family_pattern": "DECAL|TEXT|GLASS|WINDOW|WINDSHIELD|LIGHT|EMISS|BACKLIGHT|READOUT|DISPLAY|REGISTRATION|PANEL|FAN_BLUR|FAP|MISC|DOORS|OWE|GALLEY|LAVATOR|STRIPES",
+  "protected_path_pattern": "(^|/)(materiallibs|html_ui)(/|$)|/effects/|/texture\\.(decals[^/]*|detail)/",
+  "sensitive_material_pattern": "DECAL|TEXT|GLASS|WINDOW|WINDSHIELD|LIGHT|READOUT|DISPLAY|REGISTRATION|ANNUNCIATOR|BACKLIGHT|PARALLAX|WIPER",
+  "allow": [
+    {
+      "category": "cockpit-furnishings",
+      "path_pattern": "/assets/texture\\.vc/",
+      "family_pattern": "^A32X_(CARPET|CEILING|FLOORAREA|LEATHER|SEATSFABRIC|SEATSPLASTIC)$"
+    },
+    {
+      "category": "cabin-surfaces",
+      "path_pattern": "/(assets/texture\\.cabin|part_interior_[^/]+/texture[^/]*|liveries/[^/]+/[^/]+/texture[^/]*)/",
+      "family_pattern": "^(A320_(CABIN_(FLOOR|FNX|JUMPSEAT|SEATS|WALL)|FIRST_CLASS_SEATS|TROLLEYS)|CARPET_FLOOR_DETAIL|LEATHER_DETAIL|METAL_DETAIL|PLASTIC_DETAIL|RUBBER_FLOOR_DETAIL|SEAT_DETAIL)$"
+    },
+    {
+      "category": "exterior-surfaces",
+      "path_pattern": "/(part_exterior_[^/]+/texture[^/]*|liveries/[^/]+/[^/]+/texture[^/]*)/",
+      "family_pattern": "^(A(319|320|321)_(FUSE_[1-4]|CARGO_BAY)|A320_((CFM|IAE)_(COWLING|INTERNALS)|GEAR_(BAY|MAIN|PIPES|TYRES)|SHARKLETS|STABS|TAIL|WINGTIP_FENCE)|A32X_(WING|GPU|HUBCAP))$"
+    }
+  ]
+}
