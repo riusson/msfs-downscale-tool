@@ -1,11 +1,14 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
+#[cfg(target_os = "linux")]
+mod linux;
 mod mapping;
 mod paths;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
+pub(crate) use paths::resolved_root;
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 
 use crate::models::{
@@ -172,7 +175,7 @@ fn read_file(
     path: &str,
     before: &Stamp,
     kind: FileKind,
-    on_chunk: &mut impl FnMut(&str, usize),
+    on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(SourceFile, Vec<u8>)> {
     read_observed(root, path, before, kind, on_chunk, |_| Ok(()))
 }
@@ -182,7 +185,7 @@ fn read_observed(
     path: &str,
     before: &Stamp,
     kind: FileKind,
-    on_chunk: &mut impl FnMut(&str, usize),
+    on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
     inspect: impl FnOnce(&File) -> Result<()>,
 ) -> Result<(SourceFile, Vec<u8>)> {
     let capture = match kind {
@@ -230,12 +233,12 @@ fn read_observed(
         }
         bytes.extend_from_slice(&buf[..n.min(capture - bytes.len())]);
         sha.update(&buf[..n]);
-        on_chunk(path, n);
+        on_chunk(path, n)?;
     }
     if size != before.signature.size {
         return Err(changed(path));
     }
-    if kind == FileKind::Ktx2 {
+    if matches!(kind, FileKind::Ktx2 | FileKind::Sidecar) {
         inspect(file)?;
     }
     check()?;
@@ -279,7 +282,10 @@ struct Package {
 }
 
 impl Package {
-    fn prepare(root: PathBuf, on_chunk: &mut impl FnMut(&str, usize)) -> Result<Self> {
+    fn prepare(
+        root: PathBuf,
+        on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
+    ) -> Result<Self> {
         #[cfg(windows)]
         let directory = windows::directory(&root)
             .map_err(|_| InventoryError::new("cannot open selected package root"))?;
@@ -351,8 +357,8 @@ impl Package {
 
     fn hash_entries(
         &mut self,
-        on_chunk: &mut impl FnMut(&str, usize),
-        mut inspect: impl FnMut(&str, &File) -> Result<()>,
+        on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
+        mut inspect: impl FnMut(&str, FileKind, &File) -> Result<()>,
     ) -> Result<()> {
         for (path, stamp) in &self.stamps {
             if self.inventory.files.contains_key(path) {
@@ -361,7 +367,7 @@ impl Package {
             let kind = kind(path);
             let (mut record, bytes) =
                 read_observed(&self.root, path, stamp, kind, on_chunk, |file| {
-                    inspect(path, file)
+                    inspect(path, kind, file)
                 })?;
             if matches!(kind, FileKind::Ktx2 | FileKind::Dds) {
                 let companion = format!("{path}.json");
@@ -380,7 +386,7 @@ impl Package {
         Ok(())
     }
 
-    fn check_stamps(&self, selected: &Path) -> Result<()> {
+    fn check_stamps(&self, selected: &Path, cancelled: &impl Fn() -> bool) -> Result<()> {
         if fs::canonicalize(selected).ok().as_ref() != Some(&self.root) {
             return Err(InventoryError::new("selected package root changed"));
         }
@@ -397,6 +403,9 @@ impl Package {
             }
         }
         for (path, stamp) in &self.stamps {
+            if cancelled() {
+                return Err(InventoryError::at("build cancelled", path));
+            }
             let current = Stamp::read(&self.root, path)?;
             if current.signature != stamp.signature {
                 return Err(changed(path));
@@ -417,16 +426,59 @@ impl Package {
 }
 
 fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Inventory> {
-    scan_with_inspection(sources, on_chunk, |_, _, _| Ok(()))
+    let mut on_chunk = on_chunk;
+    scan_with_inspection(
+        sources,
+        |path, n| {
+            on_chunk(path, n);
+            Ok(())
+        },
+        |_, _, _, _| Ok(()),
+    )
 }
 
-/// Inspect hashed KTX2 handles before their final signature check. Discard
+/// Inspect hashed KTX2 and sidecar handles before their final signature check. Discard
 /// observations unless the complete inventory passes its final stamp checks.
 pub(crate) fn scan_with_inspection(
     sources: &[PathBuf],
-    mut on_chunk: impl FnMut(&str, usize),
-    mut inspect: impl FnMut(&str, &str, &File) -> Result<()>,
+    on_chunk: impl FnMut(&str, usize) -> Result<()>,
+    inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
 ) -> Result<Inventory> {
+    let scan = scan_guarded(sources, on_chunk, inspect)?;
+    scan.check_stamps(|| false)?;
+    Ok(Inventory {
+        schema_version: SCHEMA_VERSION,
+        source_fingerprint: scan.fingerprint,
+        packages: scan
+            .selected
+            .into_iter()
+            .map(|(id, _, p)| (id, p.inventory))
+            .collect(),
+    })
+}
+
+/// Keeps package identities, stamps and Windows read handles alive through publication.
+pub(crate) struct GuardedScan {
+    selected: Vec<(String, PathBuf, Package)>,
+    pub(crate) fingerprint: String,
+}
+
+impl GuardedScan {
+    pub(crate) fn check_stamps(&self, cancelled: impl Fn() -> bool) -> Result<()> {
+        for (id, source, package) in &self.selected {
+            package
+                .check_stamps(source, &cancelled)
+                .map_err(|e| e.in_package(id))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn scan_guarded(
+    sources: &[PathBuf],
+    mut on_chunk: impl FnMut(&str, usize) -> Result<()>,
+    mut inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
+) -> Result<GuardedScan> {
     let roots = paths::checked_sources(sources, &[])?;
     let mut identifiers = BTreeSet::new();
     let mut selected = Vec::new();
@@ -444,25 +496,23 @@ pub(crate) fn scan_with_inspection(
     }
     for (id, _, package) in &mut selected {
         package
-            .hash_entries(&mut on_chunk, |path, file| inspect(id, path, file))
+            .hash_entries(&mut on_chunk, |path, kind, file| {
+                inspect(id, path, kind, file)
+            })
             .map_err(|e| e.in_package(id))?;
     }
-    for (id, source, package) in &selected {
-        package.check_stamps(source).map_err(|e| e.in_package(id))?;
-    }
-    let packages = selected
-        .into_iter()
-        .map(|(id, _, p)| (id, p.inventory))
+    let packages: BTreeMap<_, _> = selected
+        .iter()
+        .map(|(id, _, p)| (id, &p.inventory))
         .collect();
     // Ordered keys and JSON framing bind package IDs, paths, sizes and hashes
     // without ambiguous string concatenation or serializing absolute roots.
     let mut sha = Sha256::new();
     serde_json::to_writer(&mut sha, &packages)
         .map_err(|_| InventoryError::new("cannot fingerprint inventory"))?;
-    Ok(Inventory {
-        schema_version: SCHEMA_VERSION,
-        source_fingerprint: format!("{:x}", sha.finalize()),
-        packages,
+    Ok(GuardedScan {
+        fingerprint: format!("{:x}", sha.finalize()),
+        selected,
     })
 }
 

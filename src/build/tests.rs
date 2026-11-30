@@ -1,0 +1,458 @@
+use super::*;
+use crate::planning::plan_aggressive;
+use std::cell::Cell;
+
+use crate::synthetic_ktx2 as ktx2;
+use crate::synthetic_package::Fixture;
+
+const TEXTURE: &str = "Textures/été.ktx2";
+const SIDECAR: &str = "Textures/été.KTX2.JSON";
+
+fn base(f: &Fixture) -> PathBuf {
+    f.package(
+        "synthetic-base",
+        &[
+            (TEXTURE, &ktx2::texture(142, 32, 16, 4, &[])),
+            (SIDECAR, b"{\"synthetic\":true}\n"),
+            ("keep.ktx2", &ktx2::texture(133, 8, 4, 1, &[])),
+            ("keep.ktx2.json", b"{}"),
+            ("anchor.cfg", b"synthetic"),
+        ],
+    )
+}
+
+fn json_file(path: PathBuf) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn package_dir(bundle: &Path) -> PathBuf {
+    fs::read_dir(bundle)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_dir())
+        .unwrap()
+}
+
+#[test]
+fn completed_bundle_matches_layout_and_only_depends_on_contributors() {
+    let f = Fixture::new();
+    let base = base(&f);
+    let extra = f.package(
+        "second",
+        &[("extra.ktx2", &ktx2::texture(145, 64, 16, 4, &[]))],
+    );
+    for (root, minimum) in [(&base, "1.9.2"), (&extra, "1.10.0")] {
+        fs::write(
+            root.join("manifest.json"),
+            json!({"package_version":"2.3", "minimum_game_version":minimum}).to_string(),
+        )
+        .unwrap();
+    }
+    let sources = [
+        base.clone(),
+        f.package("unchanged", &[("small.dds", b"DDS ")]),
+        extra,
+    ];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("results/profile");
+    let work = f.0.join("work");
+    let report = build_aggressive(&sources, &plan, &dest, &work, || false).unwrap();
+    assert_eq!(report.written_textures, 2);
+    assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
+    assert_eq!(json_file(dest.join("build-report.json")), json!(report));
+    assert_eq!(json_file(dest.join("plan.json")), json!(plan));
+    assert!(dest.join("README.txt").is_file());
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+    let package = package_dir(&dest);
+    let manifest = json_file(package.join("manifest.json"));
+    assert_eq!(
+        manifest["dependencies"],
+        json!([
+            {"name":"second","package_version":"2.3"},{"name":"synthetic-base","package_version":"2.3"}
+        ])
+    );
+    assert_eq!(manifest["minimum_game_version"], "1.10.0");
+    assert_eq!(manifest["package_order_hint"], "CUSTOM_SIMOBJECTS_PATCH");
+    let layout = json_file(package.join("layout.json"));
+    let files = layout["content"].as_array().unwrap();
+    let paths: Vec<_> = files.iter().map(|v| v["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, [SIDECAR, TEXTURE, "extra.ktx2"]);
+    let mut total = 0;
+    for item in files {
+        let file = fs::metadata(package.join(item["path"].as_str().unwrap())).unwrap();
+        assert_eq!(item["size"], file.len());
+        let age = file.modified().unwrap().duration_since(UNIX_EPOCH).unwrap();
+        assert_eq!(
+            item["date"],
+            (age.as_nanos() / 100) as u64 + 116_444_736_000_000_000
+        );
+        total += file.len();
+    }
+    assert_eq!(manifest["total_package_size"], total.to_string());
+    let sidecar = fs::read(base.join(SIDECAR)).unwrap();
+    assert_eq!(fs::read(package.join(SIDECAR)).unwrap(), sidecar);
+    assert_eq!(report.written_texture_bytes, total - sidecar.len() as u64);
+    for path in ["keep.ktx2", "keep.ktx2.json", "anchor.cfg", "small.dds"] {
+        assert!(!package.join(path).exists());
+    }
+    let mut expected = Vec::new();
+    Ktx2::read(File::open(base.join(TEXTURE)).unwrap())
+        .unwrap()
+        .write_mip_tail(2, &mut expected)
+        .unwrap();
+    assert_eq!(fs::read(package.join(TEXTURE)).unwrap(), expected);
+    assert_eq!(
+        build_aggressive(&sources, &plan, &dest, &work, || false)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+}
+
+#[test]
+fn rejects_blocked_forged_stale_and_low_space_before_staging() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let run = |plan: &Plan| build_aggressive(&sources, plan, &dest, &work, || false).unwrap_err();
+    let mut plan = plan_aggressive(&sources, 1).unwrap();
+    assert!(run(&plan).to_string().contains("blocked"));
+    plan = plan_aggressive(&sources, 8).unwrap();
+    let err = build(&sources, &plan, &dest, &work, |_| false, |_| Ok(0)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    plan.packages
+        .get_mut("synthetic-base")
+        .unwrap()
+        .remove(TEXTURE);
+    assert!(run(&plan).to_string().contains("differs"));
+    plan = plan_aggressive(&sources, 8).unwrap();
+    fs::write(sources[0].join("anchor.cfg"), b"different").unwrap();
+    assert!(run(&plan).to_string().contains("differs"));
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+}
+
+#[test]
+fn cross_volume_build_stops_before_space_check_or_staging() {
+    let f = Fixture::new();
+    let work = f.0.join("work");
+    fs::create_dir(&work).unwrap();
+    let id = |path: &Path| {
+        platform::volume_id(&Dir::open_ambient_dir(path, ambient_authority()).unwrap()).unwrap()
+    };
+    let work_volume = id(&work);
+    let configured = std::env::var_os("MSFS_TEST_SECOND_VOLUME_DIR").map(PathBuf::from);
+    let second = if let Some(path) = configured {
+        assert_ne!(
+            id(&path),
+            work_volume,
+            "test directory must be on another volume"
+        );
+        path
+    } else {
+        #[cfg(unix)]
+        let candidates = vec![PathBuf::from("/dev/shm")];
+        #[cfg(windows)]
+        let candidates = ["RUNNER_TEMP", "SystemRoot"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        let Some(path) = candidates
+            .into_iter()
+            .find(|p| p.is_dir() && id(p) != work_volume)
+        else {
+            eprintln!("SKIP: no second filesystem; set MSFS_TEST_SECOND_VOLUME_DIR");
+            return;
+        };
+        path
+    };
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = second
+        .join(f.0.file_name().unwrap())
+        .with_extension("overlay");
+    let error = build(
+        &sources,
+        &plan,
+        &dest,
+        &work,
+        |_| false,
+        |_| panic!("space check must not run for cross-volume paths"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::CrossesDevices);
+    assert!(
+        error
+            .to_string()
+            .contains("work directory and destination parent")
+    );
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+}
+
+#[test]
+fn rejects_overlapping_roots_before_writing() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    for (out, work) in [
+        (sources[0].join("out"), f.0.join("work")),
+        (f.0.join("out"), sources[0].join("work")),
+        (f.0.join("out"), f.0.join("out/work")),
+    ] {
+        assert!(
+            build_aggressive(&sources, &plan, &out, &work, || false)
+                .unwrap_err()
+                .to_string()
+                .contains("overlap")
+        );
+        assert!(!out.exists());
+        assert!(!work.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn writable_directory_handles_do_not_authorize_retargeted_output() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let parent = f.0.join("output-parent");
+    let dest = parent.join("out");
+    let work = f.0.join("work");
+    let moved = sources[0].join("moved-parent");
+    let err = build(
+        &sources,
+        &plan,
+        &dest,
+        &work,
+        |checkpoint| {
+            if checkpoint == Checkpoint::BeforePublish {
+                fs::rename(&parent, &moved).unwrap();
+                fs::create_dir(&parent).unwrap();
+            }
+            false
+        },
+        platform::available,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("directory changed"));
+    assert!(moved.is_dir());
+    assert!(!moved.join("out").exists());
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_write_cannot_follow_a_directory_link_into_source() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let injected = Cell::new(false);
+    build_aggressive(&sources, &plan, &dest, &work, || {
+        if !injected.get()
+            && let Ok(mut stages) = fs::read_dir(&work)
+            && let Some(stage) = stages.next()
+        {
+            let package = package_dir(&stage.unwrap().path().join("bundle"));
+            std::os::unix::fs::symlink(&sources[0], package.join("Textures")).unwrap();
+            injected.set(true);
+        }
+        false
+    })
+    .unwrap_err();
+    assert!(injected.get());
+    assert!(!dest.exists());
+    assert!(!sources[0].join("été.ktx2").exists());
+    assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
+}
+
+#[test]
+fn sources_are_guarded_during_the_final_stamp_walk() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let work = f.0.join("work");
+    let tried = Cell::new(false);
+    let anchor = sources[0].join("anchor.cfg");
+    let dest = f.0.join("second");
+    let result = build(
+        &sources,
+        &plan,
+        &dest,
+        &work,
+        |checkpoint| {
+            if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
+                #[cfg(unix)]
+                fs::write(&anchor, b"new revision").unwrap();
+                #[cfg(windows)]
+                assert_eq!(
+                    File::options()
+                        .write(true)
+                        .open(&anchor)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(32)
+                );
+            }
+            false
+        },
+        platform::available,
+    );
+    assert!(tried.get());
+    #[cfg(unix)]
+    {
+        assert!(result.unwrap_err().to_string().contains("changed"));
+        assert!(!dest.exists());
+    }
+    #[cfg(windows)]
+    {
+        result.unwrap();
+        File::options().write(true).open(&anchor).unwrap();
+    }
+}
+
+#[test]
+fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("bundle");
+    let work = f.0.join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("unrelated"), b"keep").unwrap();
+    for stop in [Checkpoint::CheckingSourceStamp, Checkpoint::BeforePublish] {
+        let started_walk = Cell::new(false);
+        let error = build(
+            &sources,
+            &plan,
+            &dest,
+            &work,
+            |checkpoint| match checkpoint {
+                Checkpoint::CheckingSourceStamp => started_walk.replace(true) && stop == checkpoint,
+                Checkpoint::BeforePublish => stop == checkpoint,
+                Checkpoint::Building => false,
+            },
+            platform::available,
+        )
+        .unwrap_err();
+        assert!(started_walk.get());
+        assert!(error.to_string().contains("cancelled"));
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+        assert_eq!(fs::read(work.join("unrelated")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn substituted_bundle_is_never_published() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let tried = Cell::new(false);
+    let result = build_aggressive(&sources, &plan, &dest, &work, || {
+        if let Ok(mut dirs) = fs::read_dir(&work)
+            && let Some(stage) = dirs.next()
+        {
+            let bundle = stage.unwrap().path().join("bundle");
+            if bundle.join("plan.json").is_file() && !tried.replace(true) {
+                let moved = fs::rename(&bundle, f.0.join("original"));
+                #[cfg(windows)]
+                assert_eq!(moved.unwrap_err().raw_os_error(), Some(32)); // sharing violation
+                #[cfg(unix)]
+                {
+                    moved.unwrap();
+                    fs::create_dir(&bundle).unwrap();
+                }
+            }
+        }
+        false
+    });
+    assert!(tried.get());
+    #[cfg(unix)]
+    {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("bundle directory changed")
+        );
+        assert!(!dest.exists());
+    }
+    #[cfg(windows)]
+    {
+        result.unwrap();
+        assert_eq!(json_file(dest.join("plan.json")), json!(plan));
+    }
+}
+
+#[test]
+fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
+    for fault in ["cancel", "write", "validation", "mutation", "race"] {
+        let f = Fixture::new();
+        let sources = [base(&f)];
+        let dest = f.0.join("out");
+        let work = f.0.join("work");
+        let foreign = work.join("prior-stage");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("INCOMPLETE"), b"unrelated").unwrap();
+        let fired = Cell::new(false);
+        let plan = plan_aggressive(&sources, 8).unwrap();
+        let err = build_aggressive(&sources, &plan, &dest, &work, || {
+            if fired.get() {
+                return false;
+            }
+            let Some(stage) = fs::read_dir(&work)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p != &foreign)
+            else {
+                return false;
+            };
+            assert!(stage.join("INCOMPLETE").is_file());
+            let bundle = stage.join("bundle");
+            let package = package_dir(&bundle);
+            match fault {
+                "cancel" => {
+                    fired.set(true);
+                    return true;
+                }
+                "write" => {
+                    fs::write(package.join("Textures"), b"blocks directory creation").unwrap()
+                }
+                "validation" if bundle.join("plan.json").exists() => {
+                    fs::write(package.join(SIDECAR), b"corrupt").unwrap()
+                }
+                "mutation" if package.join(TEXTURE).exists() => {
+                    // A final scan denies concurrent writes on Windows. Mutate
+                    // before it starts, after at least one payload is staged.
+                    fs::write(sources[0].join("anchor.cfg"), b"different").unwrap();
+                }
+                "race" => fs::create_dir(&dest).unwrap(),
+                _ => return false,
+            }
+            fired.set(true);
+            false
+        })
+        .unwrap_err();
+        assert!(fired.get(), "{fault}");
+        if fault == "race" {
+            assert!(dest.is_dir());
+            assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
+        } else {
+            assert!(!dest.exists(), "{fault}: {err}");
+        }
+        assert_eq!(fs::read_dir(work).unwrap().count(), 1);
+        assert_eq!(fs::read(foreign.join("INCOMPLETE")).unwrap(), b"unrelated");
+        if fault != "mutation" {
+            assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
+        }
+    }
+}

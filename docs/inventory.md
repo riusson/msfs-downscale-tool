@@ -10,13 +10,15 @@ Use `inventory::validate_roots(&sources, &writable_roots)` with every proposed o
 
 After deciding which KTX2 textures to replace, pass their exact `(package ID, layout path)` pairs to `inventory::validate_overlay_mapping(&inventory, &replacements)`. Pass the full inventory, including packages whose textures the plan keeps. The check projects only the proposed textures and their paired sidecars into the overlay. It rejects duplicate writes and any write that would replace a directory or require an inventoried file to act as a directory. A texture or companion with multiple possible source owners also blocks mapping, even if only one owner was proposed. A foreign or Unicode-fold-only match for an expected sidecar is ambiguous, even when the chosen package has no confirmed companion. This check does not choose package priority. On error the caller can still show the complete inventory and the local blocking reason. Header-only V1 inventories remain readable; rescan before checking a mapping.
 
+On Linux, root comparisons also use kernel mount IDs and `/proc/self/mountinfo` to compare paths on their backing filesystems. This includes bind mounts inside a selected tree and existing ancestors of proposed directories. Multi-root validation fails if it cannot identify the mount; a single read-only package scan needs no mount comparison.
+
 On Windows, a root comparison requires local volume GUID paths and identifiable directories. The check compares both roots relative to their common directory identities, including any missing components. Disjoint roots can be on different local volumes. A single source with no writable root requires no such comparison: a package below a readable UNC share or mapped drive can be inventoried if the filesystem supports normalized paths, file IDs and Windows sharing semantics. Selecting multiple roots that include a network share fails closed, even if their server names, share names or drive letters differ. Root validation is a preflight: the builder must check materialized directories and control subsequent opens.
 
 On Windows, the scanner holds a read handle that denies writes and deletes for each selected input, including the metadata, until all packages pass their final path and identity checks. Hashing the payloads starts after all those handles are acquired. A same-size in-place update needs write access even if the updater restores the timestamp. An incompatible open writer or an unavailable handle causes the scan to fail; a long throttled scan can also delay an updater. The held bytes coexist once the last handle is acquired. This does not freeze directory names, detect edits before acquisition, or establish that an installer finished a package update. Unix scans compare file signatures before and after hashing and recheck selected paths at the end.
 
 Call `inventory::revalidate_sources(&sources, &plan.source_fingerprint, limit)` before building and before publishing: it repeats the content hashes, including sidecars and anchors. Read entries with `open_source_file`; the builder must verify staged content against the approved inputs.
 
-Inventories are private local data. `InventoryError` display/debug text omits names, paths, raw I/O errors and metadata. Its `local_package` and `local_path` fields are for a local detailed error display only. The library does not write reports, log, or upload files.
+Inventories are private local data. `InventoryError` display/debug text omits names, paths, raw I/O errors and metadata. Its `local_package` and `local_path` fields are for a local detailed error display only. Scanning and previewing write nothing.
 
 ## Aggressive preview
 
@@ -26,7 +28,19 @@ Each package's rows are ordered by layout path. `keep` leaves the base texture i
 
 For KTX2, a missing index or an out-of-bounds section or mip blocks the build even when the declared texture format is unsupported. Key/value metadata above the reader's 16 MiB limit is an exclusion when its declared range fits; the reader does not allocate or inspect the oversized section.
 
+The `aggressive-v2` rule blocks a trim to one level if the companion's `Flags` includes `FL_BITMAP_MIPMAP`, its flags cannot be read (including a sidecar over 1 MiB), or the KTX2 contains opaque `ASOBO_flags`. No flags are rewritten. Retaining two or more levels does not change this mipmap policy.
+
 When available, the three estimates count compressed mip payload bytes: all source levels, the levels remaining in the effective texture, and the levels the overlay would supply. A kept texture has the same source and result payload and zero overlay payload. These numbers exclude container metadata, padding and sidecars; they do not measure resident VRAM.
+
+## Staged build
+
+`build::build_aggressive(&sources, &approved_plan, &destination, &work, || false)` builds an inactive bundle. Pass a cancellation predicate in place of `|| false` to stop a build. The library checks it during source scans, between texture writes, and before publication. Errors may identify local source paths.
+
+Choose a **new destination** and a **separate work directory on the same local filesystem**, both outside the selected packages and simulator-managed folders. The builder regenerates the preview, checks disk space, and rejects changed, blocked or empty builds. It writes in a fresh work subdirectory marked `INCOMPLETE`. Before publishing, it rehashes all inputs and compares the staged textures and sidecars with their expected bytes. A single directory rename publishes the bundle without replacing an existing destination. Failed builds clean up their own staging directory; an interrupted process can leave an incomplete directory under `work`. Never install from `work`.
+
+The builder checks cancellation at each file in the final source check and once more before publishing. On Windows it keeps the final scan's source handles open through publication and renames the verified bundle by handle. On Unix it restricts staging to the owner, rechecks the source identities and timestamps, and checks that the entry still names the verified directory immediately before the no-replace rename. The Unix checks and rename are separate operations: use a work directory under your control, keep source updates paused, and do not move or edit staging contents during a build.
+
+The destination contains a generated `msfs-downscale-…` package folder, the approved `plan.json`, a `build-report.json` with on-disk texture byte counts, and manual enable/rollback instructions in `README.txt`. Only the package folder belongs in the simulator's package namespace. Its layout lists the changed textures and their declared companions; its manifest depends on the packages that supplied them. Nothing is linked or enabled automatically. The separate verifier and in-simulator load/rollback check are tracked in #9 and #14.
 
 ## Native Windows validation
 

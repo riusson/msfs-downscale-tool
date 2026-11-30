@@ -1,0 +1,182 @@
+use super::Dir;
+use std::{ffi::OsStr, io, path::Path};
+
+pub(super) fn check_directory(dir: &Dir, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+        id(dir.try_clone()?.into_std_file().metadata()?) == id(std::fs::metadata(path)?)
+    };
+    #[cfg(windows)]
+    let same = {
+        use crate::inventory::windows::{directory, identity};
+        identity(&dir.try_clone()?.into_std_file())? == identity(&directory(path)?)?
+    };
+    if !same {
+        return Err(io::Error::other("writable directory changed during build"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn volume_id(dir: &Dir) -> io::Result<rustix::fs::Dev> {
+    Ok(rustix::fs::fstat(dir)?.st_dev)
+}
+
+#[cfg(windows)]
+pub(super) fn volume_id(dir: &Dir) -> io::Result<std::ffi::OsString> {
+    use crate::inventory::windows::final_path;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_GUID;
+    let path = final_path(&dir.try_clone()?.into_std_file(), VOLUME_NAME_GUID)?;
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && let Prefix::Verbatim(volume) = prefix.kind()
+        && volume.to_str().is_some_and(|s| s.starts_with("Volume{"))
+    {
+        return Ok(volume.to_owned());
+    }
+    Err(io::Error::other("cannot identify local filesystem volume"))
+}
+
+#[cfg(unix)]
+pub(super) fn available(dir: &Dir) -> io::Result<u64> {
+    let space = rustix::fs::fstatvfs(dir)?;
+    Ok(space.f_bavail.saturating_mul(space.f_frsize))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn publish(
+    stage: &Dir,
+    bundle: Dir,
+    parent: &Dir,
+    name: &OsStr,
+    before_rename: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, RenameFlags, fstat, renameat_with, statat};
+    let held = fstat(&bundle)?;
+    before_rename()?;
+    let named = statat(stage, "bundle", AtFlags::SYMLINK_NOFOLLOW)?;
+    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
+        return Err(io::Error::other("verified bundle directory changed"));
+    }
+    Ok(renameat_with(
+        stage,
+        "bundle",
+        parent,
+        name,
+        RenameFlags::NOREPLACE,
+    )?)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(super) fn publish(
+    _: &Dir,
+    _: Dir,
+    _: &Dir,
+    _: &OsStr,
+    _: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no atomic no-replace directory rename",
+    ))
+}
+
+#[cfg(windows)]
+fn wide_path(dir: &Dir, child: &OsStr) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS;
+    let path =
+        crate::inventory::windows::final_path(&dir.try_clone()?.into_std_file(), VOLUME_NAME_DOS)?;
+    Ok(path
+        .join(child)
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect())
+}
+
+#[cfg(windows)]
+pub(super) fn available(dir: &Dir) -> io::Result<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path = wide_path(dir, OsStr::new(""))?;
+    let mut bytes = 0;
+    // `path` is NUL-terminated; the two unused output pointers are optional.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+pub(super) fn publish(
+    _: &Dir,
+    bundle: Dir,
+    parent: &Dir,
+    name: &OsStr,
+    before_rename: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use crate::inventory::windows::{directory, final_path, identity};
+    use std::fs::File;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle, VOLUME_NAME_DOS,
+    };
+    let bundle = bundle.into_std_file();
+    let path = final_path(&bundle, VOLUME_NAME_DOS)?;
+    let expected = identity(&bundle)?;
+    // Pin the file ID while exchanging cap-std's deny-delete handle for one
+    // with DELETE access. A replacement cannot inherit an open object's ID.
+    let held = directory(&path)?;
+    if identity(&held)? != expected {
+        return Err(io::Error::other("verified bundle directory changed"));
+    }
+    drop(bundle);
+    let rename = File::options()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
+    if identity(&rename)? != expected {
+        return Err(io::Error::other("verified bundle directory changed"));
+    }
+    drop(held);
+    let to = wide_path(parent, name)?;
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let bytes = offset + size_of_val(to.as_slice());
+    let length = u32::try_from(bytes).map_err(|_| io::Error::other("rename path too long"))?;
+    // Pointer-aligned, zeroed header (ReplaceIfExists=false, RootDirectory=NULL)
+    // followed by the entire UTF-16 destination including its terminator.
+    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).FileNameLength = length - offset as u32 - 2;
+        std::ptr::copy_nonoverlapping(
+            to.as_ptr(),
+            storage.as_mut_ptr().cast::<u8>().add(offset).cast(),
+            to.len(),
+        );
+    }
+    before_rename()?;
+    let ok = unsafe {
+        SetFileInformationByHandle(rename.as_raw_handle(), FileRenameInfo, info.cast(), length)
+    };
+    if ok == 0 {
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            error.kind(),
+            format!("rename verified directory handle: {error}"),
+        ));
+    }
+    Ok(())
+}

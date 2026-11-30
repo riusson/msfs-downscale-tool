@@ -1,7 +1,15 @@
 //! Portable data contracts for the MSFS downscaler.
 
+pub mod build;
 pub mod formats;
 pub mod models;
 
 pub mod inventory;
 pub mod planning;
+
+#[cfg(test)]
+#[path = "../tests/support/ktx2.rs"]
+mod synthetic_ktx2;
+#[cfg(test)]
+#[path = "../tests/support/package.rs"]
+mod synthetic_package;
