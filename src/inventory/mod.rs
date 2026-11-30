@@ -436,9 +436,42 @@ fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Invent
 /// observations unless the complete inventory passes its final stamp checks.
 pub(crate) fn scan_with_inspection(
     sources: &[PathBuf],
+    on_chunk: impl FnMut(&str, usize) -> Result<()>,
+    inspect: impl FnMut(&str, &str, &File) -> Result<()>,
+) -> Result<Inventory> {
+    let scan = scan_guarded(sources, on_chunk, inspect)?;
+    scan.check_stamps()?;
+    Ok(Inventory {
+        schema_version: SCHEMA_VERSION,
+        source_fingerprint: scan.fingerprint,
+        packages: scan
+            .selected
+            .into_iter()
+            .map(|(id, _, p)| (id, p.inventory))
+            .collect(),
+    })
+}
+
+/// Keeps package identities, stamps and Windows read handles alive through publication.
+pub(crate) struct GuardedScan {
+    selected: Vec<(String, PathBuf, Package)>,
+    pub(crate) fingerprint: String,
+}
+
+impl GuardedScan {
+    pub(crate) fn check_stamps(&self) -> Result<()> {
+        for (id, source, package) in &self.selected {
+            package.check_stamps(source).map_err(|e| e.in_package(id))?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn scan_guarded(
+    sources: &[PathBuf],
     mut on_chunk: impl FnMut(&str, usize) -> Result<()>,
     mut inspect: impl FnMut(&str, &str, &File) -> Result<()>,
-) -> Result<Inventory> {
+) -> Result<GuardedScan> {
     let roots = paths::checked_sources(sources, &[])?;
     let mut identifiers = BTreeSet::new();
     let mut selected = Vec::new();
@@ -459,22 +492,18 @@ pub(crate) fn scan_with_inspection(
             .hash_entries(&mut on_chunk, |path, file| inspect(id, path, file))
             .map_err(|e| e.in_package(id))?;
     }
-    for (id, source, package) in &selected {
-        package.check_stamps(source).map_err(|e| e.in_package(id))?;
-    }
-    let packages = selected
-        .into_iter()
-        .map(|(id, _, p)| (id, p.inventory))
+    let packages: BTreeMap<_, _> = selected
+        .iter()
+        .map(|(id, _, p)| (id, &p.inventory))
         .collect();
     // Ordered keys and JSON framing bind package IDs, paths, sizes and hashes
     // without ambiguous string concatenation or serializing absolute roots.
     let mut sha = Sha256::new();
     serde_json::to_writer(&mut sha, &packages)
         .map_err(|_| InventoryError::new("cannot fingerprint inventory"))?;
-    Ok(Inventory {
-        schema_version: SCHEMA_VERSION,
-        source_fingerprint: format!("{:x}", sha.finalize()),
-        packages,
+    Ok(GuardedScan {
+        fingerprint: format!("{:x}", sha.finalize()),
+        selected,
     })
 }
 

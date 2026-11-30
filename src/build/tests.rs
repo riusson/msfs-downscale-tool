@@ -205,6 +205,53 @@ fn staged_write_cannot_follow_a_directory_link_into_source() {
 }
 
 #[test]
+fn sources_are_guarded_at_the_last_cancellation_check() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let work = f.0.join("work");
+    // Count checkpoints on an identical successful build so the edit lands
+    // after the last hash, not in an earlier chunk callback.
+    let calls = Cell::new(0);
+    build_aggressive(&sources, &plan, &f.0.join("first"), &work, || {
+        calls.set(calls.get() + 1);
+        false
+    })
+    .unwrap();
+    let remaining = Cell::new(calls.get());
+    let anchor = sources[0].join("anchor.cfg");
+    let dest = f.0.join("second");
+    let result = build_aggressive(&sources, &plan, &dest, &work, || {
+        remaining.set(remaining.get() - 1);
+        if remaining.get() == 0 {
+            #[cfg(unix)]
+            fs::write(&anchor, b"new revision").unwrap();
+            #[cfg(windows)]
+            assert_eq!(
+                File::options()
+                    .write(true)
+                    .open(&anchor)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+        }
+        false
+    });
+    assert_eq!(remaining.get(), 0);
+    #[cfg(unix)]
+    {
+        assert!(result.unwrap_err().to_string().contains("changed"));
+        assert!(!dest.exists());
+    }
+    #[cfg(windows)]
+    {
+        result.unwrap();
+        File::options().write(true).open(&anchor).unwrap();
+    }
+}
+
+#[test]
 fn substituted_bundle_is_never_published() {
     let f = Fixture::new();
     let sources = [base(&f)];

@@ -294,18 +294,20 @@ fn build(
         .as_bytes(),
     )?;
 
-    verify_staged(sources, &fresh, &inventory, &output, on_chunk)?;
-    drop(output);
+    let verified_sources = verify_staged(sources, &fresh, &inventory, &output, on_chunk)?;
     check()?;
     validate_roots(sources, &writable).map_err(local)?;
     platform::check_directory(&parent, parent_path)?;
     platform::check_directory(&work, &writable[1])?;
+    verified_sources.check_stamps().map_err(local)?;
+    drop(output);
     platform::publish(&stage, bundle, &parent, name).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("cannot publish new bundle (same filesystem required): {e}"),
         )
     })?;
+    drop(verified_sources);
     Ok(report)
 }
 
@@ -405,10 +407,10 @@ fn verify_staged(
     inventory: &Inventory,
     output: &Dir,
     on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<inventory::GuardedScan> {
     // Compare the actual staged bytes to the mip tail regenerated from the
     // handle being fingerprinted. A transient source swap cannot mix versions.
-    let snapshot = inventory::scan_with_inspection(sources, on_chunk, |id, path, input| {
+    let snapshot = inventory::scan_guarded(sources, on_chunk, |id, path, input| {
         let Some(row) = fresh.packages.get(id).and_then(|p| p.get(path)) else {
             return Ok(());
         };
@@ -441,10 +443,10 @@ fn verify_staged(
         Ok(())
     })
     .map_err(local)?;
-    if snapshot.source_fingerprint != fresh.source_fingerprint {
+    if snapshot.fingerprint != fresh.source_fingerprint {
         return Err(invalid("source changed during build"));
     }
-    Ok(())
+    Ok(snapshot)
 }
 
 #[cfg(test)]
