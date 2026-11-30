@@ -34,6 +34,33 @@ pub struct PackageInventory {
     /// Keyed by slash-separated virtual path within this package.
     #[serde(deserialize_with = "read_unique_map")]
     pub textures: BTreeMap<String, Texture>,
+    /// Manifest, layout and all files named by the layout. Older V1 inventories
+    /// contain header summaries only.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "read_unique_map"
+    )]
+    pub files: BTreeMap<String, SourceFile>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SourceFile {
+    pub kind: FileKind,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileKind {
+    Manifest,
+    Layout,
+    Ktx2,
+    Dds,
+    Sidecar,
+    Anchor,
+    Other,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -42,6 +69,9 @@ pub struct Texture {
     pub mip_count: u32,
     /// Raw KTX2 vkFormat, including values the engine cannot process.
     pub vk_format: u32,
+    /// Exact layout spelling, if a companion `<texture>.json` is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

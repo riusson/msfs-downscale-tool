@@ -1,0 +1,404 @@
+use super::*;
+use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "msfs-synthetic-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("cannot create synthetic fixture: {e}"),
+            }
+        }
+    }
+
+    fn package(&self, name: &str, entries: &[(&str, &[u8])]) -> PathBuf {
+        let root = self.0.join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("manifest.json"),
+            b"\xef\xbb\xbf{\"package_version\":\"9.1\",\"title\":\"not the package ID\"}",
+        )
+        .unwrap();
+        for (path, bytes) in entries {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        layout(
+            &root,
+            &entries
+                .iter()
+                .map(|(p, b)| (*p, b.len() as u64))
+                .collect::<Vec<_>>(),
+        );
+        root
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn layout(root: &Path, entries: &[(&str, u64)]) {
+    let content: Vec<_> = entries
+        .iter()
+        .map(|(path, size)| json!({"path": path, "size": size}))
+        .collect();
+    fs::write(
+        root.join("layout.json"),
+        json!({"content":content}).to_string(),
+    )
+    .unwrap();
+}
+
+// Deliberately no level index/payload: these are raw header observations only.
+fn header() -> [u8; 80] {
+    let mut h = [0; 80];
+    h[..12].copy_from_slice(b"\xABKTX 20\xBB\r\n\x1A\n");
+    for (offset, value) in [(12, 987u32), (20, 4096), (24, 512), (40, 4)] {
+        h[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    h
+}
+
+#[test]
+fn selected_layout_is_the_namespace_and_snapshot_is_repeatable() {
+    let f = Fixture::new();
+    let texture = "Liveries/Bleu été/T.KtX2";
+    let companion = "Liveries/Bleu été/t.ktx2.JSON";
+    let root = f.package(
+        "Avión local",
+        &[
+            (texture, &header()),
+            (companion, b"abc"),
+            ("Model/m.glb", b"model"),
+            ("x.DDS", b"dds"),
+        ],
+    );
+    fs::write(root.join("unlisted.ktx2"), b"ignore").unwrap();
+    f.package("neighbor-repaint", &[("unexpected.ktx2", b"invalid")]);
+    f.package("neighbor-overlay", &[("generated.ktx2", b"invalid")]);
+    let extra = f.package("another", &[("config.cfg", b"anchor")]);
+    let a = scan_packages(&[root.clone(), extra.clone()], None).unwrap();
+    let b = scan_packages(&[extra, root], None).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(a.packages.len(), 2);
+    let p = &a.packages["Avión local"];
+    assert_eq!(p.package_version, "9.1");
+    assert_eq!(p.textures.len(), 1);
+    assert_eq!(
+        p.textures[texture],
+        Texture {
+            dimensions: Dimensions {
+                width: 4096,
+                height: 512
+            },
+            mip_count: 4,
+            vk_format: 987,
+            sidecar: Some(companion.to_owned())
+        }
+    );
+    assert_eq!(p.files.len(), 6);
+    assert_eq!(p.files[companion].kind, FileKind::Sidecar);
+    assert_eq!(
+        p.files[companion].sha256,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert_eq!(p.files["Model/m.glb"].kind, FileKind::Anchor);
+    assert_eq!(p.files["x.DDS"].kind, FileKind::Dds);
+    assert_eq!(p.files["manifest.json"].kind, FileKind::Manifest);
+    assert_eq!(p.files["layout.json"].kind, FileKind::Layout);
+    let encoded = serde_json::to_string(&a).unwrap();
+    assert!(!encoded.contains("msfs-synthetic-") && !encoded.contains("not the package ID"));
+    assert_eq!(serde_json::from_str::<Inventory>(&encoded).unwrap(), a);
+}
+
+#[test]
+fn rejects_unsafe_virtual_paths_on_every_host() {
+    for path in [
+        "",
+        "/x",
+        "a/",
+        "a//b",
+        ".",
+        "x/../y",
+        "./x",
+        "C:x",
+        "D:/x",
+        r"a\b",
+        r"\\host\share",
+        "x:stream",
+        "x.",
+        "dir /ok",
+        "x\0y",
+        "prn.txt",
+        "COM¹",
+        "x/LpT9.log",
+        "NUL .bin",
+        "x?",
+    ] {
+        assert!(validate_virtual_path(path).is_err(), "{path:?}");
+    }
+    validate_virtual_path("SimObjects/Avión １/été.A").unwrap();
+    let f = Fixture::new();
+    let root = f.package("base", &[]);
+    layout(&root, &[("../private-name", 0)]);
+    let err = scan_packages(&[root], None).unwrap_err();
+    assert_eq!(err.to_string(), "unsafe virtual path");
+    assert!(err.local_path.is_none());
+}
+
+#[test]
+fn rejects_duplicate_layouts_package_ids_and_ambiguous_virtual_destinations() {
+    let f = Fixture::new();
+    let base = f.package("a/base", &[("K.ktx2", &header())]);
+    let other = f.package("b/other", &[("K.KTX2", &header())]);
+    let same_id = f.package("c/BASE", &[]);
+    assert_eq!(
+        scan_packages(&[base.clone(), same_id], None)
+            .unwrap_err()
+            .to_string(),
+        "ambiguous package identifier"
+    );
+    let err = scan_packages(&[base.clone(), other], None).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "ambiguous virtual destination across packages"
+    );
+    assert_eq!(err.local_path.as_deref(), Some("K.KTX2"));
+    layout(&base, &[("K.ktx2", 80), ("k.KTX2", 80)]);
+    assert_eq!(
+        scan_packages(&[base], None).unwrap_err().to_string(),
+        "case-insensitive layout path collision"
+    );
+}
+
+#[test]
+fn rejects_files_that_would_be_directories_in_the_overlay() {
+    let f = Fixture::new();
+    let base = f.package("base", &[("Y.ktx2", &header())]);
+    let other = f.package("another", &[("y.KTX2/a.ktx2", &header())]);
+    assert!(
+        scan_packages(&[base, other], None)
+            .unwrap_err()
+            .to_string()
+            .contains("directory")
+    );
+}
+
+#[test]
+fn unreadable_entries_are_actionable_locally_but_diagnostics_are_redacted() {
+    let f = Fixture::new();
+    let root = f.package("private-package", &[("secret.ktx2", b"broken")]);
+    let sources = std::slice::from_ref(&root);
+    let err = scan_packages(sources, None).unwrap_err();
+    assert_eq!(err.to_string(), "truncated KTX2 header");
+    assert_eq!(err.local_path.as_deref(), Some("secret.ktx2"));
+    assert_eq!(err.local_package.as_deref(), Some("private-package"));
+    assert_eq!(format!("{err:?}"), err.to_string());
+    fs::write(root.join("secret.ktx2"), [0; 80]).unwrap();
+    assert!(
+        scan_packages(sources, None)
+            .unwrap_err()
+            .to_string()
+            .contains("size")
+    );
+    layout(&root, &[("secret.ktx2", 80)]);
+    assert!(
+        scan_packages(sources, None)
+            .unwrap_err()
+            .to_string()
+            .contains("identifier")
+    );
+    fs::remove_file(root.join("secret.ktx2")).unwrap();
+    let err = scan_packages(sources, None).unwrap_err();
+    assert_eq!(err.local_path.as_deref(), Some("secret.ktx2"));
+    assert_eq!(err.to_string(), "cannot resolve source file");
+    fs::write(root.join("manifest.json"), "{}").unwrap();
+    assert_eq!(
+        scan_packages(sources, None)
+            .unwrap_err()
+            .local_path
+            .as_deref(),
+        Some("manifest.json")
+    );
+}
+
+#[test]
+fn roots_are_disjoint_in_both_directions_even_before_creation() {
+    let f = Fixture::new();
+    let base = f.package("Base", &[]);
+    let sources = std::slice::from_ref(&base);
+    for bad in [
+        base.clone(),
+        f.0.clone(),
+        f.0.join("baSE/New/Staging"),
+        f.0.join("tmp/../escape"),
+    ] {
+        assert!(validate_roots(sources, &[bad]).is_err());
+    }
+    assert!(validate_roots(&[base.clone(), base], &[]).is_err());
+    let output = f.0.join("Base-other/Output");
+    let work = f.0.join("New work");
+    validate_roots(&[f.0.join("Base")], &[output.clone(), work.clone()]).unwrap();
+    assert!(!work.exists());
+    assert!(validate_roots(&[f.0.join("Base")], &[output.clone(), output.join("work")]).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn resolves_links_and_rejects_escape_case_only_siblings_and_dangling_roots() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let base = f.package("base", &[("inside.cfg", b"abc")]);
+    let other = f.package("BASE", &[("outside.cfg", b"xyz")]);
+    symlink(&base, f.0.join("alias")).unwrap();
+    let sources = std::slice::from_ref(&base);
+    assert!(validate_roots(sources, &[f.0.join("alias/new/work")]).is_err());
+    symlink(f.0.join("not-existent"), f.0.join("dangling")).unwrap();
+    assert!(validate_roots(sources, &[f.0.join("dangling/new")]).is_err());
+    symlink("inside.cfg", base.join("contained.cfg")).unwrap();
+    layout(&base, &[("contained.cfg", 3)]);
+    scan_packages(sources, None).unwrap();
+    symlink(other, base.join("escape")).unwrap();
+    layout(&base, &[("escape/outside.cfg", 3)]);
+    assert!(
+        scan_packages(sources, None)
+            .unwrap_err()
+            .to_string()
+            .contains("outside package")
+    );
+    assert!(open_source_file(&base, "escape/outside.cfg").is_err());
+}
+
+#[test]
+fn large_payload_is_hashed_in_bounded_chunks_without_retaining_it() {
+    let f = Fixture::new();
+    let root = f.package("base", &[("large.ktx2", &header())]);
+    let size = 32 * CHUNK + 17;
+    File::options()
+        .write(true)
+        .open(root.join("large.ktx2"))
+        .unwrap()
+        .set_len(size as u64)
+        .unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let stamp = Stamp::read(&root, "large.ktx2").unwrap();
+    let mut sizes = Vec::new();
+    let (file, captured) = read_file(&root, "large.ktx2", &stamp, FileKind::Ktx2, &mut |_, n| {
+        sizes.push(n)
+    })
+    .unwrap();
+    assert!(sizes.iter().all(|&n| n <= CHUNK));
+    assert_eq!(sizes.iter().sum::<usize>(), size);
+    assert_eq!(captured, header());
+    assert_eq!(file.size, size as u64);
+    let mut expected = Sha256::new();
+    expected.update(header());
+    for _ in 0..31 {
+        expected.update([0; CHUNK]);
+    }
+    expected.update([0; CHUNK + 17 - 80]);
+    assert_eq!(file.sha256, format!("{:x}", expected.finalize()));
+}
+
+#[test]
+fn detects_changes_to_current_earlier_and_later_scan_inputs() {
+    let f = Fixture::new();
+    for target in ["a.cfg", "b.glb", "c.cfg", "layout.json"] {
+        let root = f.package(
+            target,
+            &[
+                ("a.cfg", b"first"),
+                ("b.glb", &vec![0; CHUNK + 1]),
+                ("c.cfg", b"last"),
+            ],
+        );
+        let mut injected = false;
+        let err = scan(std::slice::from_ref(&root), |path, _| {
+            if path == "b.glb" && !injected {
+                fs::write(root.join(target), b"new revision").unwrap();
+                injected = true;
+            }
+        })
+        .unwrap_err();
+        assert!(injected);
+        assert_eq!(err.local_path.as_deref(), Some(target));
+        assert!(err.to_string().contains("changed"));
+    }
+}
+
+#[test]
+fn build_boundaries_rehash_even_same_size_changes() {
+    let f = Fixture::new();
+    let root = f.package(
+        "base",
+        &[
+            ("p.ktx2", &header()),
+            ("p.ktx2.json", b"{}"),
+            ("m.glb", b"model"),
+        ],
+    );
+    let sources = std::slice::from_ref(&root);
+    let snapshot = scan_packages(sources, None).unwrap().source_fingerprint;
+    revalidate_sources(sources, &snapshot, None).unwrap();
+    for name in [
+        "manifest.json",
+        "layout.json",
+        "p.ktx2",
+        "p.ktx2.json",
+        "m.glb",
+    ] {
+        let path = root.join(name);
+        let original = fs::read(&path).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut changed = original.clone();
+        match name {
+            "manifest.json" => *changed.iter_mut().find(|n| **n == b'9').unwrap() = b'8',
+            "layout.json" => {
+                changed.push(b' ');
+            }
+            _ => *changed.last_mut().unwrap() ^= 1,
+        }
+        fs::write(&path, changed).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(
+            revalidate_sources(sources, &snapshot, None)
+                .unwrap_err()
+                .to_string(),
+            "source fingerprint differs from approved snapshot"
+        );
+        fs::write(path, original).unwrap();
+    }
+    revalidate_sources(sources, &snapshot, None).unwrap();
+}
+
+#[test]
+fn throttled_scan_preserves_identity_and_paces_payload_reads() {
+    let f = Fixture::new();
+    let root = f.package("base", &[("model.glb", &[0; 2048])]);
+    let sources = std::slice::from_ref(&root);
+    let unlimited = scan_packages(sources, None).unwrap();
+    let start = std::time::Instant::now();
+    let limited = scan_packages(sources, NonZeroU64::new(32 * 1024)).unwrap();
+    assert_eq!(limited, unlimited);
+    // 2 KiB at 32 KiB/s alone should take 62.5 ms. Allow for timer granularity.
+    assert!(start.elapsed() >= Duration::from_millis(40));
+}
