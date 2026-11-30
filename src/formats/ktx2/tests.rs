@@ -184,6 +184,83 @@ fn kvd_requires_complete_unique_terminated_keys_and_zero_padding() {
 }
 
 #[test]
+fn orientation_requires_two_2d_axes_and_a_terminator_inside_the_record() {
+    for (value, valid) in [
+        (b"rd\0".as_slice(), true),
+        (b"ru\0", true),
+        (b"ld\0", true),
+        (b"lu\0", true),
+        (b"rd", false),
+        (b"r\0", false),
+        (b"rdi\0", false),
+        (b"dr\0", false),
+        (b"rd\0\0", false),
+    ] {
+        let mut record = b"KTXorientation\0".to_vec();
+        record.extend(value);
+        let mut kvd = (record.len() as u32).to_le_bytes().to_vec();
+        kvd.extend(record);
+        kvd.resize(kvd.len().next_multiple_of(4), 0);
+        let bytes = fixture::texture(133, 8, 8, 2, &kvd);
+        if valid {
+            Ktx2::read(Cursor::new(bytes)).unwrap();
+        } else {
+            rejected(&bytes, "KTXorientation");
+        }
+    }
+}
+
+// Move the payloads as well as their index entries so the gap is the only defect.
+fn insert_gap_before_mip(file: &[u8], mip: usize, gap: usize) -> Vec<u8> {
+    let mut bytes = file.to_vec();
+    let start = long(file, 80 + 24 * mip) as usize;
+    bytes.splice(start..start, std::iter::repeat_n(0, gap));
+    for index in 0..=mip {
+        let at = 80 + 24 * index;
+        let offset = long(file, at) + gap as u64;
+        bytes[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn extra_zero_block_before_first_physical_mip_is_input_padding_only() {
+    let kvd = b"\x12\0\0\0KTXorientation\0rd\0\0\0";
+    let canonical = fixture::texture(133, 8, 8, 2, kvd);
+    assert_eq!(long(&canonical, 104), 200);
+    let mut padded = insert_gap_before_mip(&canonical, 1, 8);
+    let mut reader = Ktx2::read(Cursor::new(&padded)).unwrap();
+    let mut out = Vec::new();
+    reader.write_mip_tail(0, &mut out).unwrap();
+    assert_eq!(out, canonical);
+    out.clear();
+    reader.write_mip_tail(1, &mut out).unwrap();
+    let tail = Ktx2::read(Cursor::new(&out)).unwrap();
+    assert_eq!(tail.texture().mip_count, 1);
+    assert_eq!(
+        tail.texture().dimensions,
+        Dimensions {
+            width: 4,
+            height: 4
+        }
+    );
+    assert_eq!(long(&out, 80), 176);
+    assert_eq!(out[104..172], canonical[128..196]); // DFD and KVD
+    assert_eq!(payload(&out, 0), &canonical[200..208]);
+
+    padded[207] = 1;
+    rejected(&padded, "mip padding");
+    for gap in [4, 16] {
+        rejected(&insert_gap_before_mip(&canonical, 1, gap), "mip 1");
+    }
+    rejected(&insert_gap_before_mip(&canonical, 0, 8), "mip 0");
+    let bc7 = fixture::texture(145, 8, 8, 2, kvd);
+    for gap in [8, 16] {
+        rejected(&insert_gap_before_mip(&bc7, 1, gap), "mip 1");
+    }
+}
+
+#[test]
 fn payload_offsets_lengths_and_physical_order_are_checked() {
     let input = fixture::texture(145, 19, 5, 4, KVD);
     let smallest = 80 + 3 * 24;

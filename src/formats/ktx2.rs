@@ -149,6 +149,9 @@ fn validate_kvd(mut kvd: &[u8]) -> io::Result<()> {
                 "empty, duplicate, unsorted or BOM-prefixed KVD key",
             ));
         }
+        if key == "KTXorientation" && !matches!(&record[end + 1..], [b'r' | b'l', b'd' | b'u', 0]) {
+            return Err(invalid("invalid 2D KTXorientation value"));
+        }
         previous = key;
         let (padding, rest) = rest
             .split_at_checked(length.wrapping_neg() % 4)
@@ -259,7 +262,13 @@ impl<R: Read + Seek> Ktx2<R> {
         }
         // Every BC mip consists of whole blocks. Only the first physical mip
         // can need padding, and all retained payloads form one contiguous range.
-        let first_payload = metadata_end.next_multiple_of(block);
+        let minimum = metadata_end.next_multiple_of(block);
+        let smallest = texture.mip_count - 1;
+        let first_payload = levels[smallest as usize].offset;
+        // Some 8-byte-block inputs have one extra zero block before the mip chain.
+        if first_payload != minimum && !(block == 8 && first_payload == minimum + 8) {
+            return Err(invalid(format!("misplaced payload at mip {smallest}")));
+        }
         let mut end = first_payload;
         for (index, level) in levels.iter().enumerate().rev() {
             if level.offset != end || level.length > file_size.saturating_sub(end) {
