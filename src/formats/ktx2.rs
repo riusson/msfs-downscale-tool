@@ -1,6 +1,7 @@
 //! Plain 2D KTX2 with an explicit mip chain and a Khronos basic BC descriptor.
 
 use crate::models::{Dimensions, Texture};
+use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 const MAGIC: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
@@ -9,8 +10,66 @@ const ENTRY_SIZE: u32 = 24;
 // Bound memory even for sparse files with plausible in-bounds KVD lengths.
 const MAX_KVD_SIZE: u32 = 16 * 1024 * 1024;
 
+const PLAIN_2D: &str = "expected a plain 2D BC texture (no depth, layers or cube faces)";
+const SUPERCOMPRESSION: &str = "KTX2 supercompression and global data are unsupported";
+
 fn invalid(reason: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.into())
+}
+
+/// Why strict KTX2 inspection failed.
+#[derive(Debug)]
+pub enum Ktx2ReadError {
+    /// The header declares an unimplemented Vulkan format, depth, array, cube or
+    /// supercompression scheme. The rest of the container has not been validated.
+    Unsupported(String),
+    /// A structural check failed.
+    Malformed(String),
+    /// A read or seek on the source failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for Ktx2ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unsupported(message) | Self::Malformed(message) => f.write_str(message),
+            Self::Io(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Ktx2ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Ktx2ReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+fn malformed_io(error: io::Error) -> Ktx2ReadError {
+    Ktx2ReadError::Malformed(error.to_string())
+}
+
+/// How the stored mip chain fits the requested dimension cap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CapFit {
+    Keep {
+        dimensions: Dimensions,
+    },
+    RetainMipTail {
+        first_level: u32,
+        target: Dimensions,
+    },
+    ReencodingRequired {
+        dimensions: Dimensions,
+    },
 }
 
 struct Format {
@@ -182,16 +241,17 @@ pub struct Ktx2<R> {
 }
 
 impl<R: Read + Seek> Ktx2<R> {
-    pub fn read(mut source: R) -> io::Result<Self> {
+    /// Inspect the container without reading compressed payloads.
+    pub fn read_classified(mut source: R) -> Result<Self, Ktx2ReadError> {
         let file_size = source.seek(SeekFrom::End(0))?;
         source.rewind()?;
         let mut header = [0; HEADER_SIZE as usize];
         if file_size < u64::from(HEADER_SIZE) {
-            return Err(invalid("truncated KTX2 header"));
+            return Err(Ktx2ReadError::Malformed("truncated KTX2 header".into()));
         }
         source.read_exact(&mut header)?;
         if header[..12] != *MAGIC {
-            return Err(invalid("not a KTX2 identifier"));
+            return Err(Ktx2ReadError::Malformed("not a KTX2 identifier".into()));
         }
         let texture = Texture {
             vk_format: word(&header, 12),
@@ -201,45 +261,49 @@ impl<R: Read + Seek> Ktx2<R> {
             },
             mip_count: word(&header, 40),
         };
-        let format = format(texture.vk_format)?;
-        if word(&header, 16) != 1
-            || word(&header, 28) != 0
-            || word(&header, 32) != 0
-            || word(&header, 36) != 1
-        {
-            return Err(invalid(
-                "expected a plain 2D BC texture (no depth, layers or cube faces)",
-            ));
+        let format = format(texture.vk_format)
+            .map_err(|error| Ktx2ReadError::Unsupported(error.to_string()))?;
+        let faces = word(&header, 36);
+        if word(&header, 16) != 1 || !matches!(faces, 1 | 6) {
+            return Err(Ktx2ReadError::Malformed(PLAIN_2D.into()));
         }
-        if word(&header, 44) != 0 || header[64..80] != [0; 16] {
-            return Err(invalid(
-                "KTX2 supercompression and global data are unsupported",
-            ));
+        if word(&header, 28) != 0 || word(&header, 32) != 0 || faces == 6 {
+            return Err(Ktx2ReadError::Unsupported(PLAIN_2D.into()));
         }
-        validate_chain(&texture)?;
+        if word(&header, 44) != 0 {
+            return Err(Ktx2ReadError::Unsupported(SUPERCOMPRESSION.into()));
+        }
+        if header[64..80] != [0; 16] {
+            return Err(Ktx2ReadError::Malformed(SUPERCOMPRESSION.into()));
+        }
+        validate_chain(&texture).map_err(malformed_io)?;
         let index_end = HEADER_SIZE + ENTRY_SIZE * texture.mip_count;
         if u64::from(index_end) > file_size {
-            return Err(invalid("truncated KTX2 level index"));
+            return Err(Ktx2ReadError::Malformed(
+                "truncated KTX2 level index".into(),
+            ));
         }
         let dfd_offset = word(&header, 48);
         let dfd_length = word(&header, 52);
         let kvd_offset = word(&header, 56);
         let kvd_length = word(&header, 60);
         if dfd_offset != index_end || dfd_length != 28 + 16 * format.channels.len() as u32 {
-            return Err(invalid("invalid DFD offset or unsupported descriptor size"));
+            return Err(Ktx2ReadError::Malformed(
+                "invalid DFD offset or unsupported descriptor size".into(),
+            ));
         }
         let dfd_end = dfd_offset + dfd_length;
         if kvd_offset != (if kvd_length == 0 { 0 } else { dfd_end })
             || !kvd_length.is_multiple_of(4)
             || kvd_length > MAX_KVD_SIZE
         {
-            return Err(invalid(
-                "invalid KVD offset, alignment or size (16 MiB limit)",
+            return Err(Ktx2ReadError::Malformed(
+                "invalid KVD offset, alignment or size (16 MiB limit)".into(),
             ));
         }
         let metadata_end = u64::from(dfd_end) + u64::from(kvd_length);
         if metadata_end > file_size {
-            return Err(invalid("truncated KTX2 metadata"));
+            return Err(Ktx2ReadError::Malformed("truncated KTX2 metadata".into()));
         }
 
         let block = u64::from(format.block_bytes);
@@ -254,7 +318,7 @@ impl<R: Read + Seek> Ktx2<R> {
             let size = mip_size(texture.dimensions, index);
             let blocks = u64::from(size.width.div_ceil(4)) * u64::from(size.height.div_ceil(4));
             if blocks.checked_mul(block) != Some(level.length) || long(&entry, 16) != level.length {
-                return Err(invalid(format!(
+                return Err(Ktx2ReadError::Malformed(format!(
                     "incorrect BC payload length at mip {index}"
                 )));
             }
@@ -267,30 +331,34 @@ impl<R: Read + Seek> Ktx2<R> {
         let first_payload = levels[smallest as usize].offset;
         // Some 8-byte-block inputs have one extra zero block before the mip chain.
         if first_payload != minimum && !(block == 8 && first_payload == minimum + 8) {
-            return Err(invalid(format!("misplaced payload at mip {smallest}")));
+            return Err(Ktx2ReadError::Malformed(format!(
+                "misplaced payload at mip {smallest}"
+            )));
         }
         let mut end = first_payload;
         for (index, level) in levels.iter().enumerate().rev() {
             if level.offset != end || level.length > file_size.saturating_sub(end) {
-                return Err(invalid(format!(
+                return Err(Ktx2ReadError::Malformed(format!(
                     "misplaced or truncated payload at mip {index}"
                 )));
             }
             end += level.length;
         }
         if end != file_size {
-            return Err(invalid("unexpected trailing KTX2 data"));
+            return Err(Ktx2ReadError::Malformed(
+                "unexpected trailing KTX2 data".into(),
+            ));
         }
         let mut dfd = vec![0; dfd_length as usize];
         source.read_exact(&mut dfd)?;
-        validate_dfd(&dfd, &format)?;
+        validate_dfd(&dfd, &format).map_err(malformed_io)?;
         let mut kvd = vec![0; kvd_length as usize];
         source.read_exact(&mut kvd)?;
-        validate_kvd(&kvd)?;
+        validate_kvd(&kvd).map_err(malformed_io)?;
         let mut padding = [0; 15];
         source.read_exact(&mut padding[..(first_payload - metadata_end) as usize])?;
         if padding != [0; 15] {
-            return Err(invalid("nonzero KTX2 mip padding"));
+            return Err(Ktx2ReadError::Malformed("nonzero KTX2 mip padding".into()));
         }
         Ok(Self {
             source,
@@ -303,8 +371,50 @@ impl<R: Read + Seek> Ktx2<R> {
         })
     }
 
+    /// Like [`Self::read_classified`], reporting container errors as `InvalidData`.
+    pub fn read(source: R) -> io::Result<Self> {
+        Self::read_classified(source).map_err(|error| match error {
+            Ktx2ReadError::Unsupported(message) | Ktx2ReadError::Malformed(message) => {
+                invalid(message)
+            }
+            Ktx2ReadError::Io(error) => error,
+        })
+    }
+
     pub fn texture(&self) -> &Texture {
         &self.texture
+    }
+
+    /// Stored compressed payload byte length at zero-based `level`.
+    pub fn payload_length(&self, level: u32) -> io::Result<u64> {
+        self.levels
+            .get(level as usize)
+            .map(|entry| entry.length)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("mip level {level} outside stored chain"),
+                )
+            })
+    }
+
+    /// Sum of validated stored payload lengths over all levels. Not file size, not VRAM.
+    pub fn total_payload_bytes(&self) -> u64 {
+        self.levels.iter().map(|entry| entry.length).sum()
+    }
+
+    /// Choose the largest stored mip fitting a positive cap on both axes.
+    pub fn fit_cap(&self, cap: u32) -> io::Result<CapFit> {
+        Ok(match first_level_for_cap(&self.texture, cap)? {
+            Some((0, dimensions)) => CapFit::Keep { dimensions },
+            Some((first_level, target)) => CapFit::RetainMipTail {
+                first_level,
+                target,
+            },
+            None => CapFit::ReencodingRequired {
+                dimensions: self.texture.dimensions,
+            },
+        })
     }
 
     /// Write a new container starting at `first_level` to an empty destination.

@@ -4,6 +4,7 @@ mod paths;
 #[cfg(windows)]
 mod windows;
 
+pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 
@@ -14,7 +15,6 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-#[cfg(any(windows, test))]
 use std::fs::File;
 use std::fs::{self, Metadata};
 use std::io::Read;
@@ -41,7 +41,7 @@ impl InventoryError {
         }
     }
 
-    fn at(reason: &'static str, path: &str) -> Self {
+    pub(crate) fn at(reason: &'static str, path: &str) -> Self {
         Self {
             local_path: Some(path.into()),
             ..Self::new(reason)
@@ -168,11 +168,22 @@ const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Hash everything; retain only the metadata bytes that the scan consumes.
 fn read_file(
+    root: &Path,
+    path: &str,
+    before: &Stamp,
+    kind: FileKind,
+    on_chunk: &mut impl FnMut(&str, usize),
+) -> Result<(SourceFile, Vec<u8>)> {
+    read_observed(root, path, before, kind, on_chunk, |_| Ok(()))
+}
+
+fn read_observed(
     _root: &Path,
     path: &str,
     before: &Stamp,
     kind: FileKind,
     on_chunk: &mut impl FnMut(&str, usize),
+    inspect: impl FnOnce(&File) -> Result<()>,
 ) -> Result<(SourceFile, Vec<u8>)> {
     let capture = match kind {
         FileKind::Layout | FileKind::Manifest if before.signature.size > METADATA_LIMIT => {
@@ -223,6 +234,9 @@ fn read_file(
     }
     if size != before.signature.size {
         return Err(changed(path));
+    }
+    if kind == FileKind::Ktx2 {
+        inspect(file)?;
     }
     check()?;
     Ok((
@@ -335,13 +349,20 @@ impl Package {
         })
     }
 
-    fn hash_entries(&mut self, on_chunk: &mut impl FnMut(&str, usize)) -> Result<()> {
+    fn hash_entries(
+        &mut self,
+        on_chunk: &mut impl FnMut(&str, usize),
+        mut inspect: impl FnMut(&str, &File) -> Result<()>,
+    ) -> Result<()> {
         for (path, stamp) in &self.stamps {
             if self.inventory.files.contains_key(path) {
                 continue;
             }
             let kind = kind(path);
-            let (mut record, bytes) = read_file(&self.root, path, stamp, kind, on_chunk)?;
+            let (mut record, bytes) =
+                read_observed(&self.root, path, stamp, kind, on_chunk, |file| {
+                    inspect(path, file)
+                })?;
             if matches!(kind, FileKind::Ktx2 | FileKind::Dds) {
                 let companion = format!("{path}.json");
                 record.sidecar = self
@@ -395,7 +416,17 @@ impl Package {
     }
 }
 
-fn scan(sources: &[PathBuf], mut on_chunk: impl FnMut(&str, usize)) -> Result<Inventory> {
+fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Inventory> {
+    scan_with_inspection(sources, on_chunk, |_, _, _| Ok(()))
+}
+
+/// Inspect hashed KTX2 handles before their final signature check. Discard
+/// observations unless the complete inventory passes its final stamp checks.
+pub(crate) fn scan_with_inspection(
+    sources: &[PathBuf],
+    mut on_chunk: impl FnMut(&str, usize),
+    mut inspect: impl FnMut(&str, &str, &File) -> Result<()>,
+) -> Result<Inventory> {
     let roots = paths::checked_sources(sources, &[])?;
     let mut identifiers = BTreeSet::new();
     let mut selected = Vec::new();
@@ -413,7 +444,7 @@ fn scan(sources: &[PathBuf], mut on_chunk: impl FnMut(&str, usize)) -> Result<In
     }
     for (id, _, package) in &mut selected {
         package
-            .hash_entries(&mut on_chunk)
+            .hash_entries(&mut on_chunk, |path, file| inspect(id, path, file))
             .map_err(|e| e.in_package(id))?;
     }
     for (id, source, package) in &selected {

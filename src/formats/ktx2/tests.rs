@@ -329,3 +329,75 @@ fn truncation_after_index_validation_fails_the_streaming_write() {
     let error = ktx.write_mip_tail(1, io::sink()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
 }
+
+#[test]
+fn header_declarations_distinguish_unsupported_from_malformed() {
+    use Ktx2ReadError::{Malformed, Unsupported};
+    for (offset, value, unsupported) in [
+        (12, 141u32, true),
+        (28, 1, true),
+        (32, 1, true),
+        (36, 6, true),
+        (44, 1, true),
+        (16, 2, false),
+        (36, 0, false),
+        (36, 2, false),
+        (64, 4, false),
+    ] {
+        let mut bytes = fixture::texture(142, 8, 8, 2, &[]);
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        let message = match Ktx2::read_classified(Cursor::new(&bytes)) {
+            Err(Unsupported(message)) if unsupported => message,
+            Err(Malformed(message)) if !unsupported => message,
+            _ => panic!("wrong classification for {value} at offset {offset}"),
+        };
+        assert!(
+            matches!(Ktx2::read(Cursor::new(&bytes)), Err(e) if e.kind() == io::ErrorKind::InvalidData && e.to_string() == message)
+        );
+    }
+}
+
+#[test]
+fn stream_invalid_data_remains_an_io_error() {
+    struct BrokenRead;
+    impl Seek for BrokenRead {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            Ok(if pos == SeekFrom::End(0) { 80 } else { 0 })
+        }
+    }
+    impl Read for BrokenRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::InvalidData, "stream failure"))
+        }
+    }
+    assert!(
+        matches!(Ktx2::read_classified(BrokenRead), Err(Ktx2ReadError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+    );
+    assert!(matches!(Ktx2::read(BrokenRead), Err(e) if e.to_string() == "stream failure"));
+}
+
+#[test]
+fn inspected_mips_report_payload_bytes_and_cap_fit() -> io::Result<()> {
+    let ktx = Ktx2::read(Cursor::new(fixture::texture(133, 16, 8, 2, KVD)))?;
+    assert_eq!((ktx.payload_length(0)?, ktx.payload_length(1)?), (64, 16));
+    assert_eq!(ktx.total_payload_bytes(), 80);
+    assert!(matches!(ktx.payload_length(2), Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+    let dimensions = Dimensions {
+        width: 16,
+        height: 8,
+    };
+    assert_eq!(ktx.fit_cap(16)?, CapFit::Keep { dimensions });
+    assert_eq!(
+        ktx.fit_cap(8)?,
+        CapFit::RetainMipTail {
+            first_level: 1,
+            target: Dimensions {
+                width: 8,
+                height: 4
+            }
+        }
+    );
+    assert_eq!(ktx.fit_cap(7)?, CapFit::ReencodingRequired { dimensions });
+    assert!(matches!(ktx.fit_cap(0), Err(e) if e.kind() == io::ErrorKind::InvalidInput));
+    Ok(())
+}

@@ -97,6 +97,20 @@ pub struct Plan {
 pub struct Decision {
     pub reason: String,
     pub action: TextureAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_estimate: Option<PayloadEstimate>,
+}
+
+/// Compressed bytes estimated solely from validated stored level lengths.
+/// These are neither file sizes nor estimates or measurements of resident VRAM.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PayloadEstimate {
+    /// All stored source levels.
+    pub source_payload_bytes: u64,
+    /// Retained levels, including the complete source chain when kept.
+    pub result_payload_bytes: u64,
+    /// Zero for a kept texture; equals the result payload for a written mip tail.
+    pub overlay_payload_bytes: u64,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -111,6 +125,8 @@ pub enum TextureAction {
     },
     /// No build output is possible; the decision's reason explains why.
     Blocked,
+    /// Excluded without blocking other texture replacements.
+    Unsupported,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -209,12 +225,14 @@ mod tests {
             Decision {
                 reason: "no mip fits".into(),
                 action: TextureAction::Blocked,
+                payload_estimate: None,
             },
         );
         decisions.insert(
             "textures/a.ktx2".into(),
             Decision {
                 reason: "level 1 fits".into(),
+                payload_estimate: None,
                 action: TextureAction::RetainMipTail {
                     first_level: 1,
                     target: Dimensions {
