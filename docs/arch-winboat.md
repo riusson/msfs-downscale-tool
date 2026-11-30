@@ -14,8 +14,8 @@ df -h "$HOME"  # Substitute the intended VM storage directory if different.
 podman info --format 'rootless={{.Host.Security.Rootless}}'
 podman --version
 podman-compose --version
-xfreerdp /version  # Use xfreerdp3 if installed under that name.
-xfreerdp /buildconfig
+xfreerdp3 /version  # Use xfreerdp if installed under that name.
+xfreerdp3 /buildconfig
 ```
 
 Look for accessible KVM, at least two CPU threads and 4 GiB RAM, rootless Podman 4 or newer, and FreeRDP 3.x with sound support (PulseAudio or ALSA). If the KVM check prints nothing, check firmware virtualization, the KVM kernel module and your user's access to `/dev/kvm`. Upstream's 32 GB free-space minimum covers the VM setup; a Windows development guest also needs room for updates, MSVC, the SDK and Cargo. Budget around 100 GB for the guest disk, check the host volume has room for it to grow, and compare guest free space against the Visual Studio Installer's estimate before installing.
@@ -71,6 +71,6 @@ Scaffold revision: `09b75931c1872d8ed0db8ddb407a0d162cad78ca` (issue #1).
 | Environment | Toolchain | Build / fmt / Clippy | Tests | CLI `--help` |
 | --- | --- | --- | --- | --- |
 | Arch, rootless Podman 6.2.1, Linux x86_64 | rustc and Cargo 1.100.0, rustfmt 1.11.0-stable, Clippy 0.1.100 | All exited 0 | 6 model tests and 1 CLI test passed | Exit 0: `Usage: msfs-downscale [--help \| --version]` |
-| WinBoat Windows x64, guest-local NTFS | Pending: no configured guest or FreeRDP client on the host used for the Linux run | Not run | Not run | Not run |
+| WinBoat 0.9.2, Windows 11 Enterprise LTSC Evaluation (build 26100), guest-local NTFS | rustc and Cargo 1.100.0 (`x86_64-pc-windows-msvc`), rustfmt 1.11.0-stable, Clippy 0.1.100; MSVC 14.44.35207, SDK 10.0.26100.0 | All exited 0 | 6 model tests and 1 CLI test passed | Exit 0: `Usage: msfs-downscale [--help \| --version]` |
 
-The Windows row needs a native guest run at the same revision. These scaffold checks do not test MSFS loading or rollback.
+For the Windows run, the guest had no GitHub credentials. We transferred a Git bundle over FreeRDP 3.33.1, fetched it into `C:\src\msfs-downscale-tool` and verified the SHA before building there. `--version` printed `msfs-downscale 0.1.0`. These scaffold checks do not test MSFS loading or rollback.
