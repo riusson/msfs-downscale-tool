@@ -119,7 +119,16 @@ fn rejects_blocked_forged_stale_and_low_space_before_staging() {
     let mut plan = plan_aggressive(&sources, 1).unwrap();
     assert!(run(&plan).to_string().contains("blocked"));
     plan = plan_aggressive(&sources, 8).unwrap();
-    let err = build(&sources, &plan, &dest, &work, |_| false, |_| Ok(0)).unwrap_err();
+    let err = build(
+        &sources,
+        plan.max_dimension,
+        &plan_id(&plan).unwrap(),
+        &dest,
+        &work,
+        |_| false,
+        |_| Ok(0),
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     plan.packages
         .get_mut("synthetic-base")
@@ -136,12 +145,11 @@ fn rejects_blocked_forged_stale_and_low_space_before_staging() {
 #[test]
 fn cross_volume_build_stops_before_space_check_or_staging() {
     let f = Fixture::new();
-    let work = f.0.join("work");
-    fs::create_dir(&work).unwrap();
+    let work = f.0.join("missing/work");
     let id = |path: &Path| {
         platform::volume_id(&Dir::open_ambient_dir(path, ambient_authority()).unwrap()).unwrap()
     };
-    let work_volume = id(&work);
+    let work_volume = id(&f.0);
     let configured = std::env::var_os("MSFS_TEST_SECOND_VOLUME_DIR").map(PathBuf::from);
     let second = if let Some(path) = configured {
         assert_ne!(
@@ -168,14 +176,15 @@ fn cross_volume_build_stops_before_space_check_or_staging() {
         };
         path
     };
-    let sources = [base(&f)];
-    let plan = plan_aggressive(&sources, 8).unwrap();
+    let sources = [f.0.join("no-manifest-or-layout")];
+    fs::create_dir(&sources[0]).unwrap();
     let dest = second
         .join(f.0.file_name().unwrap())
-        .with_extension("overlay");
+        .join("missing/overlay");
     let error = build(
         &sources,
-        &plan,
+        8,
+        "unapproved",
         &dest,
         &work,
         |_| false,
@@ -189,7 +198,25 @@ fn cross_volume_build_stops_before_space_check_or_staging() {
             .contains("work directory and destination parent")
     );
     assert!(!dest.exists());
-    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+    assert!(!dest.parent().unwrap().exists());
+    assert!(!work.parent().unwrap().exists());
+}
+
+#[test]
+fn cancelling_the_id_based_build_scan_creates_no_directories() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("missing-output/bundle");
+    let work = f.0.join("missing-work/staging");
+    let checked = Cell::new(false);
+    let error = build_aggressive_by_id(&sources, 8, &plan_id(&plan).unwrap(), &dest, &work, || {
+        checked.replace(true)
+    })
+    .unwrap_err();
+    assert!(error.to_string().contains("cancelled"));
+    assert!(!dest.parent().unwrap().exists() && !work.parent().unwrap().exists());
+    assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
 }
 
 #[test]
@@ -225,7 +252,8 @@ fn writable_directory_handles_do_not_authorize_retargeted_output() {
     let moved = sources[0].join("moved-parent");
     let err = build(
         &sources,
-        &plan,
+        plan.max_dimension,
+        &plan_id(&plan).unwrap(),
         &dest,
         &work,
         |checkpoint| {
@@ -283,7 +311,8 @@ fn sources_are_guarded_during_the_final_stamp_walk() {
     let dest = f.0.join("second");
     let result = build(
         &sources,
-        &plan,
+        plan.max_dimension,
+        &plan_id(&plan).unwrap(),
         &dest,
         &work,
         |checkpoint| {
@@ -329,7 +358,8 @@ fn package_swap_during_final_stamps_never_publishes_a_substitute() {
     let tried = Cell::new(false);
     let result = build(
         &sources,
-        &plan,
+        plan.max_dimension,
+        &plan_id(&plan).unwrap(),
         &dest,
         &work,
         |checkpoint| {
@@ -376,7 +406,8 @@ fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() 
         let started_walk = Cell::new(false);
         let error = build(
             &sources,
-            &plan,
+            plan.max_dimension,
+            &plan_id(&plan).unwrap(),
             &dest,
             &work,
             |checkpoint| match checkpoint {

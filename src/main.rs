@@ -1,10 +1,9 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use msfs_downscale::build::build_aggressive;
+use msfs_downscale::build::{build_aggressive_by_id, plan_id, preflight_build};
 use msfs_downscale::inventory::validate_roots;
 use msfs_downscale::models::{BuildReport, Inventory, Plan, TextureAction};
 use msfs_downscale::planning::{PlanError, preview_aggressive};
 use msfs_downscale::validation::verify_completed_with_cancel;
-use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -172,50 +171,43 @@ fn show_report(report: &BuildReport, paths: &PackagePaths) -> io::Result<()> {
     )
 }
 
-fn preview_or_build(paths: &BuildPaths, expected: Option<&str>) -> Result<(), Failure> {
+fn preview(paths: &BuildPaths) -> Result<(), Failure> {
     let package = &paths.package;
     let sources = std::slice::from_ref(&package.source);
-    validate_roots(sources, &[package.output.clone(), paths.work.clone()])
+    preflight_build(sources, &package.output, &paths.work)
         .map_err(|e| Failure(3, format!("check source/output/work paths: {e}")))?;
-    if package.output.try_exists()? {
-        return Err(Failure(
-            3,
-            format!(
-                "output already exists: {}; choose a new bundle directory",
-                package.output.display()
-            ),
-        ));
-    }
     let (plan, inventory) = snapshot(package)?;
     let mut out = io::stdout().lock();
     show_preview(&mut out, &plan, &inventory)?;
-    let mut hash = Sha256::new();
-    serde_json::to_writer(&mut hash, &plan).map_err(io::Error::from)?;
-    let id = format!("{:x}", hash.finalize());
+    let id = plan_id(&plan)?;
     if cancelled() {
         return Err(Failure(130, "cancelled".into()));
     }
     writeln!(out, "Plan ID: {id}")?;
     out.flush()?;
-    drop(out);
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    if expected != id {
-        return Err(Failure(
-            3,
-            "plan ID differs; run preview again and review its changes".into(),
-        ));
-    }
+    Ok(())
+}
+
+fn build(paths: &BuildPaths, expected: &str) -> Result<(), Failure> {
+    let package = &paths.package;
     eprintln!("Building and verifying staged bundle…");
-    let report = build_aggressive(sources, &plan, &package.output, &paths.work, cancelled)
-        .map_err(|e| {
-            let code = match e.kind() {
-                io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidInput => 3,
-                _ => 1,
-            };
-            Failure(code, format!("build {}: {e}", package.output.display()))
-        })?;
+    let report = build_aggressive_by_id(
+        std::slice::from_ref(&package.source),
+        2048,
+        expected,
+        &package.output,
+        &paths.work,
+        cancelled,
+    )
+    .map_err(|e| {
+        let code = match e.kind() {
+            io::ErrorKind::AlreadyExists
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::CrossesDevices => 3,
+            _ => 1,
+        };
+        Failure(code, format!("build {}: {e}", package.output.display()))
+    })?;
     show_report(&report, package)?;
     Ok(())
 }
@@ -224,8 +216,8 @@ fn run(command: Command) -> Result<(), Failure> {
     ctrlc::set_handler(|| CANCELLED.store(true, Ordering::Relaxed))
         .map_err(|e| Failure(1, format!("cannot install Ctrl+C handler: {e}")))?;
     match command {
-        Command::Preview(paths) => preview_or_build(&paths, None),
-        Command::Build { paths, expect_plan } => preview_or_build(&paths, Some(&expect_plan)),
+        Command::Preview(paths) => preview(&paths),
+        Command::Build { paths, expect_plan } => build(&paths, &expect_plan),
         Command::Verify(paths) => {
             let sources = std::slice::from_ref(&paths.source);
             validate_roots(sources, std::slice::from_ref(&paths.output))

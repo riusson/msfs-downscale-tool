@@ -51,7 +51,11 @@ $plan = Read-Host 'Reviewed Plan ID'
 if ($LASTEXITCODE -eq 0) { & $cli verify --source $source --output $output }
 ```
 
-Preview writes nothing. It lists changes, kept textures, exclusions, blockers, and estimated compressed mip bytes. That estimate excludes sidecars, headers, padding and package metadata. Build checks the reviewed plan ID against the current source, stages and verifies the files, then publishes the bundle without replacing an existing one. Verify independently rebuilds the expected plan from the source, checks it against the saved plan, compares the retained mip bytes, and rehashes the source. It does not modify either directory.
+Preview and build check the work and output locations before scanning the aircraft. Put the work directory on the output volume (on Linux, use the same mount, even for bind mounts of the same filesystem). Neither directory needs to exist yet.
+
+Preview writes nothing. It lists changes, kept textures, exclusions, blockers, and estimated compressed mip bytes. That estimate excludes sidecars, headers, padding and package metadata. Build checks the reviewed plan ID during its own source scan, then stages and independently verifies the files before publishing a new bundle.
+
+Verify compares the current source snapshot with the one recorded in the bundle. If they differ, review a fresh preview and build to a new output directory. With matching snapshots, verify checks the saved plan, retained mip bytes, package files and full source hashes. It does not modify either directory.
 
 Progress and diagnostics go to stderr; reports and the `Plan ID:` line go to stdout. Press Ctrl+C to request cancellation. Exit codes: `0` success, `1` operational error (for example insufficient disk space), `2` argument error, `3` invalid paths, source, blocked or stale plan, `4` verification mismatch, `130` cancelled. A cancelled build before publication leaves no installable bundle. Never install from the work directory.
 

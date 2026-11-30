@@ -87,11 +87,10 @@ fn verify_distinguishes_source_mismatch_from_unexpected_bundle_entries() {
     let f = Fixture::new();
     let source = f.package(
         "base",
-        &[
-            ("wing.ktx2", &ktx2::texture(142, 4096, 8, 3, &[])),
-            ("aircraft.cfg", b"v1"),
-        ],
+        &[("wing.ktx2", &ktx2::texture(142, 4096, 8, 3, &[]))],
     );
+    let manifest = source.join("manifest.json");
+    fs::write(&manifest, br#"{"package_version":"1.0"}"#).unwrap();
     let bundle = f.0.join("bundle");
     let preview = stdout(command("preview", &source, &bundle).output().unwrap(), 0);
     stdout(
@@ -106,12 +105,14 @@ fn verify_distinguishes_source_mismatch_from_unexpected_bundle_entries() {
         assert_eq!(result.status.code(), Some(4));
         String::from_utf8(result.stderr).unwrap()
     };
-    fs::write(source.join("aircraft.cfg"), b"v2").unwrap();
+    let saved = fs::read(bundle.join("build-report.json")).unwrap();
+    fs::write(&manifest, br#"{"package_version":"1.1"}"#).unwrap();
     let mismatch = verify();
     for detail in ["source fingerprint", "rerun preview", "build a new bundle"] {
         assert!(mismatch.contains(detail), "{mismatch}");
     }
-    fs::write(source.join("aircraft.cfg"), b"v1").unwrap();
+    assert_eq!(fs::read(bundle.join("build-report.json")).unwrap(), saved);
+    fs::write(&manifest, br#"{"package_version":"1.0"}"#).unwrap();
     fs::write(bundle.join("extra.txt"), b"extra").unwrap();
     let unexpected = verify();
     assert!(
@@ -172,7 +173,7 @@ fn preview_build_verify_and_detect_tampering() {
     fs::write(source.join("aircraft.cfg"), b"v2").unwrap();
     let stale = build();
     assert!(String::from_utf8_lossy(&stale.stderr).contains("plan ID differs"));
-    stdout(stale, 3);
+    assert!(!stdout(stale, 3).contains("Plan ID:"));
     assert!(!bundle.exists() && !f.0.join("staging").exists());
     fs::write(source.join("aircraft.cfg"), b"v1").unwrap();
     stdout(build(), 0);
@@ -188,6 +189,43 @@ fn preview_build_verify_and_detect_tampering() {
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("plan.json"));
     stdout(mismatch, 4);
     assert_eq!(fs::read(source.join("livrée/wing.ktx2")).unwrap(), texture);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_mount_paths_fail_before_preview_or_build_scans_the_package() {
+    use std::os::unix::fs::MetadataExt;
+    let f = Fixture::new();
+    let second = Path::new("/dev/shm");
+    if !second.is_dir() || fs::metadata(second).unwrap().dev() == fs::metadata(&f.0).unwrap().dev()
+    {
+        eprintln!("SKIP: /dev/shm is not a second filesystem");
+        return;
+    }
+    let source = f.0.join("no-manifest-or-layout");
+    fs::create_dir(&source).unwrap();
+    let output_parent = f.0.join("missing");
+    let output = output_parent.join("bundle");
+    let work_parent = second.join(f.0.file_name().unwrap());
+    let work = work_parent.join("staging");
+    for action in ["preview", "build"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_msfs-downscale"));
+        cmd.arg(action)
+            .arg("--source")
+            .arg(&source)
+            .arg("--work")
+            .arg(&work)
+            .arg("--output")
+            .arg(&output);
+        if action == "build" {
+            cmd.args(["--expect-plan", "unapproved"]);
+        }
+        let result = cmd.output().unwrap();
+        let detail = String::from_utf8_lossy(&result.stderr);
+        assert!(detail.contains("same filesystem"), "{detail}");
+        assert!(!stdout(result, 3).contains("Plan ID:"));
+        assert!(!output_parent.exists() && !work_parent.exists());
+    }
 }
 
 #[test]

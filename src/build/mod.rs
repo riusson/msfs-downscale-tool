@@ -23,6 +23,10 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+fn invalid_input(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
 pub(crate) fn local(error: InventoryError) -> io::Error {
     invalid(error.local_detail())
 }
@@ -117,7 +121,10 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
         bytes = bytes.saturating_add(package.files["manifest.json"].size);
         for (path, row) in rows {
             if row.action == TextureAction::Blocked {
-                return Err(invalid(format!("blocked: {id}/{path}: {}", row.reason)));
+                return Err(invalid_input(format!(
+                    "blocked: {id}/{path}: {}",
+                    row.reason
+                )));
             }
             if !matches!(row.action, TextureAction::RetainMipTail { .. }) {
                 continue;
@@ -141,7 +148,7 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
         }
     }
     if !changed {
-        return Err(invalid("no textures to replace"));
+        return Err(invalid_input("no textures to replace"));
     }
     Ok(bytes)
 }
@@ -159,6 +166,48 @@ fn materialize(path: &Path) -> io::Result<Dir> {
     Ok(dir)
 }
 
+fn check_publish_volume(work: &Dir, parent: &Dir) -> io::Result<()> {
+    if platform::volume_id(work)? != platform::volume_id(parent)? {
+        return Err(io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            "choose a work directory and destination parent on the same filesystem (same mount on Linux)",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the proposed build paths without creating them or reading package contents.
+pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
+    validate_roots(sources, &[destination.to_owned(), work.to_owned()])
+        .map_err(|e| invalid_input(e.local_detail()))?;
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "output already exists: {}; choose a new bundle directory",
+                    destination.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    let ancestor = |path: &Path| {
+        let absolute = std::path::absolute(path)?;
+        let (existing, _) = inventory::resolved_root(&absolute, true).map_err(local)?;
+        Dir::open_ambient_dir(existing, ambient_authority())
+    };
+    check_publish_volume(&ancestor(work)?, &ancestor(destination)?)
+}
+
+/// SHA-256 of the compact, deterministically ordered plan JSON used by preview.
+pub fn plan_id(plan: &Plan) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, plan)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
 /// The destination is a new bundle directory. Its parent and `work` must
 /// be on the same local filesystem for an atomic, no-replace publication.
 /// `cancelled` is checked during scans, between writes and before publication.
@@ -169,9 +218,29 @@ pub fn build_aggressive(
     work: &Path,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<BuildReport> {
+    build_aggressive_by_id(
+        sources,
+        approved.max_dimension,
+        &plan_id(approved)?,
+        destination,
+        work,
+        cancelled,
+    )
+}
+
+/// Build only if the fresh pre-stage snapshot matches the ID reviewed in preview.
+pub fn build_aggressive_by_id(
+    sources: &[PathBuf],
+    max_dimension: u32,
+    expected_id: &str,
+    destination: &Path,
+    work: &Path,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<BuildReport> {
     build(
         sources,
-        approved,
+        max_dimension,
+        expected_id,
         destination,
         work,
         |_| cancelled(),
@@ -188,14 +257,15 @@ enum Checkpoint {
 
 fn build(
     sources: &[PathBuf],
-    approved: &Plan,
+    max_dimension: u32,
+    expected_id: &str,
     destination: &Path,
     work: &Path,
     cancelled: impl Fn(Checkpoint) -> bool,
     available: impl FnOnce(&Dir) -> io::Result<u64>,
 ) -> io::Result<BuildReport> {
+    preflight_build(sources, destination, work)?;
     let writable = [destination.to_owned(), work.to_owned()];
-    validate_roots(sources, &writable).map_err(local)?;
     let destination = std::path::absolute(destination)?;
     let name = destination
         .file_name()
@@ -203,16 +273,6 @@ fn build(
     let parent_path = destination
         .parent()
         .ok_or_else(|| invalid("missing destination parent"))?;
-    match fs::symlink_metadata(&destination) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "destination already exists",
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
-    }
     let check = |checkpoint| {
         if cancelled(checkpoint) {
             Err(io::Error::other("build cancelled"))
@@ -229,28 +289,23 @@ fn build(
     };
 
     check(Checkpoint::Building)?;
-    let (fresh, inventory) = aggressive_snapshot(sources, approved.max_dimension, on_chunk)
-        .map_err(|e| match e {
-            crate::planning::PlanError::Scan(e) => local(e),
-            _ => invalid(e.to_string()),
+    let (fresh, inventory) =
+        aggressive_snapshot(sources, max_dimension, on_chunk).map_err(|e| match e {
+            crate::planning::PlanError::Scan(e) => invalid_input(e.local_detail()),
+            _ => invalid_input(e.to_string()),
         })?;
-    if fresh != *approved {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "approved plan differs from current Aggressive preview",
+    let required = required_space(&fresh, &inventory)?;
+    if plan_id(&fresh)? != expected_id {
+        return Err(invalid_input(
+            "plan ID differs; run preview again and review its changes",
         ));
     }
-    let required = required_space(&fresh, &inventory)?;
+    check(Checkpoint::Building)?;
     validate_roots(sources, &writable).map_err(local)?;
     let work = materialize(&std::path::absolute(work)?)?;
     let parent = materialize(parent_path)?;
     validate_roots(sources, &writable).map_err(local)?;
-    if platform::volume_id(&work)? != platform::volume_id(&parent)? {
-        return Err(io::Error::new(
-            io::ErrorKind::CrossesDevices,
-            "choose a work directory and destination parent on the same filesystem",
-        ));
-    }
+    check_publish_volume(&work, &parent)?;
     let available = available(&work)?;
     if required > available {
         return Err(io::Error::new(
