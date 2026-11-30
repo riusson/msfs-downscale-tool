@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::{fmt, marker::PhantomData};
 
-use serde::{Deserialize, Serialize};
+use serde::de::{Error, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Inventory and plan readers reject missing or unknown versions.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -22,6 +24,7 @@ pub struct Inventory {
     /// Identifies the complete snapshot of the selected source packages.
     pub source_fingerprint: String,
     /// Keyed by package identifier.
+    #[serde(deserialize_with = "read_unique_map")]
     pub packages: BTreeMap<String, PackageInventory>,
 }
 
@@ -29,6 +32,7 @@ pub struct Inventory {
 pub struct PackageInventory {
     pub package_version: String,
     /// Keyed by slash-separated virtual path within this package.
+    #[serde(deserialize_with = "read_unique_map")]
     pub textures: BTreeMap<String, Texture>,
 }
 
@@ -55,6 +59,7 @@ pub struct Plan {
     pub mode: Mode,
     pub max_dimension: u32,
     /// Same package identifiers and virtual paths as the source inventory.
+    #[serde(deserialize_with = "read_plan_packages")]
     pub packages: BTreeMap<String, BTreeMap<String, Decision>>,
 }
 
@@ -92,6 +97,55 @@ pub struct BuildReport {
     pub written_textures: u64,
     /// On-disk texture bytes, excluding sidecars and package metadata.
     pub written_texture_bytes: u64,
+}
+
+fn read_unique_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct UniqueMap<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for UniqueMap<T> {
+        type Value = BTreeMap<String, T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map with unique keys")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut input: A) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some(key) = input.next_key::<String>()? {
+                match entries.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(input.next_value()?);
+                    }
+                    Entry::Occupied(entry) => {
+                        return Err(A::Error::custom(format!("duplicate key {:?}", entry.key())));
+                    }
+                }
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueMap(PhantomData))
+}
+
+fn read_plan_packages<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, BTreeMap<String, Decision>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    struct Decisions(#[serde(deserialize_with = "read_unique_map")] BTreeMap<String, Decision>);
+
+    let packages = read_unique_map(deserializer)?;
+    Ok(packages
+        .into_iter()
+        .map(|(id, Decisions(paths))| (id, paths))
+        .collect())
 }
 
 #[cfg(test)]
@@ -153,6 +207,72 @@ mod tests {
             encoded.find("textures/a.ktx2").unwrap() < encoded.find("textures/z.ktx2").unwrap()
         );
         assert_eq!(serde_json::from_str::<Plan>(&encoded).unwrap(), plan);
+    }
+
+    #[test]
+    fn v1_plan_preserves_the_saved_mip_decision() {
+        let document = json!({
+            "schema_version": "V1", "source_fingerprint": "test", "rule_revision": "test",
+            "mode": "aggressive", "max_dimension": 2048,
+            "packages": {"base": {"a.ktx2": {
+                "reason": "level 1 fits",
+                "action": {"method": "retain_mip_tail", "first_level": 1,
+                           "target": {"width": 2048, "height": 512}}
+            }}}
+        });
+        let plan: Plan = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(
+            plan.packages["base"]["a.ktx2"].action,
+            TextureAction::RetainMipTail {
+                first_level: 1,
+                target: Dimensions {
+                    width: 2048,
+                    height: 512
+                },
+            }
+        );
+        assert_eq!(serde_json::to_value(plan).unwrap(), document);
+    }
+
+    #[test]
+    fn inventory_requires_unique_packages_and_unique_paths_per_package() {
+        let texture =
+            r#""a.ktx2":{"dimensions":{"width":512,"height":512},"mip_count":1,"vk_format":142}"#;
+        let package =
+            |textures: &str| format!(r#"{{"package_version":"1","textures":{{{textures}}}}}"#);
+        let read = |packages: &str| {
+            serde_json::from_str::<Inventory>(&format!(
+                r#"{{"schema_version":"V1","source_fingerprint":"test","packages":{{{packages}}}}}"#
+            ))
+        };
+
+        let base = package(texture);
+        let valid = read(&format!(r#""base":{base},"other":{base}"#)).unwrap();
+        assert_eq!(valid.packages.len(), 2);
+        let err = read(&format!(r#""base":{base},"base":{base}"#)).unwrap_err();
+        assert!(err.to_string().contains("base"), "{err}");
+        let repeated_path = package(&format!("{texture},{texture}"));
+        let err = read(&format!(r#""base":{repeated_path}"#)).unwrap_err();
+        assert!(err.to_string().contains("a.ktx2"), "{err}");
+    }
+
+    #[test]
+    fn plan_requires_unique_packages_and_unique_paths_per_package() {
+        let blocked = r#""a.ktx2":{"reason":"no mip fits","action":{"method":"blocked"}}"#;
+        let keep = r#""a.ktx2":{"reason":"within cap","action":{"method":"keep","dimensions":{"width":512,"height":512}}}"#;
+        let read = |packages: &str| {
+            serde_json::from_str::<Plan>(&format!(
+                r#"{{"schema_version":"V1","source_fingerprint":"test","rule_revision":"test",
+                 "mode":"aggressive","max_dimension":2048,"packages":{{{packages}}}}}"#
+            ))
+        };
+
+        let valid = read(&format!(r#""base":{{{blocked}}},"other":{{{keep}}}"#)).unwrap();
+        assert_eq!(valid.packages.len(), 2);
+        let err = read(&format!(r#""base":{{{blocked}}},"base":{{{keep}}}"#)).unwrap_err();
+        assert!(err.to_string().contains("base"), "{err}");
+        let err = read(&format!(r#""base":{{{blocked},{keep}}}"#)).unwrap_err();
+        assert!(err.to_string().contains("a.ktx2"), "{err}");
     }
 
     #[test]
