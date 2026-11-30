@@ -418,21 +418,33 @@ fn resolves_links_and_rejects_escape_case_only_siblings_and_dangling_roots() {
 }
 
 #[cfg(windows)]
+fn junction(alias: &Path, target: &Path) {
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ErrorAction Stop -ItemType Junction -Path $env:TEST_ALIAS -Target $env:TEST_TARGET | Out-Null"])
+        .env("TEST_ALIAS", alias)
+        .env("TEST_TARGET", target)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(windows)]
 #[test]
 fn rejects_junction_escape_and_nonexistent_output_under_aliased_source() {
     let f = Fixture::new();
     let base = f.package("base", &[]);
     let other = f.package("other", &[("outside.cfg", b"abc")]);
     let alias = base.join("Alias été");
-    let status = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-            "New-Item -ErrorAction Stop -ItemType Junction -Path $env:TEST_ALIAS -Target $env:TEST_TARGET | Out-Null"])
-        .env("TEST_ALIAS", &alias)
-        .env("TEST_TARGET", &other)
-        .status()
-        .unwrap();
-    assert!(status.success());
+    junction(&alias, &other);
+    let second = f.0.join("Second alias");
+    junction(&second, &other);
     assert_eq!(fs::read(alias.join("outside.cfg")).unwrap(), b"abc");
+    assert!(validate_roots(&[alias.clone(), second.clone()], &[]).is_err());
+    let third = f.package("independent", &[]);
+    let local = std::slice::from_ref(&third);
+    assert!(validate_roots(local, &[alias.join("out"), second.join("OUT/deeper")]).is_err());
+    validate_roots(local, &[alias.join("out"), second.join("work")]).unwrap();
     assert!(validate_roots(&[other], &[alias.join("new/work")]).is_err());
     layout(&base, &[("Alias été/outside.cfg", 3)]);
     assert!(open_source_file(&base, "Alias été/outside.cfg").is_err());
@@ -440,6 +452,62 @@ fn rejects_junction_escape_and_nonexistent_output_under_aliased_source() {
         scan_packages(&[base], None).unwrap_err().to_string(),
         "source file resolves outside package"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn rechecks_held_file_identity_after_an_in_package_junction_changes() {
+    let f = Fixture::new();
+    let root = f.package("base", &[("old/x.cfg", b"old"), ("new/x.cfg", b"new")]);
+    let modified = fs::metadata(root.join("old/x.cfg"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    File::options()
+        .write(true)
+        .open(root.join("new/x.cfg"))
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let current = root.join("current");
+    junction(&current, &root.join("old"));
+    let entry = "current/x.cfg";
+    layout(&root, &[(entry, 3)]);
+    let error = scan(std::slice::from_ref(&root), |path, _| {
+        if path == entry {
+            fs::remove_dir(&current).unwrap();
+            junction(&current, &root.join("new"));
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "source file changed during inventory");
+    assert_eq!(error.local_path.as_deref(), Some(entry));
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "set MSFS_TEST_SECOND_VOLUME_DIR to an existing directory on another local volume"]
+fn distinct_local_volumes_allow_missing_work_directory() {
+    let f = Fixture::new();
+    let source = f.package("package", &[]);
+    let second = PathBuf::from(
+        std::env::var_os("MSFS_TEST_SECOND_VOLUME_DIR")
+            .expect("supply a directory on another local volume"),
+    );
+    let serial = |p: &Path| {
+        windows::identity(&windows::directory(p).unwrap())
+            .unwrap()
+            .0
+    };
+    assert_ne!(
+        serial(&source),
+        serial(&second),
+        "fixture must use different volumes"
+    );
+    let work = second.join(f.0.file_name().unwrap()).join("work");
+    assert!(!work.exists());
+    validate_roots(&[source], std::slice::from_ref(&work)).unwrap();
+    assert!(!work.exists());
 }
 
 #[test]
@@ -473,6 +541,7 @@ fn large_payload_is_hashed_in_bounded_chunks_without_retaining_it() {
     assert_eq!(file.sha256, format!("{:x}", expected.finalize()));
 }
 
+#[cfg(not(windows))]
 #[test]
 fn detects_changes_to_current_earlier_and_later_scan_inputs() {
     let f = Fixture::new();
@@ -499,6 +568,52 @@ fn detects_changes_to_current_earlier_and_later_scan_inputs() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_holds_inputs_across_packages_and_releases_them_after_scan() {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    let f = Fixture::new();
+    let first = f.package("first", &[("a.cfg", b"first")]);
+    let second = f.package(
+        "second",
+        &[("b.glb", &vec![0; CHUNK + 1]), ("c.cfg", b"later")],
+    );
+    let sources = [first.clone(), second.clone()];
+    let expected = scan_packages(&sources, None).unwrap();
+    let mut checked = false;
+    let actual = scan(&sources, |path, _| {
+        if path == "b.glb" && !checked {
+            for file in [
+                first.join("manifest.json"),
+                first.join("a.cfg"),
+                second.join("layout.json"),
+                second.join("b.glb"),
+                second.join("c.cfg"),
+            ] {
+                // Even a same-size in-place update cannot open an input for writing.
+                let err = File::options().write(true).open(file).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+            }
+            checked = true;
+        }
+    })
+    .unwrap();
+    assert!(checked);
+    assert_eq!(actual, expected);
+    let writer = File::options()
+        .write(true)
+        .open(second.join("c.cfg"))
+        .unwrap();
+    let err = scan_packages(&sources, None).unwrap_err();
+    assert_eq!(err.local_path.as_deref(), Some("c.cfg"));
+    File::options()
+        .write(true)
+        .open(first.join("a.cfg"))
+        .unwrap();
+    drop(writer);
+    assert_eq!(scan_packages(&sources, None).unwrap(), expected);
+}
+
 #[test]
 fn build_boundaries_rehash_even_same_size_changes() {
     let f = Fixture::new();
@@ -510,6 +625,10 @@ fn build_boundaries_rehash_even_same_size_changes() {
             ("m.glb", b"model"),
         ],
     );
+    let layout_file = root.join("layout.json");
+    let mut bytes = fs::read(&layout_file).unwrap();
+    bytes.push(b' ');
+    fs::write(layout_file, bytes).unwrap();
     let sources = std::slice::from_ref(&root);
     let snapshot = scan_packages(sources, None).unwrap().source_fingerprint;
     revalidate_sources(sources, &snapshot, None).unwrap();
@@ -526,18 +645,21 @@ fn build_boundaries_rehash_even_same_size_changes() {
         let mut changed = original.clone();
         match name {
             "manifest.json" => *changed.iter_mut().find(|n| **n == b'9').unwrap() = b'8',
-            "layout.json" => {
-                changed.push(b' ');
-            }
+            "layout.json" => *changed.last_mut().unwrap() = b'\n',
             _ => *changed.last_mut().unwrap() ^= 1,
         }
-        fs::write(&path, changed).unwrap();
+        assert_eq!(original.len(), changed.len());
+        use std::io::Write;
+        let mut writer = File::options().write(true).open(&path).unwrap();
+        writer.write_all(&changed).unwrap();
+        drop(writer);
         File::options()
             .write(true)
             .open(&path)
             .unwrap()
             .set_modified(modified)
             .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert_eq!(
             revalidate_sources(sources, &snapshot, None)
                 .unwrap_err()

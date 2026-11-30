@@ -1,6 +1,8 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
 mod mapping;
 mod paths;
+#[cfg(windows)]
+mod windows;
 
 pub use mapping::validate_overlay_mapping;
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
@@ -12,7 +14,9 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, Metadata};
+#[cfg(any(windows, test))]
+use std::fs::File;
+use std::fs::{self, Metadata};
 use std::io::Read;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -82,16 +86,14 @@ fn parse_metadata<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &str) -> R
 }
 
 #[derive(PartialEq, Eq)]
-struct Stamp {
+struct Signature {
     size: u64,
     modified: SystemTime,
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
-    #[cfg(windows)]
-    created: u64,
 }
 
-impl Stamp {
+impl Signature {
     fn from_metadata(meta: Metadata, path: &str) -> Result<Self> {
         if !meta.is_file() {
             return Err(InventoryError::at(
@@ -109,21 +111,30 @@ impl Stamp {
                 use std::os::unix::fs::MetadataExt;
                 (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
             },
-            #[cfg(windows)]
-            created: {
-                use std::os::windows::fs::MetadataExt;
-                meta.creation_time()
-            },
         })
     }
+}
 
+struct Stamp {
+    signature: Signature,
+    #[cfg(windows)]
+    file: File,
+}
+
+impl Stamp {
     fn read(root: &Path, path: &str) -> Result<Self> {
-        let file = paths::resolve_file(root, path)?;
-        Self::from_metadata(
-            fs::metadata(file)
-                .map_err(|_| InventoryError::at("cannot inspect source file", path))?,
-            path,
-        )
+        #[cfg(windows)]
+        let file = paths::open_resolved_source(root, path)?;
+        #[cfg(windows)]
+        let meta = file.metadata();
+        #[cfg(not(windows))]
+        let meta = fs::metadata(paths::resolve_file(root, path)?);
+        let meta = meta.map_err(|_| InventoryError::at("cannot inspect source file", path))?;
+        Ok(Self {
+            signature: Signature::from_metadata(meta, path)?,
+            #[cfg(windows)]
+            file,
+        })
     }
 }
 
@@ -157,59 +168,63 @@ const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
 
 /// Hash everything; retain only the metadata bytes that the scan consumes.
 fn read_file(
-    root: &Path,
+    _root: &Path,
     path: &str,
     before: &Stamp,
     kind: FileKind,
     on_chunk: &mut impl FnMut(&str, usize),
 ) -> Result<(SourceFile, Vec<u8>)> {
     let capture = match kind {
-        FileKind::Layout | FileKind::Manifest if before.size > METADATA_LIMIT => {
+        FileKind::Layout | FileKind::Manifest if before.signature.size > METADATA_LIMIT => {
             return Err(InventoryError::at(
                 "package metadata exceeds 64 MiB limit",
                 path,
             ));
         }
-        FileKind::Layout | FileKind::Manifest => before.size as usize,
+        FileKind::Layout | FileKind::Manifest => before.signature.size as usize,
         FileKind::Ktx2 => 80,
         _ => 0,
     };
-    let opened = paths::resolve_file(root, path)?;
-    let mut file =
-        File::open(opened).map_err(|_| InventoryError::at("cannot open source file", path))?;
-    let check = |file: &File| {
+    #[cfg(not(windows))]
+    let opened = paths::open_resolved_source(_root, path)?;
+    #[cfg(not(windows))]
+    let file = &opened;
+    #[cfg(windows)]
+    let file = &before.file;
+    let check = || {
         let meta = file
             .metadata()
             .map_err(|_| InventoryError::at("cannot inspect open source file", path))?;
-        if Stamp::from_metadata(meta, path)? != *before {
+        if Signature::from_metadata(meta, path)? != before.signature {
             return Err(changed(path));
         }
         Ok(())
     };
-    check(&file)?;
+    check()?;
     let mut bytes = Vec::new();
     let mut sha = Sha256::new();
     let mut size = 0;
     let mut buf = [0; CHUNK];
+    let mut reader = file;
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
             .map_err(|_| InventoryError::at("cannot read source file", path))?;
         if n == 0 {
             break;
         }
         size += n as u64;
-        if size > before.size {
+        if size > before.signature.size {
             return Err(changed(path));
         }
         bytes.extend_from_slice(&buf[..n.min(capture - bytes.len())]);
         sha.update(&buf[..n]);
         on_chunk(path, n);
     }
-    if size != before.size {
+    if size != before.signature.size {
         return Err(changed(path));
     }
-    check(&file)?;
+    check()?;
     Ok((
         SourceFile {
             kind,
@@ -241,6 +256,8 @@ fn raw_texture(header: &[u8], path: &str) -> Result<Texture> {
 
 struct Package {
     root: PathBuf,
+    #[cfg(windows)]
+    directory: File,
     stamps: BTreeMap<String, Stamp>,
     // Preserve exact layout spelling when pairing a sidecar on any host.
     paths: BTreeMap<String, String>,
@@ -249,6 +266,9 @@ struct Package {
 
 impl Package {
     fn prepare(root: PathBuf, on_chunk: &mut impl FnMut(&str, usize)) -> Result<Self> {
+        #[cfg(windows)]
+        let directory = windows::directory(&root)
+            .map_err(|_| InventoryError::new("cannot open selected package root"))?;
         let mut files = BTreeMap::new();
         let mut stamps = BTreeMap::new();
         let mut metadata = |path: &str, kind| {
@@ -292,7 +312,7 @@ impl Package {
         }
         for entry in layout.content {
             let stamp = Stamp::read(&root, &entry.path)?;
-            if stamp.size != entry.size {
+            if stamp.signature.size != entry.size {
                 return Err(InventoryError::at(
                     "file size differs from layout",
                     &entry.path,
@@ -303,6 +323,8 @@ impl Package {
         }
         Ok(Self {
             root,
+            #[cfg(windows)]
+            directory,
             stamps,
             paths,
             inventory: PackageInventory {
@@ -341,9 +363,32 @@ impl Package {
         if fs::canonicalize(selected).ok().as_ref() != Some(&self.root) {
             return Err(InventoryError::new("selected package root changed"));
         }
+        #[cfg(windows)]
+        {
+            let id = |f: &File| {
+                windows::identity(f)
+                    .map_err(|_| InventoryError::new("cannot identify selected package root"))
+            };
+            let current = windows::directory(selected)
+                .map_err(|_| InventoryError::new("cannot reopen selected package root"))?;
+            if id(&current)? != id(&self.directory)? {
+                return Err(InventoryError::new("selected package root changed"));
+            }
+        }
         for (path, stamp) in &self.stamps {
-            if Stamp::read(&self.root, path)? != *stamp {
+            let current = Stamp::read(&self.root, path)?;
+            if current.signature != stamp.signature {
                 return Err(changed(path));
+            }
+            #[cfg(windows)]
+            {
+                let id = |f: &File| {
+                    windows::identity(f)
+                        .map_err(|_| InventoryError::at("cannot identify source file", path))
+                };
+                if id(&current.file)? != id(&stamp.file)? {
+                    return Err(changed(path));
+                }
             }
         }
         Ok(())
@@ -371,13 +416,13 @@ fn scan(sources: &[PathBuf], mut on_chunk: impl FnMut(&str, usize)) -> Result<In
             .hash_entries(&mut on_chunk)
             .map_err(|e| e.in_package(id))?;
     }
-    let mut packages = BTreeMap::new();
-    for (id, source, package) in selected {
-        package
-            .check_stamps(&source)
-            .map_err(|e| e.in_package(&id))?;
-        packages.insert(id, package.inventory);
+    for (id, source, package) in &selected {
+        package.check_stamps(source).map_err(|e| e.in_package(id))?;
     }
+    let packages = selected
+        .into_iter()
+        .map(|(id, _, p)| (id, p.inventory))
+        .collect();
     // Ordered keys and JSON framing bind package IDs, paths, sizes and hashes
     // without ambiguous string concatenation or serializing absolute roots.
     let mut sha = Sha256::new();

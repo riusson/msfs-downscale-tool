@@ -68,7 +68,7 @@ fn root_spelling(path: &Path) -> Result<PathBuf> {
 
 /// Resolve the existing prefix of a proposed directory. Do not treat a
 /// dangling link or a non-directory ancestor as a not-yet-created directory.
-fn resolved_root(path: &Path, allow_missing: bool) -> Result<PathBuf> {
+fn resolved_root(path: &Path, allow_missing: bool) -> Result<(PathBuf, &Path)> {
     let mut ancestor = path;
     loop {
         match fs::symlink_metadata(ancestor) {
@@ -81,7 +81,7 @@ fn resolved_root(path: &Path, allow_missing: bool) -> Result<PathBuf> {
             Err(_) => return Err(InventoryError::new("cannot inspect root directory")),
         }
     }
-    let mut resolved = fs::canonicalize(ancestor)
+    let resolved = fs::canonicalize(ancestor)
         .map_err(|_| InventoryError::new("cannot resolve root directory"))?;
     if !resolved.is_dir() {
         return Err(InventoryError::new("root is not a directory"));
@@ -89,8 +89,7 @@ fn resolved_root(path: &Path, allow_missing: bool) -> Result<PathBuf> {
     let suffix = path
         .strip_prefix(ancestor)
         .map_err(|_| InventoryError::new("invalid root ancestor"))?;
-    resolved.extend(suffix.components());
-    Ok(resolved)
+    Ok((resolved, suffix))
 }
 
 fn folded_root(path: &Path) -> Result<PathBuf> {
@@ -113,10 +112,23 @@ pub(super) fn checked_sources(
         return Err(InventoryError::new("no source package selected"));
     }
     let mut seen: Vec<PathBuf> = Vec::new();
+    #[cfg(windows)]
+    let mut local_roots = Vec::new();
     let mut result = Vec::new();
     for (i, path) in sources.iter().chain(writable).enumerate() {
         let spelling = root_spelling(path)?;
-        let resolved = resolved_root(&spelling, i >= sources.len())?;
+        let (mut resolved, missing) = resolved_root(&spelling, i >= sources.len())?;
+        #[cfg(windows)]
+        if sources.len() > 1 || !writable.is_empty() {
+            let local = super::windows::LocalRoot::new(&spelling, &resolved, missing)?;
+            for other in &local_roots {
+                if local.overlaps(other)? {
+                    return Err(InventoryError::new("source or writable roots overlap"));
+                }
+            }
+            local_roots.push(local);
+        }
+        resolved.extend(missing.components());
         let names = [folded_root(&spelling)?, folded_root(&resolved)?];
         for name in &names {
             if seen
@@ -151,13 +163,20 @@ pub(super) fn resolve_file(canonical_root: &Path, path: &str) -> Result<PathBuf>
 /// Open a relative source entry read-only. A saved V1 path alone is not an
 /// authorization to open it; build callers must also revalidate the snapshot.
 pub fn open_source_file(root: &Path, path: &str) -> Result<fs::File> {
-    let root = resolved_root(&root_spelling(root)?, false)?;
-    let resolved = resolve_file(&root, path)?;
+    let (root, _) = resolved_root(&root_spelling(root)?, false)?;
+    open_resolved_source(&root, path)
+}
+
+pub(super) fn open_resolved_source(root: &Path, path: &str) -> Result<fs::File> {
+    let resolved = resolve_file(root, path)?;
     if !resolved.is_file() {
         return Err(InventoryError::at(
             "source entry is not a regular file",
             path,
         ));
     }
+    #[cfg(windows)]
+    return super::windows::source_file(root, &resolved, path);
+    #[cfg(not(windows))]
     fs::File::open(resolved).map_err(|_| InventoryError::at("cannot open source file", path))
 }
