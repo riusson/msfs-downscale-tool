@@ -7,6 +7,23 @@ use serde_json::{Value, json};
 use std::fs;
 
 #[test]
+fn sidecar_access_failure_is_not_a_layout_parse_error() {
+    let temp = Fixture::new();
+    let dir = Dir::open_ambient_dir(&temp.0, ambient_authority()).unwrap();
+    let sidecar = "Textures/paint.ktx2.json";
+    let row = json!({"path": sidecar, "size": 2, "date": 0});
+    dir.write("layout.json", json!({"content": [row]}).to_string())
+        .unwrap();
+    let err = check_layout_rows(&dir, FIXED_JSON_BYTES, 1, |_| {
+        Err(io::ErrorKind::PermissionDenied.into())
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains(sidecar), "{err}");
+    assert!(!err.to_string().contains("layout.json"), "{err}");
+}
+
+#[test]
 fn generated_manifest_requires_its_own_exact_package_version() {
     let temp = Fixture::new();
     let dir = Dir::open_ambient_dir(&temp.0, ambient_authority()).unwrap();

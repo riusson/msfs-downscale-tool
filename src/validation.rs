@@ -218,9 +218,10 @@ fn verify_manifest(
 struct LayoutRows<F> {
     remaining: usize,
     check: F,
+    row_error: Option<io::Error>,
 }
 
-impl<'de, F: FnMut(Row) -> io::Result<()>> Visitor<'de> for &mut LayoutRows<F> {
+impl<'de, F: FnMut(&Row) -> io::Result<()>> Visitor<'de> for &mut LayoutRows<F> {
     type Value = ();
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -248,14 +249,17 @@ impl<'de, F: FnMut(Row) -> io::Result<()>> Visitor<'de> for &mut LayoutRows<F> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         while let Some(row) = seq.next_element_seed(NextRow(self.remaining))? {
-            (self.check)(row).map_err(A::Error::custom)?;
+            if let Err(e) = (self.check)(&row) {
+                self.row_error = Some(io::Error::new(e.kind(), format!("{}: {e}", row.path)));
+                return Err(A::Error::custom("layout row check failed"));
+            }
             self.remaining -= 1;
         }
         Ok(())
     }
 }
 
-impl<'de, F: FnMut(Row) -> io::Result<()>> DeserializeSeed<'de> for &mut LayoutRows<F> {
+impl<'de, F: FnMut(&Row) -> io::Result<()>> DeserializeSeed<'de> for &mut LayoutRows<F> {
     type Value = ();
     fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
         de.deserialize_seq(self)
@@ -276,6 +280,25 @@ impl<'de> DeserializeSeed<'de> for NextRow {
     }
 }
 
+fn check_layout_rows(
+    output: &Dir,
+    limit: u64,
+    remaining: usize,
+    check: impl FnMut(&Row) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut rows = LayoutRows {
+        remaining,
+        check,
+        row_error: None,
+    };
+    let parsed = bounded_json(output, "layout.json", limit, |reader| {
+        let mut de = serde_json::Deserializer::from_reader(reader);
+        (&mut de).deserialize_map(&mut rows)?;
+        de.end()
+    });
+    parsed.map_err(|e| rows.row_error.unwrap_or(e))
+}
+
 // None denotes a texture; sidecars carry their source size and digest.
 fn verify_layout(
     output: &Dir,
@@ -285,14 +308,14 @@ fn verify_layout(
     let limit = metadata_byte_limit(files.keys().copied());
     let remaining = files.len();
     let mut total = 0u64;
-    let check = |row: Row| {
+    check_layout_rows(output, limit, remaining, |row| {
         let path = row.path.as_str();
         let (path, sidecar) = files
             .remove_entry(path)
-            .ok_or_else(|| invalid(format!("unexpected or duplicate path {path}")))?;
+            .ok_or_else(|| invalid("layout.json: unexpected or duplicate path"))?;
         let meta = output.metadata(path)?;
         if row.size != meta.len() {
-            return Err(invalid(format!("size differs for {path}")));
+            return Err(invalid("layout.json: size differs"));
         }
         if let Some((size, expected)) = sidecar {
             let mut reader = output.open(path)?.take(size.saturating_add(1));
@@ -301,27 +324,22 @@ fn verify_layout(
                 || io::copy(&mut reader, &mut hash)? != size
                 || format!("{:x}", hash.finalize()) != expected
             {
-                return Err(invalid(format!("{path}: sidecar differs from source")));
+                return Err(invalid("sidecar differs from source"));
             }
         } else {
             report.written_textures += 1;
             report.written_texture_bytes = report
                 .written_texture_bytes
                 .checked_add(meta.len())
-                .ok_or_else(|| invalid("texture size overflow"))?;
+                .ok_or_else(|| invalid("layout.json: texture size overflow"))?;
         }
         if row.date != filetime(&meta)? {
-            return Err(invalid(format!("date differs for {path}")));
+            return Err(invalid("layout.json: date differs"));
         }
         total = total
             .checked_add(meta.len())
-            .ok_or_else(|| invalid("package size overflow"))?;
+            .ok_or_else(|| invalid("layout.json: package size overflow"))?;
         Ok(())
-    };
-    bounded_json(output, "layout.json", limit, |reader| {
-        let mut de = serde_json::Deserializer::from_reader(reader);
-        (&mut de).deserialize_map(&mut LayoutRows { remaining, check })?;
-        de.end()
     })?;
     if let Some(path) = files.keys().next() {
         return Err(invalid(format!("layout.json: missing {path}")));
