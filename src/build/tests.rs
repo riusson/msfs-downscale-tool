@@ -223,17 +223,26 @@ fn writable_directory_handles_do_not_authorize_retargeted_output() {
     let dest = parent.join("out");
     let work = f.0.join("work");
     let moved = sources[0].join("moved-parent");
-    let err = build_aggressive(&sources, &plan, &dest, &work, || {
-        if work.is_dir() && !moved.exists() && fs::read_dir(&work).unwrap().next().is_some() {
-            fs::rename(&parent, &moved).unwrap();
-            fs::create_dir(&parent).unwrap();
-        }
-        false
-    })
+    let err = build(
+        &sources,
+        &plan,
+        &dest,
+        &work,
+        |checkpoint| {
+            if checkpoint == Checkpoint::BeforePublish {
+                fs::rename(&parent, &moved).unwrap();
+                fs::create_dir(&parent).unwrap();
+            }
+            false
+        },
+        platform::available,
+    )
     .unwrap_err();
     assert!(err.to_string().contains("directory changed"));
+    assert!(moved.is_dir());
     assert!(!moved.join("out").exists());
     assert!(!dest.exists());
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
 }
 
 #[cfg(unix)]

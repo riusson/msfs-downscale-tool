@@ -311,15 +311,15 @@ fn build(
 
     let verified_sources = verify_staged(sources, &fresh, &inventory, &output, on_chunk)?;
     check(Checkpoint::Building)?;
-    validate_roots(sources, &writable).map_err(local)?;
-    platform::check_directory(&parent, parent_path)?;
-    platform::check_directory(&work, &writable[1])?;
     verified_sources
         .check_stamps(|| cancelled(Checkpoint::CheckingSourceStamp))
         .map_err(local)?;
     drop(output);
     platform::publish(&stage, bundle, &parent, name, || {
-        check(Checkpoint::BeforePublish)
+        check(Checkpoint::BeforePublish)?;
+        validate_roots(sources, &writable).map_err(local)?;
+        platform::check_directory(&work, &writable[1])?;
+        platform::check_directory(&parent, parent_path)
     })
     .map_err(|e| {
         io::Error::new(
