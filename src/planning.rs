@@ -147,6 +147,21 @@ pub fn plan_aggressive(sources: &[PathBuf], max_dimension: u32) -> Result<Plan, 
     Ok(aggressive_snapshot(sources, max_dimension, |_, _| Ok(()))?.0)
 }
 
+/// Return the plan and the inventory it was calculated from in one read-only scan.
+pub fn preview_aggressive(
+    sources: &[PathBuf],
+    max_dimension: u32,
+    cancelled: impl Fn() -> bool,
+) -> Result<(Plan, Inventory), PlanError> {
+    aggressive_snapshot(sources, max_dimension, |path, _| {
+        if cancelled() {
+            Err(InventoryError::at("preview cancelled", path))
+        } else {
+            Ok(())
+        }
+    })
+}
+
 pub(crate) fn aggressive_snapshot(
     sources: &[PathBuf],
     max_dimension: u32,

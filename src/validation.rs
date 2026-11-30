@@ -546,6 +546,33 @@ pub fn verify_completed(
     bundle: &Path,
     full_source_hashes: bool,
 ) -> io::Result<BuildReport> {
+    verify_completed_with_cancel(
+        sources,
+        approved,
+        inventory,
+        bundle,
+        full_source_hashes,
+        || false,
+    )
+}
+
+/// As `verify_completed`, with cancellation checkpoints during long source checks.
+pub fn verify_completed_with_cancel(
+    sources: &[PathBuf],
+    approved: &Plan,
+    inventory: &Inventory,
+    bundle: &Path,
+    full_source_hashes: bool,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<BuildReport> {
+    let check = || {
+        if cancelled() {
+            Err(io::Error::other("verification cancelled"))
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     inventory::validate_roots(sources, &[bundle.to_owned()]).map_err(local)?;
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, &inventory.packages)?;
@@ -567,7 +594,7 @@ pub fn verify_completed(
     let (mut report, scan) =
         verify_bundle(sources, approved, inventory, &bundle, None, |output| {
             if full_source_hashes {
-                return verify_guarded(sources, approved, output, &|| Ok(())).map(Some);
+                return verify_guarded(sources, approved, output, &check).map(Some);
             }
             for root in sources {
                 let absolute = std::path::absolute(root)?;
@@ -600,7 +627,7 @@ pub fn verify_completed(
                             Some(expected),
                             first_level,
                             target,
-                            &|| Ok(()),
+                            &check,
                         )?;
                     }
                 }
@@ -608,7 +635,7 @@ pub fn verify_completed(
             Ok(None)
         })?;
     if let Some(scan) = scan {
-        scan.check_stamps(|| false).map_err(local)?;
+        scan.check_stamps(&cancelled).map_err(local)?;
         report.validation.full_source_hashes = ValidationStatus::Passed;
     }
     let saved: BuildReport = bounded_json(&bundle, "build-report.json", FIXED_JSON_BYTES, |r| {
@@ -624,5 +651,6 @@ pub fn verify_completed(
             "build-report.json differs from verified mip-only output",
         ));
     }
+    check()?;
     Ok(report)
 }

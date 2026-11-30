@@ -24,12 +24,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 pub(crate) fn local(error: InventoryError) -> io::Error {
-    let detail = match (&error.local_package, &error.local_path) {
-        (Some(id), Some(path)) => format!("{id}/{path}: {error}"),
-        (_, Some(path)) => format!("{path}: {error}"),
-        _ => error.to_string(),
-    };
-    invalid(detail)
+    invalid(error.local_detail())
 }
 
 fn new_file(dir: &Dir, path: &str) -> io::Result<File> {
@@ -240,7 +235,8 @@ fn build(
             _ => invalid(e.to_string()),
         })?;
     if fresh != *approved {
-        return Err(invalid(
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "approved plan differs from current Aggressive preview",
         ));
     }
