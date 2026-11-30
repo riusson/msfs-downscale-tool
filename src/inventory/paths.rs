@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 // Conservative Unicode comparison on all hosts, including multi-letter
 // uppercase mappings (ß) and distinct uppercase forms with a common lower (K).
-pub(super) fn folded(name: &str) -> String {
+pub(crate) fn folded(name: &str) -> String {
     name.to_lowercase().to_uppercase()
 }
 

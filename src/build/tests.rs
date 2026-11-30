@@ -395,7 +395,14 @@ fn substituted_bundle_is_never_published() {
 
 #[test]
 fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
-    for fault in ["cancel", "write", "validation", "mutation", "race"] {
+    for fault in [
+        "cancel",
+        "write",
+        "validation",
+        "manifest",
+        "mutation",
+        "race",
+    ] {
         let f = Fixture::new();
         let sources = [base(&f)];
         let dest = f.0.join("out");
@@ -430,6 +437,12 @@ fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
                 "validation" if bundle.join("plan.json").exists() => {
                     fs::write(package.join(SIDECAR), b"corrupt").unwrap()
                 }
+                "manifest" if bundle.join("plan.json").exists() => {
+                    let path = package.join("manifest.json");
+                    let mut manifest = json_file(path.clone());
+                    manifest["package_order_hint"] = "CUSTOM_SIMOBJECTS".into();
+                    fs::write(path, manifest.to_string()).unwrap();
+                }
                 "mutation" if package.join(TEXTURE).exists() => {
                     // A final scan denies concurrent writes on Windows. Mutate
                     // before it starts, after at least one payload is staged.
@@ -443,6 +456,9 @@ fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
         })
         .unwrap_err();
         assert!(fired.get(), "{fault}");
+        if fault == "manifest" {
+            assert!(err.to_string().contains("package_order_hint"), "{err}");
+        }
         if fault == "race" {
             assert!(dest.is_dir());
             assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
