@@ -61,7 +61,12 @@ pub fn validate_overlay_mapping(
         }
     }
     for (key, (id, path)) in &writes {
-        if has_file_ancestor(key, &writes) {
+        let directory_prefix = format!("{key}/");
+        let has_descendant = owners
+            .range(directory_prefix.clone()..)
+            .next()
+            .is_some_and(|(candidate, _)| candidate.starts_with(&directory_prefix));
+        if has_file_ancestor(key, &owners) || has_descendant {
             return Err(
                 InventoryError::at("overlay file also maps to a directory", path).in_package(id),
             );

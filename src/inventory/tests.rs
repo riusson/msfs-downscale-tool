@@ -310,25 +310,37 @@ fn old_v1_inventory_remains_readable_but_cannot_establish_ownership() {
 }
 
 #[test]
-fn rejects_files_that_would_be_directories_in_the_overlay() {
+fn rejects_writes_that_conflict_with_directories_in_the_full_inventory() {
     let f = Fixture::new();
-    let base = f.package("base", &[("Y.ktx2", &header()), ("y.KTX2.JSON", b"{}")]);
+    let base = f.package(
+        "base",
+        &[
+            ("Y.ktx2", &header()),
+            ("Z.ktx2", &header()),
+            ("z.KTX2.JSON", b"{}"),
+            ("safe.ktx2", &header()),
+        ],
+    );
     let other = f.package(
         "another",
         &[
             ("y.KTX2/a.ktx2", &header()),
-            ("y.ktx2.json/b.ktx2", &header()),
+            ("z.ktx2.json/b.ktx2", &header()),
+            ("safe.ktx2x/label.cfg", b"abc"),
         ],
     );
     let inv = scan_packages(&[base, other], None).unwrap();
-    validate_overlay_mapping(&inv, &[("base", "Y.ktx2")]).unwrap();
-    for path in ["y.KTX2/a.ktx2", "y.ktx2.json/b.ktx2"] {
-        assert!(
-            validate_overlay_mapping(&inv, &[("base", "Y.ktx2"), ("another", path)])
-                .unwrap_err()
-                .to_string()
-                .contains("directory")
-        );
+    validate_overlay_mapping(&inv, &[("base", "safe.ktx2")]).unwrap();
+    for (id, texture, conflicting_write) in [
+        ("base", "Y.ktx2", "Y.ktx2"),
+        ("base", "Z.ktx2", "z.KTX2.JSON"),
+        ("another", "y.KTX2/a.ktx2", "y.KTX2/a.ktx2"),
+        ("another", "z.ktx2.json/b.ktx2", "z.ktx2.json/b.ktx2"),
+    ] {
+        let err = validate_overlay_mapping(&inv, &[(id, texture)]).unwrap_err();
+        assert!(err.to_string().contains("directory"));
+        assert_eq!(err.local_package.as_deref(), Some(id));
+        assert_eq!(err.local_path.as_deref(), Some(conflicting_write));
     }
 }
 
