@@ -1,4 +1,6 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
+#[cfg(target_os = "linux")]
+mod linux;
 mod mapping;
 mod paths;
 #[cfg(windows)]

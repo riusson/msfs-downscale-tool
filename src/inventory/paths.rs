@@ -92,7 +92,7 @@ pub(crate) fn resolved_root(path: &Path, allow_missing: bool) -> Result<(PathBuf
     Ok((resolved, suffix))
 }
 
-fn folded_root(path: &Path) -> Result<PathBuf> {
+pub(super) fn folded_root(path: &Path) -> Result<PathBuf> {
     path.to_str()
         .map(|s| PathBuf::from(folded(s)))
         .ok_or(InventoryError::new("root path is not Unicode"))
@@ -112,12 +112,30 @@ pub(super) fn checked_sources(
         return Err(InventoryError::new("no source package selected"));
     }
     let mut seen: Vec<PathBuf> = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mounts = (sources.len() > 1 || !writable.is_empty())
+        .then(super::linux::Mounts::read)
+        .transpose()?;
+    #[cfg(target_os = "linux")]
+    let mut backing: Vec<(&str, PathBuf)> = Vec::new();
     #[cfg(windows)]
     let mut local_roots = Vec::new();
     let mut result = Vec::new();
     for (i, path) in sources.iter().chain(writable).enumerate() {
         let spelling = root_spelling(path)?;
         let (mut resolved, missing) = resolved_root(&spelling, i >= sources.len())?;
+        #[cfg(target_os = "linux")]
+        if let Some(mounts) = &mounts {
+            let current = mounts.backing_paths(&resolved, missing)?;
+            for (device, path) in &current {
+                if backing.iter().any(|(dev, other)| {
+                    device == dev && (other.starts_with(path) || path.starts_with(other))
+                }) {
+                    return Err(InventoryError::new("source or writable roots overlap"));
+                }
+            }
+            backing.extend(current);
+        }
         #[cfg(windows)]
         if sources.len() > 1 || !writable.is_empty() {
             let local = super::windows::LocalRoot::new(&spelling, &resolved, missing)?;

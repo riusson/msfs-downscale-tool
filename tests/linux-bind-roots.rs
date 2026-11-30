@@ -1,0 +1,81 @@
+#![cfg(target_os = "linux")]
+
+#[path = "support/ktx2.rs"]
+mod ktx2;
+#[path = "support/package.rs"]
+mod package;
+
+use msfs_downscale::inventory::validate_roots;
+use msfs_downscale::{build::build_aggressive, planning::plan_aggressive};
+use std::{fs, path::PathBuf, process::Command};
+
+#[test]
+fn bind_aliases_are_checked_in_a_private_mount_namespace() {
+    const CHILD: &str = "MSFS_TEST_BIND_NAMESPACE_ROOT";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let source = root.join("source");
+        let sources = std::slice::from_ref(&source);
+        let plan = plan_aggressive(sources, 512).unwrap();
+        for alias in ["whole source", "nested", "external"] {
+            for writable in [root.join(alias), root.join(alias).join("not/yet/created")] {
+                let error = validate_roots(sources, &[writable]).unwrap_err();
+                assert!(error.to_string().contains("overlap"), "{alias}: {error}");
+            }
+            let dest = root.join(alias).join("not/yet/created");
+            let work = root.join("disjoint/work");
+            let error = build_aggressive(sources, &plan, &dest, &work, || false).unwrap_err();
+            assert!(error.to_string().contains("overlap"));
+            assert!(!dest.exists() && !work.exists());
+        }
+        validate_roots(sources, &[root.join("disjoint/work")]).unwrap();
+        return;
+    }
+
+    let f = package::Fixture::new();
+    f.package(
+        "source",
+        &[("subdir/example.ktx2", &ktx2::texture(133, 1024, 4, 2, &[]))],
+    );
+    for path in ["whole source", "nested", "external", "source/inner"] {
+        fs::create_dir(f.0.join(path)).unwrap();
+    }
+    // The parent owns cleanup, after the child namespace and its mounts are gone.
+    let output = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+            "--",
+            "sh",
+            "-ec",
+            r#"mount --bind "$1/source" "$1/whole source"
+               mount --bind "$1/source/subdir" "$1/nested"
+               mount --bind "$1/external" "$1/source/inner"
+               exec "$2" --exact bind_aliases_are_checked_in_a_private_mount_namespace"#,
+            "bind-test",
+        ])
+        .arg(&f.0)
+        .arg(std::env::current_exe().unwrap())
+        .env(CHILD, &f.0)
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.starts_with("unshare:")
+        && stderr.contains("Operation not permitted")
+    {
+        eprintln!("SKIP: private mount namespace unavailable: {stderr}");
+        return;
+    }
+    assert!(
+        output.status.success(),
+        "{}\n{stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!f.0.join("source/not").exists());
+    assert!(!f.0.join("source/subdir/not").exists());
+}
