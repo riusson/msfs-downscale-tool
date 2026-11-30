@@ -106,39 +106,31 @@ pub(super) fn available(dir: &Dir) -> io::Result<u64> {
 
 #[cfg(windows)]
 pub(super) fn publish(_: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::Result<()> {
+    use crate::inventory::windows::{directory, final_path, identity};
     use std::fs::File;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo, ReOpenFile,
-        SetFileInformationByHandle,
-    };
-    let reopen = |file: &File, access| -> io::Result<File> {
-        // ReOpenFile opens the same object, without looking up its name again.
-        let handle = unsafe {
-            ReOpenFile(
-                file.as_raw_handle(),
-                access,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                FILE_FLAG_BACKUP_SEMANTICS,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::new(
-                error.kind(),
-                format!("reopen bundle with access {access:#x}: {error}"),
-            ));
-        }
-        Ok(unsafe { File::from_raw_handle(handle) })
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle, VOLUME_NAME_DOS,
     };
     let bundle = bundle.into_std_file();
-    // cap-std denies delete sharing. Keep an independent handle to the object
-    // across the transition to DELETE access, as required for a rename.
-    let held = reopen(&bundle, FILE_READ_ATTRIBUTES)?;
+    let path = final_path(&bundle, VOLUME_NAME_DOS)?;
+    let expected = identity(&bundle)?;
+    // Pin the file ID while exchanging cap-std's deny-delete handle for one
+    // with DELETE access. A replacement cannot inherit an open object's ID.
+    let held = directory(&path)?;
+    if identity(&held)? != expected {
+        return Err(io::Error::other("verified bundle directory changed"));
+    }
     drop(bundle);
-    let rename = reopen(&held, DELETE)?;
+    let rename = File::options()
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)?;
+    if identity(&rename)? != expected {
+        return Err(io::Error::other("verified bundle directory changed"));
+    }
     drop(held);
     let to = wide_path(parent, name)?;
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
