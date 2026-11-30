@@ -6,18 +6,18 @@ Discovery -> inventory -> plan -> staged build -> validation -> completed local 
 
 The plan is immutable, serializable and deterministic for a source fingerprint, adapter/rule revision, resolution cap and mode. It records every texture's action, reason, source identity, target dimensions, method and mip policy. Revalidate source identity before and after building; reject changes rather than mixing aircraft versions.
 
-## Proposed package boundaries
+## Proposed Rust module boundaries
 
-- core/models.py: versioned inventory, plan, progress, report and capability models.
-- core/paths.py: safe roots, virtual paths and collision detection.
-- formats/ktx2.py: strict bounded KTX2 parsing/writing and exact mip retention.
-- formats/dds.py: narrowly scoped DDS bridge for supported BC payloads.
+- `core::models`: versioned inventory, plan, progress, report and capability models.
+- `core::paths`: safe roots, virtual paths and collision detection.
+- `formats::ktx2`: strict bounded KTX2 parsing/writing and exact mip retention.
+- `formats::dds`: narrowly scoped DDS bridge for supported BC payloads. Converter use of DDS does not imply support for building overlays from DDS sources.
 - adapters/: discovery/version policy/material classification/package mapping per aircraft.
 - planning/: conservative/aggressive decisions, cap math and estimates.
 - converters/: backend protocol, fake backend, Windows DirectXTex implementation.
 - build/: staged transactions, sidecars, reports, layouts and manifests.
 - validation/: independent output/source verification.
-- cli.py: automation-friendly commands over the same application service used by the GUI.
+- CLI: automation-friendly commands over the same application service used by the GUI.
 - gui/: Windows UI with worker execution, progress and cancellation.
 - tests/: programmatically generated fixtures only.
 
@@ -39,9 +39,13 @@ Linux agents exercise a deterministic fake backend; production real conversion i
 
 ## Aircraft adapters
 
+Discovery can inspect accessible local packages without an adapter. Report the texture containers found and any unreadable or unsupported entries. Conservative planning requires a matching profile. Aggressive planning uses the selected package roots and their metadata to map textures to overlay paths even without a profile. It ignores material protections and classification. If the mapping cannot be resolved unambiguously, stop at inventory and explain why.
+
+The GUI presents each adapter as an aircraft profile. Adding a PMDG, BlueBird or other family that uses supported formats should reuse the format readers and planner. Validate its package mapping, cockpit protections, overlay loading and rollback for the specific aircraft version before marking it supported.
+
 An adapter identifies installed base packages and declared versions, inventories only those roots (never neighbouring generated overlays), maps texture/material families, and produces per-variant package requirements and protection reasons. Relative texture.cfg fallbacks and native glTF/GLB MSFT_texture_dds and KHR_texture_basisu sources matter. Native MSFS 2024 KTX2 references can use the MSFT_texture_dds extension name.
 
-Fenix experiments used fnx-aircraft-320, fnx-aircraft-319-321 and fnx-aircraft-a32x-common. A350 package conventions differ. Optional expansions and selected aircraft scope must drive dependencies; do not force expansion ownership just because all-family packages were available during development.
+The Fenix adapter groups `fnx-aircraft-320` and `fnx-aircraft-a32x-common` as the base installation. Automatically include `fnx-aircraft-319-321` when detected as an installed expansion; shared texture names alone are not evidence of installation. Use the detected package set for inventory, preview and overlay dependencies. Keep this family-specific discovery rule out of the texture processor.
 
 Version and rule updates require review and new Windows checks. Runtime fingerprint information is local output, not a source-code fixture.
 
