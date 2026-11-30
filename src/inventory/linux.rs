@@ -13,6 +13,7 @@ fn unknown() -> InventoryError {
 }
 
 struct Mount {
+    parent: u64,
     device: String,
     root: PathBuf,
     point: PathBuf,
@@ -46,18 +47,23 @@ impl Mounts {
         let mut mounts = BTreeMap::new();
         for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
             let mut fields = line.split(|&b| b == b' ');
-            let id = fields
-                .next()
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(unknown)?;
+            let mut next_id = || {
+                fields
+                    .next()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(unknown)
+            };
+            let id = next_id()?;
+            let parent = next_id()?;
             let device = fields
-                .nth(1)
+                .next()
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .ok_or_else(unknown)?;
             mounts.insert(
                 id,
                 Mount {
+                    parent,
                     device: device.into(),
                     root: mount_path(fields.next().ok_or_else(unknown)?)?,
                     point: mount_path(fields.next().ok_or_else(unknown)?)?,
@@ -84,19 +90,38 @@ impl Mounts {
         existing: &Path,
         missing: &Path,
     ) -> Result<Vec<(&str, PathBuf)>> {
-        let mount = &self.0[&self.visible_id(existing)?];
+        let root_id = self.visible_id(existing)?;
+        let mount = &self.0[&root_id];
         let relative = existing.strip_prefix(&mount.point).map_err(|_| unknown())?;
         let root = existing.join(missing);
         let mut paths = vec![(
             mount.device.as_str(),
             folded_root(&mount.root.join(relative).join(missing))?,
         )];
-        for (&id, nested) in &self.0 {
-            if nested.point != root
-                && nested.point.starts_with(&root)
-                && self.visible_id(&nested.point)? == id
-            {
-                paths.push((nested.device.as_str(), folded_root(&nested.root)?));
+        let mut nested: Vec<_> = self
+            .0
+            .values()
+            .filter(|m| m.point != root && m.point.starts_with(&root))
+            .collect();
+        nested.sort_unstable_by(|a, b| a.point.cmp(&b.point));
+        let mut visible = BTreeMap::from([(root.as_path(), root_id)]);
+        for candidate in nested {
+            // Ancestors sort first. Only the bottom of a reachable stack attaches
+            // to the visible parent; statx identifies the top without probing beneath it.
+            let parent_id = candidate
+                .point
+                .ancestors()
+                .skip(1)
+                .find_map(|p| visible.get(p))
+                .ok_or_else(unknown)?;
+            if candidate.parent == *parent_id {
+                let id = self.visible_id(&candidate.point)?;
+                let top = &self.0[&id];
+                if top.point != candidate.point {
+                    return Err(unknown());
+                }
+                visible.insert(&top.point, id);
+                paths.push((top.device.as_str(), folded_root(&top.root)?));
             }
         }
         Ok(paths)

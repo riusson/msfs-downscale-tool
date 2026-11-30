@@ -17,7 +17,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         let source = root.join("source");
         let sources = std::slice::from_ref(&source);
         let plan = plan_aggressive(sources, 512).unwrap();
-        for alias in ["whole source", "nested", "external"] {
+        for alias in ["whole source", "nested", "external", "visible-child"] {
             for writable in [root.join(alias), root.join(alias).join("not/yet/created")] {
                 let error = validate_roots(sources, &[writable]).unwrap_err();
                 assert!(error.to_string().contains("overlap"), "{alias}: {error}");
@@ -30,6 +30,10 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         }
         validate_roots(sources, &[root.join("disjoint/work")]).unwrap();
         validate_roots(sources, &[root.join("covered")]).unwrap();
+        validate_roots(sources, &[root.join("hidden-child")]).unwrap();
+        let dest = root.join("bundle");
+        build_aggressive(sources, &plan, &dest, &root.join("disjoint/work"), || false).unwrap();
+        assert!(dest.join("build-report.json").is_file());
         return;
     }
 
@@ -42,8 +46,12 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         "whole source",
         "nested",
         "external",
+        "external/visible",
+        "visible-child",
         "covered",
+        "hidden-child",
         "source/inner",
+        "source/inner/child",
     ] {
         fs::create_dir(f.0.join(path)).unwrap();
     }
@@ -60,8 +68,10 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
             "-ec",
             r#"mount --bind "$1/source" "$1/whole source"
                mount --bind "$1/source/subdir" "$1/nested"
+               mount --bind "$1/hidden-child" "$1/source/inner/child"
                mount --bind "$1/covered" "$1/source/inner"
                mount --bind "$1/external" "$1/source/inner"
+               mount --bind "$1/visible-child" "$1/source/inner/visible"
                exec "$2" --exact bind_aliases_are_checked_in_a_private_mount_namespace"#,
             "bind-test",
         ])
