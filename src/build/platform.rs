@@ -46,20 +46,31 @@ pub(super) fn available(dir: &Dir) -> io::Result<u64> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_child(parent: &Dir, name: &str, child: &Dir) -> io::Result<()> {
+    use rustix::fs::{AtFlags, fstat, statat};
+    let held = fstat(child)?;
+    let named = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
+        return Err(io::Error::other(format!(
+            "verified {name} directory changed"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn publish(
     stage: &Dir,
     bundle: Dir,
+    (package_name, output): (&str, Dir),
     parent: &Dir,
     name: &OsStr,
     before_rename: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    use rustix::fs::{AtFlags, RenameFlags, fstat, renameat_with, statat};
-    let held = fstat(&bundle)?;
+    use rustix::fs::{RenameFlags, renameat_with};
     before_rename()?;
-    let named = statat(stage, "bundle", AtFlags::SYMLINK_NOFOLLOW)?;
-    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
-        return Err(io::Error::other("verified bundle directory changed"));
-    }
+    check_child(&bundle, package_name, &output)?;
+    check_child(stage, "bundle", &bundle)?;
     Ok(renameat_with(
         stage,
         "bundle",
@@ -73,6 +84,7 @@ pub(super) fn publish(
 pub(super) fn publish(
     _: &Dir,
     _: Dir,
+    _: (&str, Dir),
     _: &Dir,
     _: &OsStr,
     _: impl FnOnce() -> io::Result<()>,
@@ -121,17 +133,21 @@ pub(super) fn available(dir: &Dir) -> io::Result<u64> {
 pub(super) fn publish(
     _: &Dir,
     bundle: Dir,
+    (package_name, output): (&str, Dir),
     parent: &Dir,
     name: &OsStr,
     before_rename: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use crate::inventory::windows::{directory, final_path, identity};
+    use cap_tempfile::cap_std::fs::{OpenOptions, OpenOptionsExt as _};
     use std::fs::File;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
-        FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle, VOLUME_NAME_DOS,
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, FileRenameInfo, SetFileInformationByHandle,
+        VOLUME_NAME_DOS,
     };
     let bundle = bundle.into_std_file();
     let path = final_path(&bundle, VOLUME_NAME_DOS)?;
@@ -144,7 +160,8 @@ pub(super) fn publish(
     }
     drop(bundle);
     let rename = File::options()
-        .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+        .access_mode(DELETE | FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&path)?;
     if identity(&rename)? != expected {
@@ -168,6 +185,26 @@ pub(super) fn publish(
         );
     }
     before_rename()?;
+    let rename = Dir::from_std_file(rename);
+    // Close both child handles before asking Windows to rename their parent.
+    {
+        let output = output.into_std_file();
+        let named = rename
+            .open_with(
+                package_name,
+                OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT),
+            )?
+            .into_std();
+        if named.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || identity(&named)? != identity(&output)?
+        {
+            return Err(io::Error::other(format!(
+                "verified {package_name} directory changed"
+            )));
+        }
+    }
     let ok = unsafe {
         SetFileInformationByHandle(rename.as_raw_handle(), FileRenameInfo, info.cast(), length)
     };

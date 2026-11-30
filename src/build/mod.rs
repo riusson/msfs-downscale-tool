@@ -289,7 +289,6 @@ fn build(
     write_package(sources, &fresh, &inventory, &output, || {
         check(Checkpoint::Building)
     })?;
-    drop(output);
     write_json(&bundle, "plan.json", &fresh)?;
     write_bytes(
         &bundle,
@@ -304,7 +303,7 @@ fn build(
     )?;
 
     let (report, verified_sources) =
-        validation::verify_stage(sources, &fresh, &inventory, &bundle, || {
+        validation::verify_stage(sources, &fresh, &inventory, &bundle, &output, || {
             check(Checkpoint::Building)
         })?;
     write_json(&bundle, "build-report.json", &report)?;
@@ -312,12 +311,19 @@ fn build(
     verified_sources
         .check_stamps(|| cancelled(Checkpoint::CheckingSourceStamp))
         .map_err(local)?;
-    platform::publish(&stage, bundle, &parent, name, || {
-        check(Checkpoint::BeforePublish)?;
-        validate_roots(sources, &writable).map_err(local)?;
-        platform::check_directory(&work, &writable[1])?;
-        platform::check_directory(&parent, parent_path)
-    })
+    platform::publish(
+        &stage,
+        bundle,
+        (&package_name, output),
+        &parent,
+        name,
+        || {
+            check(Checkpoint::BeforePublish)?;
+            validate_roots(sources, &writable).map_err(local)?;
+            platform::check_directory(&work, &writable[1])?;
+            platform::check_directory(&parent, parent_path)
+        },
+    )
     .map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -398,7 +404,7 @@ fn write_package(
         .map(|(name, version)| json!({"name": name, "package_version": version}))
         .collect();
     let mut manifest = json!({
-        "dependencies": deps, "content_type": "MISC", "package_version": "1.0.0",
+        "dependencies": deps, "content_type": "MISC", "package_version": validation::OVERLAY_PACKAGE_VERSION,
         "title": format!("Local Aggressive {} texture overlay", fresh.max_dimension),
         "creator": "MSFS Downscale Tool", "package_order_hint": "CUSTOM_SIMOBJECTS_PATCH",
         "total_package_size": total.to_string()

@@ -108,6 +108,33 @@ fn retained_mips_and_metadata_are_compared_independently_of_layout() {
 }
 
 #[test]
+fn quick_verification_checks_the_source_header_against_the_approved_inventory() {
+    let overlay = Overlay::new();
+    let output = overlay.package.join(TEX);
+    let stamp = fs::metadata(&output).unwrap().modified().unwrap();
+    for (format, width, count, field) in [
+        (137, 32, 5, "vkFormat"),   // BC3 has the same block size as BC5 SNORM.
+        (142, 33, 5, "dimensions"), // Both widths give 8 at retained level 2.
+        (142, 32, 4, "mip count"),
+    ] {
+        let source = synthetic_ktx2::texture(format, width, 16, count, KVD);
+        fs::write(overlay.roots[0].join(TEX), &source).unwrap();
+        let file = File::create(&output).unwrap();
+        Ktx2::read(io::Cursor::new(source))
+            .unwrap()
+            .write_mip_tail(2, &file)
+            .unwrap();
+        file.set_modified(stamp).unwrap();
+        drop(file);
+        let err = overlay.verify(false).unwrap_err().to_string();
+        assert!(
+            err.contains(TEX) && err.contains(field) && err.contains("inventory"),
+            "{field}: {err}"
+        );
+    }
+}
+
+#[test]
 fn metadata_tampering_is_rejected_against_the_approved_plan() {
     let overlay = Overlay::new();
     for (filename, key, value, reason) in [

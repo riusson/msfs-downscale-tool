@@ -1,5 +1,7 @@
 //! Read-only verification against the caller's approved plan and inventory.
 #[cfg(test)]
+mod metadata_tests;
+#[cfg(test)]
 mod tests;
 use crate::build::{filetime, game_version, local};
 use crate::formats::ktx2::Ktx2;
@@ -11,11 +13,12 @@ use crate::models::{
     ValidationStatus,
 };
 use cap_tempfile::{ambient_authority, cap_std::fs::Dir};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -34,9 +37,55 @@ pub(crate) fn package_name(plan: &Plan) -> io::Result<String> {
     ))
 }
 
-fn read_json<T: DeserializeOwned>(dir: &Dir, path: &str) -> io::Result<T> {
+pub(crate) const OVERLAY_PACKAGE_VERSION: &str = "1.0.0";
+
+// Covers the builder's fixed metadata fields, including the entire build report.
+const FIXED_JSON_BYTES: u64 = 4096;
+
+fn bounded_json<T>(
+    dir: &Dir,
+    path: &str,
+    limit: u64,
+    parse: impl FnOnce(&mut dyn Read) -> serde_json::Result<T>,
+) -> io::Result<T> {
     let file = dir.open(path)?;
-    serde_json::from_reader(BufReader::new(file)).map_err(|e| invalid(format!("{path}: {e}")))
+    let too_large = || invalid(format!("{path}: exceeds {limit} byte limit"));
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    // The open file may grow after the metadata check.
+    let mut limited = file.take(limit.saturating_add(1));
+    let result = parse(&mut BufReader::new(&mut limited));
+    if limited.limit() == 0 {
+        return Err(too_large());
+    }
+    result.map_err(|e| invalid(format!("{path}: {e}")))
+}
+
+fn plan_byte_limit(plan: &Plan) -> io::Result<u64> {
+    struct Count(u64);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len() as u64);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(FIXED_JSON_BYTES);
+    serde_json::to_writer_pretty(&mut count, plan)?;
+    Ok(count.0)
+}
+
+// Per approved string: one pretty-printed row's keys, numbers and whitespace,
+// plus the longest JSON escape (six bytes per input byte).
+fn metadata_byte_limit<'a>(strings: impl Iterator<Item = &'a str>) -> u64 {
+    strings.fold(FIXED_JSON_BYTES, |limit, text| {
+        limit
+            .saturating_add(128)
+            .saturating_add((text.len() as u64).saturating_mul(6))
+    })
 }
 
 // Descend only into expected directories. Unlisted entries are errors even
@@ -102,11 +151,6 @@ fn check_tree(dir: &Dir, files: BTreeSet<String>) -> io::Result<()> {
 }
 
 #[derive(Deserialize)]
-struct Layout {
-    content: Vec<Row>,
-}
-
-#[derive(Deserialize)]
 struct Row {
     path: String,
     size: u64,
@@ -115,6 +159,7 @@ struct Row {
 
 #[derive(Deserialize)]
 struct Manifest {
+    package_version: String,
     dependencies: Vec<Dependency>,
     package_order_hint: String,
     minimum_game_version: Option<String>,
@@ -133,7 +178,18 @@ fn verify_manifest(
     minimum: Option<String>,
     total: u64,
 ) -> io::Result<()> {
-    let manifest: Manifest = read_json(output, "manifest.json")?;
+    let limit = metadata_byte_limit(
+        dependencies
+            .iter()
+            .flat_map(|(id, version)| [id.as_str(), version.as_str()])
+            .chain(minimum.as_deref()),
+    );
+    let manifest: Manifest = bounded_json(output, "manifest.json", limit, |r| {
+        serde_json::from_reader(r)
+    })?;
+    if manifest.package_version != OVERLAY_PACKAGE_VERSION {
+        return Err(invalid("manifest.json: incorrect package_version"));
+    }
     for dep in manifest.dependencies {
         if dependencies.remove(&dep.name) != Some(dep.package_version) {
             return Err(invalid(format!(
@@ -157,27 +213,94 @@ fn verify_manifest(
     Ok(())
 }
 
-// None denotes a texture; sidecars carry their source digest.
+// Stream the content array against the approved paths; an excess row is
+// rejected before even deserializing its path.
+struct LayoutRows<F> {
+    remaining: usize,
+    check: F,
+}
+
+impl<'de, F: FnMut(Row) -> io::Result<()>> Visitor<'de> for &mut LayoutRows<F> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a layout with a content array")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut found = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "content" {
+                if found {
+                    return Err(A::Error::duplicate_field("content"));
+                }
+                found = true;
+                map.next_value_seed(&mut *self)?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        if !found {
+            return Err(A::Error::missing_field("content"));
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(row) = seq.next_element_seed(NextRow(self.remaining))? {
+            (self.check)(row).map_err(A::Error::custom)?;
+            self.remaining -= 1;
+        }
+        Ok(())
+    }
+}
+
+impl<'de, F: FnMut(Row) -> io::Result<()>> DeserializeSeed<'de> for &mut LayoutRows<F> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_seq(self)
+    }
+}
+
+struct NextRow(usize);
+
+impl<'de> DeserializeSeed<'de> for NextRow {
+    type Value = Row;
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Row, D::Error> {
+        if self.0 == 0 {
+            return Err(D::Error::custom(
+                "excess layout rows: unexpected or duplicate path",
+            ));
+        }
+        Row::deserialize(de)
+    }
+}
+
+// None denotes a texture; sidecars carry their source size and digest.
 fn verify_layout(
     output: &Dir,
-    mut files: BTreeMap<&str, Option<&str>>,
+    mut files: BTreeMap<&str, Option<(u64, &str)>>,
     report: &mut BuildReport,
 ) -> io::Result<u64> {
-    let layout: Layout = read_json(output, "layout.json")?;
+    let limit = metadata_byte_limit(files.keys().copied());
+    let remaining = files.len();
     let mut total = 0u64;
-    for row in layout.content {
+    let check = |row: Row| {
         let path = row.path.as_str();
-        let (path, hash) = files
+        let (path, sidecar) = files
             .remove_entry(path)
-            .ok_or_else(|| invalid(format!("layout.json: unexpected or duplicate path {path}")))?;
+            .ok_or_else(|| invalid(format!("unexpected or duplicate path {path}")))?;
         let meta = output.metadata(path)?;
         if row.size != meta.len() {
-            return Err(invalid(format!("layout.json: size differs for {path}")));
+            return Err(invalid(format!("size differs for {path}")));
         }
-        if let Some(expected) = hash {
+        if let Some((size, expected)) = sidecar {
+            let mut reader = output.open(path)?.take(size.saturating_add(1));
             let mut hash = Sha256::new();
-            io::copy(&mut output.open(path)?, &mut hash)?;
-            if format!("{:x}", hash.finalize()) != expected {
+            if size != meta.len()
+                || io::copy(&mut reader, &mut hash)? != size
+                || format!("{:x}", hash.finalize()) != expected
+            {
                 return Err(invalid(format!("{path}: sidecar differs from source")));
             }
         } else {
@@ -188,12 +311,18 @@ fn verify_layout(
                 .ok_or_else(|| invalid("texture size overflow"))?;
         }
         if row.date != filetime(&meta)? {
-            return Err(invalid(format!("layout.json: date differs for {path}")));
+            return Err(invalid(format!("date differs for {path}")));
         }
         total = total
             .checked_add(meta.len())
             .ok_or_else(|| invalid("package size overflow"))?;
-    }
+        Ok(())
+    };
+    bounded_json(output, "layout.json", limit, |reader| {
+        let mut de = serde_json::Deserializer::from_reader(reader);
+        (&mut de).deserialize_map(&mut LayoutRows { remaining, check })?;
+        de.end()
+    })?;
     if let Some(path) = files.keys().next() {
         return Err(invalid(format!("layout.json: missing {path}")));
     }
@@ -205,7 +334,7 @@ fn verify_bundle<T>(
     plan: &Plan,
     inventory: &Inventory,
     bundle: &Dir,
-    completed: bool,
+    staged_output: Option<&Dir>,
     verify_payloads: impl FnOnce(&Dir) -> io::Result<T>,
 ) -> io::Result<(BuildReport, T)> {
     let name = package_name(plan)?;
@@ -215,7 +344,7 @@ fn verify_bundle<T>(
         format!("{name}/layout.json"),
         format!("{name}/manifest.json"),
     ]);
-    if completed {
+    if staged_output.is_none() {
         tree.insert("build-report.json".into());
     }
     let mut files = BTreeMap::new();
@@ -264,7 +393,7 @@ fn verify_bundle<T>(
                     .files
                     .get(path)
                     .ok_or_else(|| invalid(format!("missing inventory for {id}/{path}")))?;
-                add(path, Some(file.sha256.as_str()))?;
+                add(path, Some((file.size, file.sha256.as_str())))?;
             }
         }
         if files.len() != previous {
@@ -283,10 +412,16 @@ fn verify_bundle<T>(
         ));
     }
     check_tree(bundle, tree)?;
-    if read_json::<Plan>(bundle, "plan.json")? != *plan {
+    let saved: Plan = bounded_json(bundle, "plan.json", plan_byte_limit(plan)?, |r| {
+        serde_json::from_reader(r)
+    })?;
+    if saved != *plan {
         return Err(invalid("plan.json differs from approved plan"));
     }
-    let output = bundle.open_dir(&name)?;
+    let output = match staged_output {
+        Some(held) => held.try_clone()?,
+        None => bundle.open_dir(&name)?,
+    };
     let guard = verify_payloads(&output)?;
     let mut report = BuildReport {
         schema_version: SCHEMA_VERSION,
@@ -310,12 +445,25 @@ fn compare(
     output: &Dir,
     path: &str,
     source: &File,
+    inventoried: Option<&crate::models::Texture>,
     first: u32,
     target: Dimensions,
     check: &impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let compare = || {
         let mut src = Ktx2::read(source)?;
+        if let Some(expected) = inventoried {
+            let actual = src.texture();
+            if actual.vk_format != expected.vk_format {
+                return Err(invalid("source vkFormat differs from inventory"));
+            }
+            if actual.dimensions != expected.dimensions {
+                return Err(invalid("source dimensions differ from inventory"));
+            }
+            if actual.mip_count != expected.mip_count {
+                return Err(invalid("source mip count differs from inventory"));
+            }
+        }
         let mut dst = Ktx2::read(output.open(path)?)?;
         src.verify_tail(&mut dst, first, target, check)
     };
@@ -339,7 +487,7 @@ fn verify_guarded(
                     first_level,
                     target,
                 } = row.action
-                && let Err(e) = compare(output, path, input, first_level, target, check)
+                && let Err(e) = compare(output, path, input, None, first_level, target, check)
             {
                 detail = Some(e);
                 return Err(InventoryError::at("retained mip verification failed", path));
@@ -359,12 +507,14 @@ pub(crate) fn verify_stage(
     plan: &Plan,
     inventory: &Inventory,
     bundle: &Dir,
+    output: &Dir,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<(BuildReport, GuardedScan)> {
     check()?;
-    let (mut report, scan) = verify_bundle(sources, plan, inventory, bundle, false, |output| {
-        verify_guarded(sources, plan, output, &check)
-    })?;
+    let (mut report, scan) =
+        verify_bundle(sources, plan, inventory, bundle, Some(output), |output| {
+            verify_guarded(sources, plan, output, &check)
+        })?;
     report.validation.full_source_hashes = ValidationStatus::Passed;
     Ok((report, scan))
 }
@@ -397,7 +547,7 @@ pub fn verify_completed(
     inventory::validate_overlay_mapping(inventory, &replacements).map_err(local)?;
     let bundle = Dir::open_ambient_dir(bundle, ambient_authority())?;
     let (mut report, scan) =
-        verify_bundle(sources, approved, inventory, &bundle, true, |output| {
+        verify_bundle(sources, approved, inventory, &bundle, None, |output| {
             if full_source_hashes {
                 return verify_guarded(sources, approved, output, &|| Ok(())).map(Some);
             }
@@ -417,8 +567,23 @@ pub fn verify_completed(
                         target,
                     } = row.action
                     {
+                        let expected = inventory
+                            .packages
+                            .get(id)
+                            .and_then(|package| package.textures.get(path))
+                            .ok_or_else(|| {
+                                invalid(format!("missing texture inventory for {id}/{path}"))
+                            })?;
                         let src = open_source_file(root, path).map_err(local)?;
-                        compare(output, path, &src, first_level, target, &|| Ok(()))?;
+                        compare(
+                            output,
+                            path,
+                            &src,
+                            Some(expected),
+                            first_level,
+                            target,
+                            &|| Ok(()),
+                        )?;
                     }
                 }
             }
@@ -428,7 +593,9 @@ pub fn verify_completed(
         scan.check_stamps(|| false).map_err(local)?;
         report.validation.full_source_hashes = ValidationStatus::Passed;
     }
-    let saved: BuildReport = read_json(&bundle, "build-report.json")?;
+    let saved: BuildReport = bounded_json(&bundle, "build-report.json", FIXED_JSON_BYTES, |r| {
+        serde_json::from_reader(r)
+    })?;
     if saved.source_fingerprint != report.source_fingerprint
         || saved.written_textures != report.written_textures
         || saved.written_texture_bytes != report.written_texture_bytes
