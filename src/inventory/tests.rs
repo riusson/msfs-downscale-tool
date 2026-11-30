@@ -120,6 +120,7 @@ fn selected_layout_is_the_namespace_and_snapshot_is_repeatable() {
     assert_eq!(p.files["x.DDS"].kind, FileKind::Dds);
     assert_eq!(p.files["manifest.json"].kind, FileKind::Manifest);
     assert_eq!(p.files["layout.json"].kind, FileKind::Layout);
+    validate_overlay_mapping(&a, &[("Avión local", texture)]).unwrap();
     let encoded = serde_json::to_string(&a).unwrap();
     assert!(!encoded.contains("msfs-synthetic-") && !encoded.contains("not the package ID"));
     assert_eq!(serde_json::from_str::<Inventory>(&encoded).unwrap(), a);
@@ -161,10 +162,9 @@ fn rejects_unsafe_virtual_paths_on_every_host() {
 }
 
 #[test]
-fn rejects_duplicate_layouts_package_ids_and_ambiguous_virtual_destinations() {
+fn rejects_duplicate_ids_and_invalid_namespaces_within_a_package() {
     let f = Fixture::new();
     let base = f.package("a/base", &[("K.ktx2", &header())]);
-    let other = f.package("b/other", &[("K.KTX2", &header())]);
     let same_id = f.package("c/BASE", &[]);
     assert_eq!(
         scan_packages(&[base.clone(), same_id], None)
@@ -172,30 +172,164 @@ fn rejects_duplicate_layouts_package_ids_and_ambiguous_virtual_destinations() {
             .to_string(),
         "ambiguous package identifier"
     );
-    let err = scan_packages(&[base.clone(), other], None).unwrap_err();
+    let sources = std::slice::from_ref(&base);
+    for entries in [
+        vec![("K.ktx2", 80), ("K.ktx2", 80)],
+        vec![("K.ktx2", 80), ("K.KTX2", 80)],
+        vec![("Layout.JSON", 0)],
+    ] {
+        layout(&base, &entries);
+        assert_eq!(
+            scan_packages(sources, None).unwrap_err().to_string(),
+            "case-insensitive layout path collision"
+        );
+    }
+    for entries in [
+        vec![("Model/file", 0), ("MODEL", 0)],
+        vec![("MANIFEST.JSON/file", 0)],
+        vec![("layout.json/file", 0)],
+    ] {
+        layout(&base, &entries);
+        assert_eq!(
+            scan_packages(sources, None).unwrap_err().to_string(),
+            "layout file also maps to a directory"
+        );
+    }
+    let size = fs::metadata(base.join("manifest.json")).unwrap().len();
+    layout(&base, &[("manifest.json", size)]);
     assert_eq!(
-        err.to_string(),
-        "ambiguous virtual destination across packages"
+        scan_packages(sources, None).unwrap().packages["base"]
+            .files
+            .len(),
+        2
     );
-    assert_eq!(err.local_path.as_deref(), Some("K.KTX2"));
-    layout(&base, &[("K.ktx2", 80), ("k.KTX2", 80)]);
+}
+
+#[test]
+fn shared_source_entries_are_fingerprinted_but_are_not_proposed_writes() {
+    let f = Fixture::new();
+    let common: &[(&str, &[u8])] = &[
+        ("model.cfg", b"abc"),
+        ("model.glb", b"def"),
+        ("orphan.ktx2.json", b"{}"),
+        ("unused.dds", b"dds"),
+    ];
+    let mut entries = common.to_vec();
+    let h = header();
+    entries.extend([("folder", b"abc".as_slice()), ("p.ktx2", &h)]);
+    let a = f.package("a", &entries);
+    let mut entries = common.to_vec();
+    entries.push(("folder/nested", b"abc"));
+    let b = f.package("b", &entries);
+    let sources = [a, b];
+    let inv = scan_packages(&sources, None).unwrap();
+    validate_overlay_mapping(&inv, &[("a", "p.ktx2")]).unwrap();
+    for (id, root) in [("a", &sources[0]), ("b", &sources[1])] {
+        assert!(
+            common
+                .iter()
+                .all(|(p, _)| inv.packages[id].files.contains_key(*p))
+        );
+        fs::write(root.join("model.cfg"), b"ABC").unwrap();
+        assert!(revalidate_sources(&sources, &inv.source_fingerprint, None).is_err());
+        fs::write(root.join("model.cfg"), b"abc").unwrap();
+    }
+    for bad in [[("b", "unused.dds")], [("x", "p.ktx2")], [("a", "P.KTX2")]] {
+        assert!(validate_overlay_mapping(&inv, &bad).is_err());
+    }
+}
+
+#[test]
+fn ambiguous_texture_blocks_only_affected_replacements_even_if_one_owner_is_kept() {
+    let f = Fixture::new();
+    let a = f.package("a", &[("K.ktx2", &header()), ("solo.ktx2", &header())]);
+    let b = f.package("b", &[("K.KTX2", &header())]);
+    let inv = scan_packages(&[b.clone(), a.clone()], None).unwrap();
+    assert_eq!(inv, scan_packages(&[a, b], None).unwrap());
+    validate_overlay_mapping(&inv, &[("a", "solo.ktx2")]).unwrap();
+    let first = ("a", "K.ktx2");
+    let second = ("b", "K.KTX2");
+    for proposal in [vec![first], vec![first, second], vec![second, first]] {
+        let err = validate_overlay_mapping(&inv, &proposal).unwrap_err();
+        assert_eq!(err.to_string(), "ambiguous texture destination");
+        assert_eq!(err.local_package.as_deref(), Some(first.0));
+        assert_eq!(err.local_path.as_deref(), Some(first.1));
+    }
+}
+
+#[test]
+fn sidecars_pair_locally_and_ambiguous_companions_block_proposed_writes() {
+    let f = Fixture::new();
+    let base = f.package(
+        "base",
+        &[
+            ("Straße.ktx2", &header()),
+            ("STRASSE.ktx2.json", b"{}"),
+            ("x.ktx2", &header()),
+            ("x.ktx2.jſon", b"{}"),
+            ("y.ktx2", &header()),
+            ("z.ktx2", &header()),
+            ("Z.KTX2.JSON", b"{}"),
+            ("Té.dds", b"dds"),
+            ("té.DDS.Json", b"dds companion"),
+        ],
+    );
+    let other = f.package(
+        "other",
+        &[("y.ktx2.json", b"foreign"), ("z.ktx2.json", b"foreign")],
+    );
+    let inv = scan_packages(&[base, other], None).unwrap();
+    let files = &inv.packages["base"].files;
+    for path in ["Straße.ktx2", "x.ktx2", "y.ktx2"] {
+        assert_eq!(files[path].sidecar, None);
+    }
+    assert_eq!(files["x.ktx2.jſon"].kind, FileKind::Other);
+    assert_eq!(files["z.ktx2"].sidecar.as_deref(), Some("Z.KTX2.JSON"));
+    assert_eq!(files["Té.dds"].sidecar.as_deref(), Some("té.DDS.Json"));
+    for path in ["Straße.ktx2", "x.ktx2", "y.ktx2", "z.ktx2"] {
+        assert_eq!(
+            validate_overlay_mapping(&inv, &[("base", path)])
+                .unwrap_err()
+                .to_string(),
+            "ambiguous texture sidecar"
+        );
+    }
+}
+
+#[test]
+fn old_v1_inventory_remains_readable_but_cannot_establish_ownership() {
+    let inv: Inventory = serde_json::from_value(json!({
+        "schema_version": "V1", "source_fingerprint": "old",
+        "packages": {"base": {"package_version": "1", "textures": {}}}
+    }))
+    .unwrap();
     assert_eq!(
-        scan_packages(&[base], None).unwrap_err().to_string(),
-        "case-insensitive layout path collision"
+        validate_overlay_mapping(&inv, &[]).unwrap_err().to_string(),
+        "mapping requires a fresh inventory with file records"
     );
 }
 
 #[test]
 fn rejects_files_that_would_be_directories_in_the_overlay() {
     let f = Fixture::new();
-    let base = f.package("base", &[("Y.ktx2", &header())]);
-    let other = f.package("another", &[("y.KTX2/a.ktx2", &header())]);
-    assert!(
-        scan_packages(&[base, other], None)
-            .unwrap_err()
-            .to_string()
-            .contains("directory")
+    let base = f.package("base", &[("Y.ktx2", &header()), ("y.KTX2.JSON", b"{}")]);
+    let other = f.package(
+        "another",
+        &[
+            ("y.KTX2/a.ktx2", &header()),
+            ("y.ktx2.json/b.ktx2", &header()),
+        ],
     );
+    let inv = scan_packages(&[base, other], None).unwrap();
+    validate_overlay_mapping(&inv, &[("base", "Y.ktx2")]).unwrap();
+    for path in ["y.KTX2/a.ktx2", "y.ktx2.json/b.ktx2"] {
+        assert!(
+            validate_overlay_mapping(&inv, &[("base", "Y.ktx2"), ("another", path)])
+                .unwrap_err()
+                .to_string()
+                .contains("directory")
+        );
+    }
 }
 
 #[test]

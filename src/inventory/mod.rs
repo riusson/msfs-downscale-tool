@@ -1,6 +1,8 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
+mod mapping;
 mod paths;
 
+pub use mapping::validate_overlay_mapping;
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 
 use crate::models::{
@@ -142,6 +144,14 @@ fn kind(path: &str) -> FileKind {
     }
 }
 
+// Both generated metadata files occupy the package root even if unlisted.
+fn has_file_ancestor<T>(key: &str, files: &BTreeMap<String, T>) -> bool {
+    key.match_indices('/').any(|(end, _)| {
+        let parent = &key[..end];
+        matches!(parent, "MANIFEST.JSON" | "LAYOUT.JSON") || files.contains_key(parent)
+    })
+}
+
 const CHUNK: usize = 64 * 1024;
 const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -258,7 +268,7 @@ impl Package {
         let layout: Layout =
             parse_metadata(&metadata("layout.json", FileKind::Layout)?, "layout.json")?;
         let mut paths = BTreeMap::new();
-        for entry in layout.content {
+        for entry in &layout.content {
             validate_virtual_path(&entry.path)?;
             let key = paths::folded(&entry.path);
             if paths.contains_key(&key)
@@ -270,6 +280,17 @@ impl Package {
                     &entry.path,
                 ));
             }
+            paths.insert(key, entry.path.clone());
+        }
+        for (key, path) in &paths {
+            if has_file_ancestor(key, &paths) {
+                return Err(InventoryError::at(
+                    "layout file also maps to a directory",
+                    path,
+                ));
+            }
+        }
+        for entry in layout.content {
             let stamp = Stamp::read(&root, &entry.path)?;
             if stamp.size != entry.size {
                 return Err(InventoryError::at(
@@ -278,8 +299,7 @@ impl Package {
                 ));
             }
             // Do not replace the original stamp if the layout lists its own metadata.
-            stamps.entry(entry.path.clone()).or_insert(stamp);
-            paths.insert(key, entry.path);
+            stamps.entry(entry.path).or_insert(stamp);
         }
         Ok(Self {
             root,
@@ -301,8 +321,12 @@ impl Package {
             let kind = kind(path);
             let (mut record, bytes) = read_file(&self.root, path, stamp, kind, on_chunk)?;
             if matches!(kind, FileKind::Ktx2 | FileKind::Dds) {
-                let companion = format!("{}.JSON", paths::folded(path));
-                record.sidecar = self.paths.get(&companion).cloned();
+                let companion = format!("{path}.json");
+                record.sidecar = self
+                    .paths
+                    .get(&paths::folded(&companion))
+                    .filter(|name| name.eq_ignore_ascii_case(&companion))
+                    .cloned();
             }
             if kind == FileKind::Ktx2 {
                 let header = raw_texture(&bytes, path)?;
@@ -329,7 +353,6 @@ impl Package {
 fn scan(sources: &[PathBuf], mut on_chunk: impl FnMut(&str, usize)) -> Result<Inventory> {
     let roots = paths::checked_sources(sources, &[])?;
     let mut identifiers = BTreeSet::new();
-    let mut destinations = BTreeSet::from(["MANIFEST.JSON".into(), "LAYOUT.JSON".into()]);
     let mut selected = Vec::new();
     for (spelling, root) in roots {
         let id = spelling
@@ -341,30 +364,9 @@ fn scan(sources: &[PathBuf], mut on_chunk: impl FnMut(&str, usize)) -> Result<In
             return Err(InventoryError::new("ambiguous package identifier").in_package(id));
         }
         let package = Package::prepare(root, &mut on_chunk).map_err(|e| e.in_package(id))?;
-        for (key, path) in &package.paths {
-            if !destinations.insert(key.clone())
-                && !matches!(key.as_str(), "MANIFEST.JSON" | "LAYOUT.JSON")
-            {
-                return Err(InventoryError::at(
-                    "ambiguous virtual destination across packages",
-                    path,
-                )
-                .in_package(id));
-            }
-        }
         selected.push((id.to_owned(), spelling, package));
     }
     for (id, _, package) in &mut selected {
-        for (key, path) in &package.paths {
-            if key
-                .match_indices('/')
-                .any(|(i, _)| destinations.contains(&key[..i]))
-            {
-                return Err(
-                    InventoryError::at("layout file also maps to a directory", path).in_package(id),
-                );
-            }
-        }
         package
             .hash_entries(&mut on_chunk)
             .map_err(|e| e.in_package(id))?;
