@@ -205,6 +205,50 @@ fn staged_write_cannot_follow_a_directory_link_into_source() {
 }
 
 #[test]
+fn substituted_bundle_is_never_published() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let tried = Cell::new(false);
+    let result = build_aggressive(&sources, &plan, &dest, &work, || {
+        if let Ok(mut dirs) = fs::read_dir(&work)
+            && let Some(stage) = dirs.next()
+        {
+            let bundle = stage.unwrap().path().join("bundle");
+            if bundle.join("plan.json").is_file() && !tried.replace(true) {
+                let moved = fs::rename(&bundle, f.0.join("original"));
+                #[cfg(windows)]
+                assert_eq!(moved.unwrap_err().raw_os_error(), Some(32)); // sharing violation
+                #[cfg(unix)]
+                {
+                    moved.unwrap();
+                    fs::create_dir(&bundle).unwrap();
+                }
+            }
+        }
+        false
+    });
+    assert!(tried.get());
+    #[cfg(unix)]
+    {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("bundle directory changed")
+        );
+        assert!(!dest.exists());
+    }
+    #[cfg(windows)]
+    {
+        result.unwrap();
+        assert_eq!(json_file(dest.join("plan.json")), json!(plan));
+    }
+}
+
+#[test]
 fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
     for fault in ["cancel", "write", "validation", "mutation", "race"] {
         let f = Fixture::new();

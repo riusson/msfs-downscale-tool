@@ -255,6 +255,13 @@ fn build(
     // A fresh capability-owned directory scopes writes and cleanup. The marker
     // stays in its parent throughout publication, even if the process crashes.
     let stage = TempDir::new_in(&work)?;
+    #[cfg(unix)]
+    rustix::fs::chmodat(
+        &*stage,
+        ".",
+        rustix::fs::Mode::RWXU,
+        rustix::fs::AtFlags::empty(),
+    )?;
     write_bytes(&stage, "INCOMPLETE", b"Staging only. Do not install.\n")?;
     stage.create_dir("bundle")?;
     let bundle = stage.open_dir("bundle")?;
@@ -289,12 +296,11 @@ fn build(
 
     verify_staged(sources, &fresh, &inventory, &output, on_chunk)?;
     drop(output);
-    drop(bundle);
     check()?;
     validate_roots(sources, &writable).map_err(local)?;
     platform::check_directory(&parent, parent_path)?;
     platform::check_directory(&work, &writable[1])?;
-    platform::publish(&stage, &parent, name).map_err(|e| {
+    platform::publish(&stage, bundle, &parent, name).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("cannot publish new bundle (same filesystem required): {e}"),

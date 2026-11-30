@@ -26,8 +26,13 @@ pub(super) fn available(dir: &Dir) -> io::Result<u64> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn publish(stage: &Dir, parent: &Dir, name: &OsStr) -> io::Result<()> {
-    use rustix::fs::{RenameFlags, renameat_with};
+pub(super) fn publish(stage: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::Result<()> {
+    use rustix::fs::{AtFlags, RenameFlags, fstat, renameat_with, statat};
+    let held = fstat(&bundle)?;
+    let named = statat(stage, "bundle", AtFlags::SYMLINK_NOFOLLOW)?;
+    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
+        return Err(io::Error::other("verified bundle directory changed"));
+    }
     Ok(renameat_with(
         stage,
         "bundle",
@@ -38,7 +43,7 @@ pub(super) fn publish(stage: &Dir, parent: &Dir, name: &OsStr) -> io::Result<()>
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(super) fn publish(_: &Dir, _: &Dir, _: &OsStr) -> io::Result<()> {
+pub(super) fn publish(_: &Dir, _: Dir, _: &Dir, _: &OsStr) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "no atomic no-replace directory rename",
@@ -80,12 +85,54 @@ pub(super) fn available(dir: &Dir) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
-pub(super) fn publish(stage: &Dir, parent: &Dir, name: &OsStr) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let from = wide_path(stage, OsStr::new("bundle"))?;
+pub(super) fn publish(_: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::Result<()> {
+    use std::fs::File;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfo, ReOpenFile,
+        SetFileInformationByHandle,
+    };
+    let reopen = |file: &File, access| -> io::Result<File> {
+        // ReOpenFile opens the same object, without looking up its name again.
+        let handle = unsafe {
+            ReOpenFile(
+                file.as_raw_handle(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(handle) })
+    };
+    let bundle = bundle.into_std_file();
+    // cap-std denies delete sharing. Keep an independent handle to the object
+    // across the transition to DELETE access, as required for a rename.
+    let held = reopen(&bundle, FILE_READ_ATTRIBUTES)?;
+    drop(bundle);
+    let rename = reopen(&held, DELETE)?;
     let to = wide_path(parent, name)?;
-    // Both parents stay open. No replacement or cross-volume copy flags.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+    let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let bytes = offset + size_of_val(to.as_slice());
+    let length = u32::try_from(bytes).map_err(|_| io::Error::other("rename path too long"))?;
+    // Pointer-aligned, zeroed header (ReplaceIfExists=false, RootDirectory=NULL)
+    // followed by the entire UTF-16 destination including its terminator.
+    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let ok = unsafe {
+        (*info).FileNameLength = length - offset as u32 - 2;
+        std::ptr::copy_nonoverlapping(
+            to.as_ptr(),
+            storage.as_mut_ptr().cast::<u8>().add(offset).cast(),
+            to.len(),
+        );
+        SetFileInformationByHandle(rename.as_raw_handle(), FileRenameInfo, info.cast(), length)
+    };
+    if ok == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

@@ -34,6 +34,8 @@ When available, the three estimates count compressed mip payload bytes: all sour
 
 Choose a **new destination** and a **separate work directory on the same local filesystem**, both outside the selected packages and simulator-managed folders. The builder regenerates the preview, checks disk space, and rejects changed, blocked or empty builds. It writes in a fresh work subdirectory marked `INCOMPLETE`. Before publishing, it rehashes all inputs and compares the staged textures and sidecars with their expected bytes. A single directory rename publishes the bundle without replacing an existing destination. Failed builds clean up their own staging directory; an interrupted process can leave an incomplete directory under `work`. Never install from `work`.
 
+On Windows the builder renames the verified bundle by handle. On Unix it restricts staging to the owner and checks that the entry still names the verified directory immediately before the no-replace rename. The Unix check and rename are separate operations: use a work directory under your control and do not move or edit its staging contents during a build.
+
 The destination contains a generated `msfs-downscale-…` package folder, the approved `plan.json`, a `build-report.json` with on-disk texture byte counts, and manual enable/rollback instructions in `README.txt`. Only the package folder belongs in the simulator's package namespace. Its layout lists the changed textures and their declared companions; its manifest depends on the packages that supplied them. Nothing is linked or enabled automatically. The separate verifier and in-simulator load/rollback check are tracked in #9 and #14.
 
 ## Native Windows validation
