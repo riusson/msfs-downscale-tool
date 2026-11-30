@@ -7,6 +7,7 @@ venv/
 .mypy_cache/
 *.egg-info/
 build/
+/target/
 dist/
 coverage.xml
 .coverage

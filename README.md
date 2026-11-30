@@ -29,7 +29,7 @@ Smaller files and estimated texture payload reductions are **not measured reside
 
 ## Status
 
-Project brief, agent guidance, reference implementations and an issue backlog are provided. **There is no production CLI, GUI or supported release yet.** The scripts in [reference/](reference/README.md) are experimental implementations to study and refactor, not a finished application.
+The Rust scaffold includes shared inventory and plan models and a CLI that prints help and version information. It does not yet scan packages or build overlays. The scripts in [reference/](reference/README.md) remain experimental; there is no supported release yet.
 
 The [first milestone](docs/roadmap.md) is an Aggressive 2K A350 overlay built from existing mip levels. It is complete when MSFS loads a replacement texture and disabling the overlay restores the original.
 
@@ -53,7 +53,7 @@ Native MSFS 2024 packages normally use KTX2 for compiled textures; legacy packag
 
 Choose an issue, respect its dependencies, and use a small `codex/<issue>-<topic>` branch and PR. Do not merge or publish releases unless separately authorized. Each PR should explain behaviour, meaningful tests and remaining Windows validation.
 
-Production development uses Rust and Cargo. The Python scripts remain experimental references. Build and run commands will be documented when the Rust application exists.
+With stable Rust installed, run `cargo run --locked -- --help` from the repository root. See [development and validation](docs/development.md#rust-bootstrap-linux-and-windows) for the Linux and Windows build, test and lint commands.
 
 ## Licence
 
