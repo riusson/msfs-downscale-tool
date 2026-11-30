@@ -119,7 +119,7 @@ fn rejects_blocked_forged_stale_and_low_space_before_staging() {
     let mut plan = plan_aggressive(&sources, 1).unwrap();
     assert!(run(&plan).to_string().contains("blocked"));
     plan = plan_aggressive(&sources, 8).unwrap();
-    let err = build(&sources, &plan, &dest, &work, || false, |_| Ok(0)).unwrap_err();
+    let err = build(&sources, &plan, &dest, &work, |_| false, |_| Ok(0)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::StorageFull);
     plan.packages
         .get_mut("synthetic-base")
@@ -178,7 +178,7 @@ fn cross_volume_build_stops_before_space_check_or_staging() {
         &plan,
         &dest,
         &work,
-        || false,
+        |_| false,
         |_| panic!("space check must not run for cross-volume paths"),
     )
     .unwrap_err();
@@ -264,40 +264,38 @@ fn staged_write_cannot_follow_a_directory_link_into_source() {
 }
 
 #[test]
-fn sources_are_guarded_at_the_last_cancellation_check() {
+fn sources_are_guarded_during_the_final_stamp_walk() {
     let f = Fixture::new();
     let sources = [base(&f)];
     let plan = plan_aggressive(&sources, 8).unwrap();
     let work = f.0.join("work");
-    // Count checkpoints on an identical successful build so the edit lands
-    // after the last hash, not in an earlier chunk callback.
-    let calls = Cell::new(0);
-    build_aggressive(&sources, &plan, &f.0.join("first"), &work, || {
-        calls.set(calls.get() + 1);
-        false
-    })
-    .unwrap();
-    let remaining = Cell::new(calls.get());
+    let tried = Cell::new(false);
     let anchor = sources[0].join("anchor.cfg");
     let dest = f.0.join("second");
-    let result = build_aggressive(&sources, &plan, &dest, &work, || {
-        remaining.set(remaining.get() - 1);
-        if remaining.get() == 0 {
-            #[cfg(unix)]
-            fs::write(&anchor, b"new revision").unwrap();
-            #[cfg(windows)]
-            assert_eq!(
-                File::options()
-                    .write(true)
-                    .open(&anchor)
-                    .unwrap_err()
-                    .raw_os_error(),
-                Some(32)
-            );
-        }
-        false
-    });
-    assert_eq!(remaining.get(), 0);
+    let result = build(
+        &sources,
+        &plan,
+        &dest,
+        &work,
+        |checkpoint| {
+            if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
+                #[cfg(unix)]
+                fs::write(&anchor, b"new revision").unwrap();
+                #[cfg(windows)]
+                assert_eq!(
+                    File::options()
+                        .write(true)
+                        .open(&anchor)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(32)
+                );
+            }
+            false
+        },
+        platform::available,
+    );
+    assert!(tried.get());
     #[cfg(unix)]
     {
         assert!(result.unwrap_err().to_string().contains("changed"));
@@ -307,6 +305,38 @@ fn sources_are_guarded_at_the_last_cancellation_check() {
     {
         result.unwrap();
         File::options().write(true).open(&anchor).unwrap();
+    }
+}
+
+#[test]
+fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("bundle");
+    let work = f.0.join("work");
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("unrelated"), b"keep").unwrap();
+    for stop in [Checkpoint::CheckingSourceStamp, Checkpoint::BeforePublish] {
+        let started_walk = Cell::new(false);
+        let error = build(
+            &sources,
+            &plan,
+            &dest,
+            &work,
+            |checkpoint| match checkpoint {
+                Checkpoint::CheckingSourceStamp => started_walk.replace(true) && stop == checkpoint,
+                Checkpoint::BeforePublish => stop == checkpoint,
+                Checkpoint::Building => false,
+            },
+            platform::available,
+        )
+        .unwrap_err();
+        assert!(started_walk.get());
+        assert!(error.to_string().contains("cancelled"));
+        assert!(!dest.exists());
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+        assert_eq!(fs::read(work.join("unrelated")).unwrap(), b"keep");
     }
 }
 

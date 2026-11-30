@@ -181,9 +181,16 @@ pub fn build_aggressive(
         approved,
         destination,
         work,
-        cancelled,
+        |_| cancelled(),
         platform::available,
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checkpoint {
+    Building,
+    CheckingSourceStamp,
+    BeforePublish,
 }
 
 fn build(
@@ -191,7 +198,7 @@ fn build(
     approved: &Plan,
     destination: &Path,
     work: &Path,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn(Checkpoint) -> bool,
     available: impl FnOnce(&Dir) -> io::Result<u64>,
 ) -> io::Result<BuildReport> {
     let writable = [destination.to_owned(), work.to_owned()];
@@ -213,22 +220,22 @@ fn build(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e),
     }
-    let check = || {
-        if cancelled() {
+    let check = |checkpoint| {
+        if cancelled(checkpoint) {
             Err(io::Error::other("build cancelled"))
         } else {
             Ok(())
         }
     };
     let on_chunk = |path: &str, _: usize| {
-        if cancelled() {
+        if cancelled(Checkpoint::Building) {
             Err(InventoryError::at("build cancelled", path))
         } else {
             Ok(())
         }
     };
 
-    check()?;
+    check(Checkpoint::Building)?;
     let (fresh, inventory) = aggressive_snapshot(sources, approved.max_dimension, on_chunk)
         .map_err(|e| match e {
             crate::planning::PlanError::Scan(e) => local(e),
@@ -285,7 +292,9 @@ fn build(
     }
     bundle.create_dir(&package_name)?;
     let output = bundle.open_dir(&package_name)?;
-    let report = write_package(sources, &fresh, &inventory, &output, check)?;
+    let report = write_package(sources, &fresh, &inventory, &output, || {
+        check(Checkpoint::Building)
+    })?;
     write_json(&bundle, "build-report.json", &report)?;
     write_json(&bundle, "plan.json", &fresh)?;
     write_bytes(
@@ -301,13 +310,18 @@ fn build(
     )?;
 
     let verified_sources = verify_staged(sources, &fresh, &inventory, &output, on_chunk)?;
-    check()?;
+    check(Checkpoint::Building)?;
     validate_roots(sources, &writable).map_err(local)?;
     platform::check_directory(&parent, parent_path)?;
     platform::check_directory(&work, &writable[1])?;
-    verified_sources.check_stamps().map_err(local)?;
+    verified_sources
+        .check_stamps(|| cancelled(Checkpoint::CheckingSourceStamp))
+        .map_err(local)?;
     drop(output);
-    platform::publish(&stage, bundle, &parent, name).map_err(|e| {
+    platform::publish(&stage, bundle, &parent, name, || {
+        check(Checkpoint::BeforePublish)
+    })
+    .map_err(|e| {
         io::Error::new(
             e.kind(),
             format!("cannot publish new bundle (same filesystem required): {e}"),

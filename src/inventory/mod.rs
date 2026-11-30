@@ -386,7 +386,7 @@ impl Package {
         Ok(())
     }
 
-    fn check_stamps(&self, selected: &Path) -> Result<()> {
+    fn check_stamps(&self, selected: &Path, cancelled: &impl Fn() -> bool) -> Result<()> {
         if fs::canonicalize(selected).ok().as_ref() != Some(&self.root) {
             return Err(InventoryError::new("selected package root changed"));
         }
@@ -403,6 +403,9 @@ impl Package {
             }
         }
         for (path, stamp) in &self.stamps {
+            if cancelled() {
+                return Err(InventoryError::at("build cancelled", path));
+            }
             let current = Stamp::read(&self.root, path)?;
             if current.signature != stamp.signature {
                 return Err(changed(path));
@@ -442,7 +445,7 @@ pub(crate) fn scan_with_inspection(
     inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
 ) -> Result<Inventory> {
     let scan = scan_guarded(sources, on_chunk, inspect)?;
-    scan.check_stamps()?;
+    scan.check_stamps(|| false)?;
     Ok(Inventory {
         schema_version: SCHEMA_VERSION,
         source_fingerprint: scan.fingerprint,
@@ -461,9 +464,11 @@ pub(crate) struct GuardedScan {
 }
 
 impl GuardedScan {
-    pub(crate) fn check_stamps(&self) -> Result<()> {
+    pub(crate) fn check_stamps(&self, cancelled: impl Fn() -> bool) -> Result<()> {
         for (id, source, package) in &self.selected {
-            package.check_stamps(source).map_err(|e| e.in_package(id))?;
+            package
+                .check_stamps(source, &cancelled)
+                .map_err(|e| e.in_package(id))?;
         }
         Ok(())
     }

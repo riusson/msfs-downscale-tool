@@ -46,9 +46,16 @@ pub(super) fn available(dir: &Dir) -> io::Result<u64> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn publish(stage: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::Result<()> {
+pub(super) fn publish(
+    stage: &Dir,
+    bundle: Dir,
+    parent: &Dir,
+    name: &OsStr,
+    before_rename: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use rustix::fs::{AtFlags, RenameFlags, fstat, renameat_with, statat};
     let held = fstat(&bundle)?;
+    before_rename()?;
     let named = statat(stage, "bundle", AtFlags::SYMLINK_NOFOLLOW)?;
     if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) {
         return Err(io::Error::other("verified bundle directory changed"));
@@ -63,7 +70,13 @@ pub(super) fn publish(stage: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> i
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(super) fn publish(_: &Dir, _: Dir, _: &Dir, _: &OsStr) -> io::Result<()> {
+pub(super) fn publish(
+    _: &Dir,
+    _: Dir,
+    _: &Dir,
+    _: &OsStr,
+    _: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "no atomic no-replace directory rename",
@@ -105,7 +118,13 @@ pub(super) fn available(dir: &Dir) -> io::Result<u64> {
 }
 
 #[cfg(windows)]
-pub(super) fn publish(_: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::Result<()> {
+pub(super) fn publish(
+    _: &Dir,
+    bundle: Dir,
+    parent: &Dir,
+    name: &OsStr,
+    before_rename: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use crate::inventory::windows::{directory, final_path, identity};
     use std::fs::File;
     use std::os::windows::fs::OpenOptionsExt;
@@ -140,13 +159,16 @@ pub(super) fn publish(_: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::R
     // followed by the entire UTF-16 destination including its terminator.
     let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
     let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    let ok = unsafe {
+    unsafe {
         (*info).FileNameLength = length - offset as u32 - 2;
         std::ptr::copy_nonoverlapping(
             to.as_ptr(),
             storage.as_mut_ptr().cast::<u8>().add(offset).cast(),
             to.len(),
         );
+    }
+    before_rename()?;
+    let ok = unsafe {
         SetFileInformationByHandle(rename.as_raw_handle(), FileRenameInfo, info.cast(), length)
     };
     if ok == 0 {
