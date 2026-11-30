@@ -29,6 +29,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
             assert!(!dest.exists() && !work.exists());
         }
         validate_roots(sources, &[root.join("disjoint/work")]).unwrap();
+        validate_roots(sources, &[root.join("covered")]).unwrap();
         return;
     }
 
@@ -37,7 +38,13 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         "source",
         &[("subdir/example.ktx2", &ktx2::texture(133, 1024, 4, 2, &[]))],
     );
-    for path in ["whole source", "nested", "external", "source/inner"] {
+    for path in [
+        "whole source",
+        "nested",
+        "external",
+        "covered",
+        "source/inner",
+    ] {
         fs::create_dir(f.0.join(path)).unwrap();
     }
     // The parent owns cleanup, after the child namespace and its mounts are gone.
@@ -53,6 +60,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
             "-ec",
             r#"mount --bind "$1/source" "$1/whole source"
                mount --bind "$1/source/subdir" "$1/nested"
+               mount --bind "$1/covered" "$1/source/inner"
                mount --bind "$1/external" "$1/source/inner"
                exec "$2" --exact bind_aliases_are_checked_in_a_private_mount_namespace"#,
             "bind-test",
