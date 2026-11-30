@@ -20,6 +20,26 @@ pub(super) fn check_directory(dir: &Dir, path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+pub(super) fn volume_id(dir: &Dir) -> io::Result<rustix::fs::Dev> {
+    Ok(rustix::fs::fstat(dir)?.st_dev)
+}
+
+#[cfg(windows)]
+pub(super) fn volume_id(dir: &Dir) -> io::Result<std::ffi::OsString> {
+    use crate::inventory::windows::final_path;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_GUID;
+    let path = final_path(&dir.try_clone()?.into_std_file(), VOLUME_NAME_GUID)?;
+    if let Some(Component::Prefix(prefix)) = path.components().next()
+        && let Prefix::Verbatim(volume) = prefix.kind()
+        && volume.to_str().is_some_and(|s| s.starts_with("Volume{"))
+    {
+        return Ok(volume.to_owned());
+    }
+    Err(io::Error::other("cannot identify local filesystem volume"))
+}
+
+#[cfg(unix)]
 pub(super) fn available(dir: &Dir) -> io::Result<u64> {
     let space = rustix::fs::fstatvfs(dir)?;
     Ok(space.f_bavail.saturating_mul(space.f_frsize))

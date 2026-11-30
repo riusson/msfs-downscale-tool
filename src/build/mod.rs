@@ -244,6 +244,12 @@ fn build(
     let work = materialize(&std::path::absolute(work)?)?;
     let parent = materialize(parent_path)?;
     validate_roots(sources, &writable).map_err(local)?;
+    if platform::volume_id(&work)? != platform::volume_id(&parent)? {
+        return Err(io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            "choose a work directory and destination parent on the same filesystem",
+        ));
+    }
     let available = available(&work)?;
     if required > available {
         return Err(io::Error::new(

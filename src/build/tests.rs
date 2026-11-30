@@ -134,6 +134,65 @@ fn rejects_blocked_forged_stale_and_low_space_before_staging() {
 }
 
 #[test]
+fn cross_volume_build_stops_before_space_check_or_staging() {
+    let f = Fixture::new();
+    let work = f.0.join("work");
+    fs::create_dir(&work).unwrap();
+    let id = |path: &Path| {
+        platform::volume_id(&Dir::open_ambient_dir(path, ambient_authority()).unwrap()).unwrap()
+    };
+    let work_volume = id(&work);
+    let configured = std::env::var_os("MSFS_TEST_SECOND_VOLUME_DIR").map(PathBuf::from);
+    let second = if let Some(path) = configured {
+        assert_ne!(
+            id(&path),
+            work_volume,
+            "test directory must be on another volume"
+        );
+        path
+    } else {
+        #[cfg(unix)]
+        let candidates = vec![PathBuf::from("/dev/shm")];
+        #[cfg(windows)]
+        let candidates = ["RUNNER_TEMP", "SystemRoot"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .collect::<Vec<_>>();
+        let Some(path) = candidates
+            .into_iter()
+            .find(|p| p.is_dir() && id(p) != work_volume)
+        else {
+            eprintln!("SKIP: no second filesystem; set MSFS_TEST_SECOND_VOLUME_DIR");
+            return;
+        };
+        path
+    };
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = second
+        .join(f.0.file_name().unwrap())
+        .with_extension("overlay");
+    let error = build(
+        &sources,
+        &plan,
+        &dest,
+        &work,
+        || false,
+        |_| panic!("space check must not run for cross-volume paths"),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::CrossesDevices);
+    assert!(
+        error
+            .to_string()
+            .contains("work directory and destination parent")
+    );
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+}
+
+#[test]
 fn rejects_overlapping_roots_before_writing() {
     let f = Fixture::new();
     let sources = [base(&f)];
