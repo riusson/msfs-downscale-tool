@@ -20,8 +20,8 @@ fn invalid(reason: impl Into<String>) -> io::Error {
 /// Why strict KTX2 inspection failed.
 #[derive(Debug)]
 pub enum Ktx2ReadError {
-    /// The header declares an unimplemented Vulkan format, depth, array, cube or
-    /// supercompression scheme. The rest of the container has not been validated.
+    /// The indexed container declares a feature or metadata size this reader
+    /// does not support. Its contents have not been fully validated.
     Unsupported(String),
     /// A structural check failed.
     Malformed(String),
@@ -228,6 +228,54 @@ struct Level {
     length: u64,
 }
 
+// Validate stored ranges without assuming a block format, topology or compression scheme.
+fn read_level_index(
+    source: &mut impl Read,
+    count: u32,
+    metadata_end: u64,
+    file_size: u64,
+    scheme: u32,
+) -> Result<Vec<Level>, Ktx2ReadError> {
+    let mut levels: Vec<Level> = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let mut entry = [0; ENTRY_SIZE as usize];
+        source.read_exact(&mut entry)?;
+        let level = Level {
+            offset: long(&entry, 0),
+            length: long(&entry, 8),
+        };
+        if scheme == 0 && long(&entry, 16) != level.length {
+            return Err(Ktx2ReadError::Malformed(format!(
+                "inconsistent uncompressed length at mip {index}"
+            )));
+        }
+        if level.length == 0
+            || level.offset < metadata_end
+            || level.length > file_size.saturating_sub(level.offset)
+        {
+            return Err(Ktx2ReadError::Malformed(format!(
+                "misplaced or truncated payload at mip {index}"
+            )));
+        }
+        let end = level.offset + level.length;
+        match levels.last() {
+            None if end != file_size => {
+                return Err(Ktx2ReadError::Malformed(
+                    "unexpected trailing KTX2 data".into(),
+                ));
+            }
+            Some(larger) if end > larger.offset => {
+                return Err(Ktx2ReadError::Malformed(format!(
+                    "out-of-order or overlapping mip {} and mip {index}",
+                    index - 1
+                )));
+            }
+            _ => levels.push(level),
+        }
+    }
+    Ok(levels)
+}
+
 /// A validated index bound to its source stream. Read-only metadata is held in
 /// memory (KVD limited to 16 MiB); compressed image data stays in the source.
 pub struct Ktx2<R> {
@@ -261,23 +309,32 @@ impl<R: Read + Seek> Ktx2<R> {
             },
             mip_count: word(&header, 40),
         };
-        let format = format(texture.vk_format)
-            .map_err(|error| Ktx2ReadError::Unsupported(error.to_string()))?;
+        let format = format(texture.vk_format);
+        let Dimensions { width, height } = texture.dimensions;
+        let depth = word(&header, 28);
         let faces = word(&header, 36);
-        if word(&header, 16) != 1 || !matches!(faces, 1 | 6) {
+        let scheme = word(&header, 44);
+        if width == 0 || (format.is_ok() && height == 0) {
+            return Err(Ktx2ReadError::Malformed(
+                "invalid KTX2 width or height".into(),
+            ));
+        }
+        if !matches!(faces, 1 | 6)
+            || (faces == 6 && (width != height || depth != 0))
+            || (format.is_ok() && word(&header, 16) != 1)
+        {
             return Err(Ktx2ReadError::Malformed(PLAIN_2D.into()));
         }
-        if word(&header, 28) != 0 || word(&header, 32) != 0 || faces == 6 {
-            return Err(Ktx2ReadError::Unsupported(PLAIN_2D.into()));
+        // A zero count denotes one stored level for formats that permit generated mips.
+        let count = texture.mip_count.max(1);
+        if count > width.max(height).max(depth).ilog2() + 1
+            || (format.is_ok() && texture.mip_count == 0)
+        {
+            return Err(Ktx2ReadError::Malformed(
+                "invalid KTX2 mip count for base dimensions".into(),
+            ));
         }
-        if word(&header, 44) != 0 {
-            return Err(Ktx2ReadError::Unsupported(SUPERCOMPRESSION.into()));
-        }
-        if header[64..80] != [0; 16] {
-            return Err(Ktx2ReadError::Malformed(SUPERCOMPRESSION.into()));
-        }
-        validate_chain(&texture).map_err(malformed_io)?;
-        let index_end = HEADER_SIZE + ENTRY_SIZE * texture.mip_count;
+        let index_end = HEADER_SIZE + ENTRY_SIZE * count;
         if u64::from(index_end) > file_size {
             return Err(Ktx2ReadError::Malformed(
                 "truncated KTX2 level index".into(),
@@ -287,42 +344,63 @@ impl<R: Read + Seek> Ktx2<R> {
         let dfd_length = word(&header, 52);
         let kvd_offset = word(&header, 56);
         let kvd_length = word(&header, 60);
-        if dfd_offset != index_end || dfd_length != 28 + 16 * format.channels.len() as u32 {
+        if dfd_offset != index_end || dfd_length < 4 || !dfd_length.is_multiple_of(4) {
             return Err(Ktx2ReadError::Malformed(
-                "invalid DFD offset or unsupported descriptor size".into(),
+                "invalid DFD offset or length".into(),
             ));
         }
-        let dfd_end = dfd_offset + dfd_length;
-        if kvd_offset != (if kvd_length == 0 { 0 } else { dfd_end })
+        let dfd_end = u64::from(dfd_offset) + u64::from(dfd_length);
+        if u64::from(kvd_offset) != (if kvd_length == 0 { 0 } else { dfd_end })
             || !kvd_length.is_multiple_of(4)
-            || kvd_length > MAX_KVD_SIZE
         {
             return Err(Ktx2ReadError::Malformed(
-                "invalid KVD offset, alignment or size (16 MiB limit)".into(),
+                "invalid DFD/KVD offset or KVD alignment".into(),
             ));
         }
-        let metadata_end = u64::from(dfd_end) + u64::from(kvd_length);
+        let mut metadata_end = dfd_end + u64::from(kvd_length);
         if metadata_end > file_size {
-            return Err(Ktx2ReadError::Malformed("truncated KTX2 metadata".into()));
+            return Err(Ktx2ReadError::Malformed(
+                "truncated KTX2 DFD/KVD metadata".into(),
+            ));
+        }
+        let global_offset = long(&header, 64);
+        let global_length = long(&header, 72);
+        if global_length != 0 || global_offset != 0 {
+            if scheme == 0
+                || global_length == 0
+                || global_offset != metadata_end.next_multiple_of(8)
+                || global_length > file_size.saturating_sub(global_offset)
+            {
+                return Err(Ktx2ReadError::Malformed(
+                    "invalid supercompression global data range".into(),
+                ));
+            }
+            metadata_end = global_offset + global_length;
         }
 
+        let levels = read_level_index(&mut source, count, metadata_end, file_size, scheme)?;
+
+        let format = format.map_err(|error| Ktx2ReadError::Unsupported(error.to_string()))?;
+        if depth != 0 || word(&header, 32) != 0 || faces == 6 {
+            return Err(Ktx2ReadError::Unsupported(PLAIN_2D.into()));
+        }
+        if scheme != 0 {
+            return Err(Ktx2ReadError::Unsupported(SUPERCOMPRESSION.into()));
+        }
+        if dfd_length != 28 + 16 * format.channels.len() as u32 {
+            return Err(Ktx2ReadError::Malformed(
+                "unexpected DFD descriptor size".into(),
+            ));
+        }
         let block = u64::from(format.block_bytes);
-        let mut levels = Vec::with_capacity(texture.mip_count as usize);
-        for index in 0..texture.mip_count {
-            let mut entry = [0; ENTRY_SIZE as usize];
-            source.read_exact(&mut entry)?;
-            let level = Level {
-                offset: long(&entry, 0),
-                length: long(&entry, 8),
-            };
-            let size = mip_size(texture.dimensions, index);
+        for (index, level) in levels.iter().enumerate() {
+            let size = mip_size(texture.dimensions, index as u32);
             let blocks = u64::from(size.width.div_ceil(4)) * u64::from(size.height.div_ceil(4));
-            if blocks.checked_mul(block) != Some(level.length) || long(&entry, 16) != level.length {
+            if blocks.checked_mul(block) != Some(level.length) {
                 return Err(Ktx2ReadError::Malformed(format!(
                     "incorrect BC payload length at mip {index}"
                 )));
             }
-            levels.push(level);
         }
         // Every BC mip consists of whole blocks. Only the first physical mip
         // can need padding, and all retained payloads form one contiguous range.
@@ -337,21 +415,21 @@ impl<R: Read + Seek> Ktx2<R> {
         }
         let mut end = first_payload;
         for (index, level) in levels.iter().enumerate().rev() {
-            if level.offset != end || level.length > file_size.saturating_sub(end) {
+            if level.offset != end {
                 return Err(Ktx2ReadError::Malformed(format!(
                     "misplaced or truncated payload at mip {index}"
                 )));
             }
             end += level.length;
         }
-        if end != file_size {
-            return Err(Ktx2ReadError::Malformed(
-                "unexpected trailing KTX2 data".into(),
-            ));
-        }
         let mut dfd = vec![0; dfd_length as usize];
         source.read_exact(&mut dfd)?;
         validate_dfd(&dfd, &format).map_err(malformed_io)?;
+        if kvd_length > MAX_KVD_SIZE {
+            return Err(Ktx2ReadError::Unsupported(
+                "KVD exceeds the reader's 16 MiB limit".into(),
+            ));
+        }
         let mut kvd = vec![0; kvd_length as usize];
         source.read_exact(&mut kvd)?;
         validate_kvd(&kvd).map_err(malformed_io)?;

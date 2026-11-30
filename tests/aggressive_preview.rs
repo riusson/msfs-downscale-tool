@@ -80,13 +80,21 @@ fn missing_mips_and_corruption_block_while_unsupported_inputs_are_exclusions() {
             ("partial.ktx2", &ktx2::texture(133, 30, 15, 2, &[])),
             ("fits.ktx2", &ktx2::texture(133, 30, 15, 3, &[])),
             ("array.ktx2", &array),
+            ("array-without-index.ktx2", &array[..80]),
+            ("array-with-short-payload.ktx2", &array[..array.len() - 1]),
             ("legacy.DDS", b"DDS "),
             ("truncated.ktx2", &truncated),
         ],
     );
     let plan = plan_aggressive(&[package], 7).unwrap();
     let rows = &plan.packages["mixed"];
-    for path in ["single.ktx2", "partial.ktx2", "truncated.ktx2"] {
+    for path in [
+        "single.ktx2",
+        "partial.ktx2",
+        "truncated.ktx2",
+        "array-without-index.ktx2",
+        "array-with-short-payload.ktx2",
+    ] {
         assert_eq!(rows[path].action, TextureAction::Blocked, "{path}");
         assert!(rows[path].payload_estimate.is_none(), "{path}");
         assert!(!rows[path].reason.is_empty(), "{path}");
@@ -95,6 +103,16 @@ fn missing_mips_and_corruption_block_while_unsupported_inputs_are_exclusions() {
         assert!(rows[path].reason.contains("re-encoding required"));
     }
     assert!(rows["truncated.ktx2"].reason.contains("truncated"));
+    assert!(
+        rows["array-without-index.ktx2"]
+            .reason
+            .contains("level index")
+    );
+    assert!(
+        rows["array-with-short-payload.ktx2"]
+            .reason
+            .contains("mip 0")
+    );
     for path in ["array.ktx2", "legacy.DDS"] {
         assert_eq!(rows[path].action, TextureAction::Unsupported, "{path}");
         assert!(rows[path].payload_estimate.is_none(), "{path}");
@@ -102,6 +120,26 @@ fn missing_mips_and_corruption_block_while_unsupported_inputs_are_exclusions() {
     }
     assert_eq!(rows["fits.ktx2"].action, retain(2, 7, 3));
     assert_payload(&rows["fits.ktx2"], 256 + 64 + 16, 16, 16);
+}
+
+#[test]
+fn oversized_metadata_is_excluded_only_if_its_range_fits_the_file() {
+    let installation = Installation::new();
+    let record_length = 16 * 1024 * 1024u32;
+    let mut kvd = record_length.to_le_bytes().to_vec();
+    kvd.extend_from_slice(b"x\0");
+    kvd.resize(4 + record_length as usize, 0);
+    let large = ktx2::texture(133, 8, 8, 1, &kvd);
+    let root = installation.package(
+        "metadata",
+        &[("large.ktx2", &large), ("cut.ktx2", &large[..1024])],
+    );
+    let plan = plan_aggressive(&[root], 2048).unwrap();
+    let rows = &plan.packages["metadata"];
+    assert_eq!(rows["large.ktx2"].action, TextureAction::Unsupported);
+    assert!(rows["large.ktx2"].reason.contains("16 MiB"));
+    assert_eq!(rows["cut.ktx2"].action, TextureAction::Blocked);
+    assert!(rows["cut.ktx2"].reason.contains("truncated"));
 }
 
 #[test]
