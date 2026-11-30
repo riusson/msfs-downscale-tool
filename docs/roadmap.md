@@ -1,36 +1,41 @@
-# Agent development roadmap
+# MSFS aircraft downscaler: delivery plan
 
-The production application is not implemented yet. Start from the contracts, then integrate small PRs. Experimental scripts are in reference/.
+**First milestone: an Aggressive 2K overlay for the iniBuilds A350, with no catalog entry or converter.** The supplied A350 has suitable compressed mip levels in every above-cap static aircraft texture inspected. Use this to test the generic Rust engine from a thin CLI. The milestone passes only when MSFS 2024 loads a replacement texture and disabling the overlay restores the original. This is a private validation milestone, not a release.
 
-## Issue index
+## Order of work
 
-- [#1: [P0] Bootstrap the Python package and shared typed contracts](https://github.com/riusson/msfs-downscale-tool/issues/1) — no prerequisites
-- [#2: [P0] Implement safe package discovery, inventory and source fingerprints](https://github.com/riusson/msfs-downscale-tool/issues/2) — depends on #1
-- [#3: [P0] Extract and harden the portable KTX2 parser and mip writer](https://github.com/riusson/msfs-downscale-tool/issues/3) — depends on #1
-- [#4: [P1] Add the Fenix A319/A320/A321 aircraft adapter and version policy](https://github.com/riusson/msfs-downscale-tool/issues/4) — depends on #2, #3
-- [#5: [P1] Add the iniBuilds A350 aircraft adapter and version policy](https://github.com/riusson/msfs-downscale-tool/issues/5) — depends on #2, #3
-- [#6: [P0] Build deterministic conservative/aggressive plans and size estimates](https://github.com/riusson/msfs-downscale-tool/issues/6) — depends on #1, #3
-- [#7: [P1] Implement the converter protocol, Linux fake and Windows DirectXTex backend](https://github.com/riusson/msfs-downscale-tool/issues/7) — depends on #1, #3
-- [#8: [P0] Build transactional reversible overlays without touching originals](https://github.com/riusson/msfs-downscale-tool/issues/8) — depends on #2, #3, #6, #7
-- [#9: [P0] Independently verify generated overlays and source integrity](https://github.com/riusson/msfs-downscale-tool/issues/9) — depends on #8
-- [#10: [P1] Deliver the cross-platform CLI over the shared application service](https://github.com/riusson/msfs-downscale-tool/issues/10) — depends on #4, #5, #6, #8, #9
-- [#11: [P0] Establish Linux/Windows CI with synthetic assets only](https://github.com/riusson/msfs-downscale-tool/issues/11) — depends on #1
-- [#12: [P2] Build a responsive Windows GUI for planning and local generation](https://github.com/riusson/msfs-downscale-tool/issues/12) — depends on #10
-- [#13: [P2] Package a standalone Windows application and dependency notices](https://github.com/riusson/msfs-downscale-tool/issues/13) — depends on #10, #11, #7
-- [#14: [P1] Define and execute Windows simulator validation and VRAM comparisons](https://github.com/riusson/msfs-downscale-tool/issues/14) — depends on #4, #5, #9, #10
-- [#15: [P1] Resolve source-code licensing, developer clarification and public release readiness](https://github.com/riusson/msfs-downscale-tool/issues/15) — depends on #13, #14
+| Step | Deliverable | How we know it works |
+| --- | --- | --- |
+| 1. Preview the A350 at 2K | Read the selected package's manifest, layout and texture headers. Plan changes from dimensions and mip levels without looking up the aircraft name. | Repeated previews on the same source agree. Synthetic tests cover unknown texture names, below-cap textures and ambiguous overlay paths. |
+| 2. Build from existing mips | Write a separate staged overlay, preserve compressed mip data and metadata, and validate it before marking it complete. If any supported above-cap texture needs re-encoding, report it and block the build. | Tests verify the retained bytes, reject overlapping paths and source changes, and show cancellation leaves the originals and previous overlays intact. |
+| 3. Verify A350 loading and rollback | On Windows, use a bundled livery and identify one changed texture used by the loaded aircraft. Check its effective source in MSFS with the overlay disabled, enabled and disabled again. | Record the aircraft and sim versions and confirm the same virtual path resolves to the base package, then the overlay, then the base package again. A valid file on disk is insufficient. |
+| 4. Exercise the same engine on Fenix | Discover the A320, shared package and installed expansions. Add the Windows converter for textures that lack a suitable mip. | Base-only and expanded installations yield the correct package dependencies. A complete Aggressive build accounts for every supported above-cap texture, including those requiring conversion. Verify overlay loading and rollback on Windows. |
+| 5. Deliver the desktop workflow | Put the tested engine behind the Windows GUI: choose aircraft and cap, preview, build or cancel. Offer 4K, 2K, 1K and 512 caps. | A pilot can build and roll back an overlay without a terminal or development tools. |
+| 6. Add Conservative profiles and expand coverage | Add tested cockpit protection rules for the initial families. Inspect a specific PMDG or BlueBird model and version before choosing the next target; add DDS source processing only if needed. | Each Conservative preview explains what is protected. Verify cockpit readability, package loading and rollback for each supported version. |
 
-## Suggested dispatch order
+**Fenix discovery check:** test two synthetic installations. Selecting the A320 in a base-only installation must include the A320 and common packages and produce no A319/A321 dependency. With the expansion installed, the same selection must automatically include it in the preview and build. Neither case needs a separate package checkbox.
 
-1. **Bootstrap #1 first.** Agree on typed models and boundaries before multiple agents invent incompatible APIs.
-2. After #1, **#2 (inventory/paths), #3 (KTX2) and #11 (CI)** can proceed in parallel on separate branches.
-3. After #3, start **#6 (planner) and #7 (converter)**. After #2 and #3, start **#4 (Fenix) and #5 (A350)** independently.
-4. Integrate **#8 (transactional builder)** once its prerequisites land, then **#9 (independent verifier)**.
-5. Deliver **#10 (CLI)** after both adapters and the processing pipeline are available.
-6. **#12 (GUI), #13 (Windows packaging) and #14 (simulator validation)** can then progress in parallel within their stated dependencies. CLI-only packaging does not have to wait for the GUI.
-7. Complete **#15 (release readiness)** against the exact candidate artifact and real validation evidence. Permission/licence research can start earlier; finishing technical work does not resolve those decisions.
+**Livery scope:** include liveries shipped inside the selected aircraft packages. In both modes, leave separately installed repaint packages out of discovery and builds. Third-party livery support is a later milestone.
 
-Use issue dependencies rather than list order as the authority. A dependent agent may draft work against documented contracts, but must not mark integration complete before prerequisite changes are available.
+**Aggressive mode: no catalog entry required.** Within the selected aircraft packages, downscale every supported static texture above the cap regardless of its purpose. Test with an aircraft absent from the catalog: given a valid layout and a 2K cap, an unnamed 4K texture and a 4K cockpit label must both be reduced, while a 1K texture stays untouched. If package metadata leaves the overlay destination ambiguous, explain the mapping problem instead of guessing.
+
+For the Fenix conversion step, use a pinned Windows converter that preserves channel semantics and metadata. Test failures with a fake converter on Linux and validate actual conversion on Windows.
+
+**Before public release:** validate the packaged app on clean Windows, review licensing and converter distribution, and document exactly which aircraft versions were tested. Report file-size estimates separately from any controlled in-simulator VRAM measurements.
+
+## GitHub milestones and issue order
+
+See the [live milestones](https://github.com/riusson/msfs-downscale-tool/milestones) for status and each issue's dependencies for prerequisites.
+
+| Milestone | Issue order |
+| --- | --- |
+| A350 Aggressive 2K | Start with [#1 Rust bootstrap](https://github.com/riusson/msfs-downscale-tool/issues/1). Inventory (#2), KTX2 (#3) and CI (#11) can follow in parallel. Inventory and KTX2 feed planning (#6), staged build (#8), verification (#9) and CLI (#10). The CLI and CI lead to [#14 A350 simulator load and rollback](https://github.com/riusson/msfs-downscale-tool/issues/14). |
+| Fenix | After #14, installed-family discovery (#4) and conversion (#7) can proceed independently. Both feed [#16 Fenix simulator validation](https://github.com/riusson/msfs-downscale-tool/issues/16). |
+| Windows desktop | After #16, deliver the GUI (#12), then package and smoke-test it on clean Windows (#13). |
+| Conservative profiles and aircraft coverage | After #13, add versioned Conservative profiles for both initial families (#5). Evaluate a specific PMDG or BlueBird aircraft next (#17). |
+| Release readiness | Run controlled visual and VRAM comparisons (#18) after profiles exist. Review the tested candidate, licensing and notices (#15); publication remains an owner decision. |
+
+Separately installed third-party liveries are tracked in [#19](https://github.com/riusson/msfs-downscale-tool/issues/19), deferred without a milestone.
 
 ## Suggested agent prompt
 

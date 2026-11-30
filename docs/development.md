@@ -2,21 +2,21 @@
 
 ## Linux agents
 
-No paid aircraft, MSFS installation, Windows converter, Wine or proprietary fixtures are required for normal development. Bootstrap must supply an editable Python installation and documented pytest/lint commands. Generate fixtures in temporary directories from format specifications; never extract a real texture to make a fixture.
+No paid aircraft, MSFS installation, Windows converter, Wine or proprietary fixtures are required for normal development. Bootstrap must provide a Cargo project and document its Rust toolchain and Cargo build, test and lint commands. Generate fixtures in temporary directories from format specifications; never extract a real texture to make a fixture.
 
 Unit tests cover pure models, parsing/writing, planning, adapters against fabricated package layouts, package validation and job state. Use a fake converter for timeout/failure/cancellation paths and an injectable platform boundary for Windows discovery/process logic.
 
-Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive volume, long-path and GUI tests belong on Windows. Keep imports portable; Windows dependency checks occur only when requesting the corresponding capability.
+Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive volume, long-path and GUI tests belong on Windows. Keep the shared engine buildable on Linux; check for Windows tools only when requesting the corresponding capability.
 
 ## Windows verification
 
 Run a CI matrix on Linux and Windows. A dedicated Windows integration lane validates a pinned real DirectXTex converter using synthetic BC textures. It must not fetch aircraft assets or require user licences. Linux runners must skip this lane with an explicit reason, never a false pass.
 
-A packaged Windows smoke test must launch in a clean environment without Python on PATH. Check Unicode/spaced paths, cancellation, source immutability, failed staging cleanup and clear dependency errors. Initially prefer CLI delivery; GUI uses the same service.
+A packaged Windows smoke test must launch in a clean environment without a development toolchain. Check Unicode/spaced paths, cancellation, source immutability, failed staging cleanup and clear dependency errors. The CLI exercises the same service as the desktop interface.
 
 ## Manual simulator checks
 
-On the owner's Windows machine, confirm effective VFS paths, aircraft/engine/wing variants, standard/HD cabins, text readability, glass, lighting, normals, markings, distant mips, third-party livery behaviour, package loading and rollback.
+On the owner's Windows machine, use a livery shipped with the aircraft to check effective VFS paths, aircraft/engine/wing variants, standard/HD cabins, text readability, glass, lighting, normals, markings, distant mips, package loading and rollback. Third-party livery compatibility checks belong to the later livery milestone.
 
 For memory comparisons, match simulator version, aircraft version, graphics texture setting, resolution, location, camera, weather/time, traffic, livery, cabin and aircraft state. Include the simulator's native texture quality options as controls. Warm loading, repeat measurements and report variability. Capture process/scene GPU memory rather than interpreting disk savings as VRAM savings.
 

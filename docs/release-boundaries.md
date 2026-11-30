@@ -2,7 +2,7 @@
 
 This project investigates a code-only local texture-generation tool. It does not distribute optimized aircraft packs.
 
-Allowed repository content: independently written Python, authored rules, documentation, synthetic fixtures and tests. Excluded content: aircraft textures, paintkits, models, extracted source configuration text, native sidecars, proprietary inventories, converter work directories and generated overlays. Do not upload private support correspondence or raw local installation paths/logs without review.
+Allowed repository content: independently written code (including the Rust application and Python reference scripts), authored rules, documentation, synthetic fixtures and tests. Excluded content: aircraft textures, paintkits, models, extracted source configuration text, native sidecars, proprietary inventories, converter work directories and generated overlays. Do not upload private support correspondence or raw local installation paths/logs without review.
 
 Use a fake aircraft tree for adapter tests. Sanitize error reports; never upload a user's source files automatically. No DRM bypass or decryption functionality is planned.
 
