@@ -74,7 +74,11 @@ fn early_report_read_requires_a_regular_file_in_the_bundle() {
         std::os::unix::fs::symlink(overlay.bundle.join("plan.json"), &report).unwrap();
         rejected("unexpected bundle entry: build-report.json");
         fs::remove_file(&report).unwrap();
-        let _socket = std::os::unix::net::UnixListener::bind(report).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&report)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
         rejected("unexpected bundle entry: build-report.json");
     }
 }
