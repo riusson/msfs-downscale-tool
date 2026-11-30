@@ -18,7 +18,7 @@ use windows_sys::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
 };
 
-pub(super) fn directory(path: &Path) -> io::Result<File> {
+pub(crate) fn directory(path: &Path) -> io::Result<File> {
     let directory = File::options()
         .access_mode(FILE_READ_ATTRIBUTES)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
@@ -31,7 +31,7 @@ pub(super) fn directory(path: &Path) -> io::Result<File> {
 
 type FileId = (u64, [u8; 16]);
 
-pub(super) fn identity(file: &File) -> io::Result<FileId> {
+pub(crate) fn identity(file: &File) -> io::Result<FileId> {
     let mut info = FILE_ID_INFO::default();
     // The borrowed handle and the typed output buffer live through the call.
     let ok = unsafe {
@@ -51,7 +51,7 @@ pub(super) fn identity(file: &File) -> io::Result<FileId> {
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
-fn final_path(file: &File, volume: u32) -> io::Result<PathBuf> {
+pub(crate) fn final_path(file: &File, volume: u32) -> io::Result<PathBuf> {
     let mut buf = vec![0u16; 512];
     loop {
         // Win32 reports a required buffer size (including NUL) on truncation.

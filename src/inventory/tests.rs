@@ -1,9 +1,7 @@
 use super::*;
 use serde_json::json;
 
-#[path = "../../tests/support/package.rs"]
-mod package;
-use package::{Fixture, layout};
+use crate::synthetic_package::{Fixture, layout};
 
 // Deliberately no level index/payload: these are raw header observations only.
 fn header() -> [u8; 80] {
@@ -479,7 +477,8 @@ fn large_payload_is_hashed_in_bounded_chunks_without_retaining_it() {
     let stamp = Stamp::read(&root, "large.ktx2").unwrap();
     let mut sizes = Vec::new();
     let (file, captured) = read_file(&root, "large.ktx2", &stamp, FileKind::Ktx2, &mut |_, n| {
-        sizes.push(n)
+        sizes.push(n);
+        Ok(())
     })
     .unwrap();
     assert!(sizes.iter().all(|&n| n <= CHUNK));

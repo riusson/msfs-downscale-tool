@@ -68,7 +68,7 @@ fn root_spelling(path: &Path) -> Result<PathBuf> {
 
 /// Resolve the existing prefix of a proposed directory. Do not treat a
 /// dangling link or a non-directory ancestor as a not-yet-created directory.
-fn resolved_root(path: &Path, allow_missing: bool) -> Result<(PathBuf, &Path)> {
+pub(crate) fn resolved_root(path: &Path, allow_missing: bool) -> Result<(PathBuf, &Path)> {
     let mut ancestor = path;
     loop {
         match fs::symlink_metadata(ancestor) {

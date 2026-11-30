@@ -2,10 +2,11 @@
 mod mapping;
 mod paths;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 
 pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
+pub(crate) use paths::resolved_root;
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 
 use crate::models::{
@@ -172,7 +173,7 @@ fn read_file(
     path: &str,
     before: &Stamp,
     kind: FileKind,
-    on_chunk: &mut impl FnMut(&str, usize),
+    on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
 ) -> Result<(SourceFile, Vec<u8>)> {
     read_observed(root, path, before, kind, on_chunk, |_| Ok(()))
 }
@@ -182,7 +183,7 @@ fn read_observed(
     path: &str,
     before: &Stamp,
     kind: FileKind,
-    on_chunk: &mut impl FnMut(&str, usize),
+    on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
     inspect: impl FnOnce(&File) -> Result<()>,
 ) -> Result<(SourceFile, Vec<u8>)> {
     let capture = match kind {
@@ -230,7 +231,7 @@ fn read_observed(
         }
         bytes.extend_from_slice(&buf[..n.min(capture - bytes.len())]);
         sha.update(&buf[..n]);
-        on_chunk(path, n);
+        on_chunk(path, n)?;
     }
     if size != before.signature.size {
         return Err(changed(path));
@@ -279,7 +280,10 @@ struct Package {
 }
 
 impl Package {
-    fn prepare(root: PathBuf, on_chunk: &mut impl FnMut(&str, usize)) -> Result<Self> {
+    fn prepare(
+        root: PathBuf,
+        on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
+    ) -> Result<Self> {
         #[cfg(windows)]
         let directory = windows::directory(&root)
             .map_err(|_| InventoryError::new("cannot open selected package root"))?;
@@ -351,7 +355,7 @@ impl Package {
 
     fn hash_entries(
         &mut self,
-        on_chunk: &mut impl FnMut(&str, usize),
+        on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
         mut inspect: impl FnMut(&str, &File) -> Result<()>,
     ) -> Result<()> {
         for (path, stamp) in &self.stamps {
@@ -417,14 +421,22 @@ impl Package {
 }
 
 fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Inventory> {
-    scan_with_inspection(sources, on_chunk, |_, _, _| Ok(()))
+    let mut on_chunk = on_chunk;
+    scan_with_inspection(
+        sources,
+        |path, n| {
+            on_chunk(path, n);
+            Ok(())
+        },
+        |_, _, _| Ok(()),
+    )
 }
 
 /// Inspect hashed KTX2 handles before their final signature check. Discard
 /// observations unless the complete inventory passes its final stamp checks.
 pub(crate) fn scan_with_inspection(
     sources: &[PathBuf],
-    mut on_chunk: impl FnMut(&str, usize),
+    mut on_chunk: impl FnMut(&str, usize) -> Result<()>,
     mut inspect: impl FnMut(&str, &str, &File) -> Result<()>,
 ) -> Result<Inventory> {
     let roots = paths::checked_sources(sources, &[])?;

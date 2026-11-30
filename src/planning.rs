@@ -2,7 +2,7 @@
 use crate::formats::ktx2::{CapFit, Ktx2, Ktx2ReadError};
 use crate::inventory::{self, InventoryError};
 use crate::models::{
-    Decision, FileKind, Mode, PayloadEstimate, Plan, SCHEMA_VERSION, TextureAction,
+    Decision, FileKind, Inventory, Mode, PayloadEstimate, Plan, SCHEMA_VERSION, TextureAction,
 };
 use std::{collections::BTreeMap, fmt, fs::File, io, path::PathBuf};
 
@@ -105,25 +105,29 @@ fn inspect(file: &File, cap: u32) -> io::Result<Decision> {
 /// Preview without writing any files. The plan identifies a source snapshot;
 /// it does not authorize filesystem access.
 pub fn plan_aggressive(sources: &[PathBuf], max_dimension: u32) -> Result<Plan, PlanError> {
+    Ok(aggressive_snapshot(sources, max_dimension, |_, _| Ok(()))?.0)
+}
+
+pub(crate) fn aggressive_snapshot(
+    sources: &[PathBuf],
+    max_dimension: u32,
+    on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
+) -> Result<(Plan, Inventory), PlanError> {
     if max_dimension == 0 {
         return Err(PlanError::InvalidRequest(
             "max_dimension must be positive".into(),
         ));
     }
     let mut packages = BTreeMap::<String, BTreeMap<String, Decision>>::new();
-    let inventory = inventory::scan_with_inspection(
-        sources,
-        |_, _| {},
-        |id, path, file| {
-            let row = inspect(file, max_dimension)
-                .map_err(|_| InventoryError::at("cannot inspect KTX2 for planning", path))?;
-            packages
-                .entry(id.into())
-                .or_default()
-                .insert(path.into(), row);
-            Ok(())
-        },
-    )?;
+    let inventory = inventory::scan_with_inspection(sources, on_chunk, |id, path, file| {
+        let row = inspect(file, max_dimension)
+            .map_err(|_| InventoryError::at("cannot inspect KTX2 for planning", path))?;
+        packages
+            .entry(id.into())
+            .or_default()
+            .insert(path.into(), row);
+        Ok(())
+    })?;
     let mut replacements = Vec::new();
     for (id, package) in &inventory.packages {
         let rows = packages.entry(id.clone()).or_default();
@@ -155,12 +159,13 @@ pub fn plan_aggressive(sources: &[PathBuf], max_dimension: u32) -> Result<Plan, 
             row.reason.push_str(blocker.reason);
         }
     }
-    Ok(Plan {
+    let plan = Plan {
         schema_version: SCHEMA_VERSION,
-        source_fingerprint: inventory.source_fingerprint,
+        source_fingerprint: inventory.source_fingerprint.clone(),
         rule_revision: RULE_REVISION.into(),
         mode: Mode::Aggressive,
         max_dimension,
         packages,
-    })
+    };
+    Ok((plan, inventory))
 }

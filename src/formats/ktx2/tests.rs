@@ -1,8 +1,7 @@
 use super::*;
 use std::io::Cursor;
 
-#[path = "../../../tests/support/ktx2.rs"]
-mod fixture;
+use crate::synthetic_ktx2 as fixture;
 
 // Two sorted UTF-8 keys with opaque binary values and zero alignment padding.
 const KVD: &[u8] = b"\x03\0\0\0a\0\xff\0\x06\0\0\0xyz\0\0\x80\0\0";

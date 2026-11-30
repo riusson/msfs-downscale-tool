@@ -16,7 +16,7 @@ On Windows, the scanner holds a read handle that denies writes and deletes for e
 
 Call `inventory::revalidate_sources(&sources, &plan.source_fingerprint, limit)` before building and before publishing: it repeats the content hashes, including sidecars and anchors. Read entries with `open_source_file`; the builder must verify staged content against the approved inputs.
 
-Inventories are private local data. `InventoryError` display/debug text omits names, paths, raw I/O errors and metadata. Its `local_package` and `local_path` fields are for a local detailed error display only. The library does not write reports, log, or upload files.
+Inventories are private local data. `InventoryError` display/debug text omits names, paths, raw I/O errors and metadata. Its `local_package` and `local_path` fields are for a local detailed error display only. Scanning and previewing write nothing.
 
 ## Aggressive preview
 
@@ -27,6 +27,14 @@ Each package's rows are ordered by layout path. `keep` leaves the base texture i
 For KTX2, a missing index or an out-of-bounds section or mip blocks the build even when the declared texture format is unsupported. Key/value metadata above the reader's 16 MiB limit is an exclusion when its declared range fits; the reader does not allocate or inspect the oversized section.
 
 When available, the three estimates count compressed mip payload bytes: all source levels, the levels remaining in the effective texture, and the levels the overlay would supply. A kept texture has the same source and result payload and zero overlay payload. These numbers exclude container metadata, padding and sidecars; they do not measure resident VRAM.
+
+## Staged build
+
+`build::build_aggressive(&sources, &approved_plan, &destination, &work, || false)` builds an inactive bundle. Pass a cancellation predicate in place of `|| false` to stop a build. The library checks it during source scans, between texture writes, and before publication. Errors may identify local source paths.
+
+Choose a **new destination** and a **separate work directory on the same local filesystem**, both outside the selected packages and simulator-managed folders. The builder regenerates the preview, checks disk space, and rejects changed, blocked or empty builds. It writes in a fresh work subdirectory marked `INCOMPLETE`. Before publishing, it rehashes all inputs and compares the staged textures and sidecars with their expected bytes. A single directory rename publishes the bundle without replacing an existing destination. Failed builds clean up their own staging directory; an interrupted process can leave an incomplete directory under `work`. Never install from `work`.
+
+The destination contains a generated `msfs-downscale-…` package folder, the approved `plan.json`, a `build-report.json` with on-disk texture byte counts, and manual enable/rollback instructions in `README.txt`. Only the package folder belongs in the simulator's package namespace. Its layout lists the changed textures and their declared companions; its manifest depends on the packages that supplied them. Nothing is linked or enabled automatically. The separate verifier and in-simulator load/rollback check are tracked in #9 and #14.
 
 ## Native Windows validation
 
