@@ -23,13 +23,19 @@ To run both platforms from Arch without installing Rust on the host, see [Local 
 
 No paid aircraft, MSFS installation, Windows converter, Wine or proprietary fixtures are required for normal development. Generate filesystem fixtures in temporary directories from format specifications; never extract a real texture to make a fixture.
 
-Unit tests cover pure models, parsing/writing, planning, adapters against fabricated package layouts, package validation and job state. Use a fake converter for timeout/failure/cancellation paths and an injectable platform boundary for Windows discovery/process logic.
+The scaffold tests cover the serialized models and CLI arguments. Extend the portable suite as each feature lands: generate malformed containers and mip boundaries for the parser, colliding or escaping paths for inventory, and fabricated package layouts for the planner. Test cancellation, source mutation and failed staging with the builder. When the converter interface lands, use a deterministic fake for timeout/failure/cancellation on both platforms.
 
 Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive volume, long-path and GUI tests belong on Windows. Keep the shared engine buildable on Linux; check for Windows tools only when requesting the corresponding capability.
 
-## Windows verification
+## GitHub Actions coverage
 
-Run a CI matrix on Linux and Windows. A dedicated Windows integration lane validates a pinned real DirectXTex converter using synthetic BC textures. It must not fetch aircraft assets or require user licences. Linux runners must skip this lane with an explicit reason, never a false pass.
+[Rust CI](../.github/workflows/ci.yml) runs the documented Cargo commands on fresh GitHub-hosted Ubuntu and Windows MSVC runners. The checkout includes only the Cargo manifests, Rust sources and synthetic tests. The job fetches the locked crates before running Cargo offline. Tests must generate their own inputs without network access or account credentials. Do not add private installs, `vendor/`, reference scripts or user-supplied paths to the job. The read-only checkout credential is not persisted. There is no cache or artifact upload; keep console diagnostics limited to build output and synthetic cases, never dump environments, private paths or inventories.
+
+On Windows, CI copies the built CLI into a synthetic directory on the runner's temporary volume and launches it through a junction using a spaced Unicode path and different filename case. Linux explicitly skips this check. This demonstrates native path lookup; it does not test source/output containment. Add native containment cases with #2, including roots aliased through junctions. UNC shares, long paths and case-sensitive Windows directories are not exercised by the scaffold.
+
+Both jobs explicitly skip real conversion. With #7, add a separate **Windows-only** DirectXTex integration job using generated BC textures. Before any download or execution, review the upstream source, pin the release and expected checksum, and review dependency licences and redistribution terms. Verify the checksum before use; never accept an arbitrary executable URL. Until those prerequisites are met, leave the lane disabled and report the skip. It must not gate the mip-only A350 build. Portable fake-backend results are not evidence of native conversion.
+
+## Windows verification
 
 A packaged Windows smoke test must launch in a clean environment without a development toolchain. Check Unicode/spaced paths, cancellation, source immutability, failed staging cleanup and clear dependency errors. The CLI exercises the same service as the desktop interface.
 
