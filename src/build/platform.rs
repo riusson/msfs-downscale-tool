@@ -125,7 +125,11 @@ pub(super) fn publish(_: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::R
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("reopen bundle with access {access:#x}: {error}"),
+            ));
         }
         Ok(unsafe { File::from_raw_handle(handle) })
     };
@@ -135,6 +139,7 @@ pub(super) fn publish(_: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::R
     let held = reopen(&bundle, FILE_READ_ATTRIBUTES)?;
     drop(bundle);
     let rename = reopen(&held, DELETE)?;
+    drop(held);
     let to = wide_path(parent, name)?;
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let bytes = offset + size_of_val(to.as_slice());
@@ -153,7 +158,11 @@ pub(super) fn publish(_: &Dir, bundle: Dir, parent: &Dir, name: &OsStr) -> io::R
         SetFileInformationByHandle(rename.as_raw_handle(), FileRenameInfo, info.cast(), length)
     };
     if ok == 0 {
-        return Err(io::Error::last_os_error());
+        let error = io::Error::last_os_error();
+        return Err(io::Error::new(
+            error.kind(),
+            format!("rename verified directory handle: {error}"),
+        ));
     }
     Ok(())
 }
