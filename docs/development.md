@@ -17,6 +17,8 @@ cargo test --locked --workspace
 
 The CLI runs without MSFS, a converter or package inputs. The first build needs access to the crates in `Cargo.lock` unless they are already cached. Tests use synthetic data.
 
+To run both platforms from Arch without installing Rust on the host, see [Local checks with Podman and WinBoat](arch-winboat.md).
+
 ## Linux agents
 
 No paid aircraft, MSFS installation, Windows converter, Wine or proprietary fixtures are required for normal development. Generate filesystem fixtures in temporary directories from format specifications; never extract a real texture to make a fixture.
