@@ -1,0 +1,467 @@
+//! Local, read-only inventory of explicitly selected MSFS package layouts.
+mod mapping;
+mod paths;
+#[cfg(windows)]
+mod windows;
+
+pub use mapping::validate_overlay_mapping;
+pub use paths::{open_source_file, validate_roots, validate_virtual_path};
+
+use crate::models::{
+    Dimensions, FileKind, Inventory, PackageInventory, SCHEMA_VERSION, SourceFile, Texture,
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+#[cfg(any(windows, test))]
+use std::fs::File;
+use std::fs::{self, Metadata};
+use std::io::Read;
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+pub type Result<T> = std::result::Result<T, InventoryError>;
+
+/// Display and Debug are safe for public diagnostics. Only the local UI
+/// should display the optional package identifier and relative path.
+pub struct InventoryError {
+    reason: &'static str,
+    pub local_package: Option<String>,
+    pub local_path: Option<String>,
+}
+
+impl InventoryError {
+    fn new(reason: &'static str) -> Self {
+        Self {
+            reason,
+            local_package: None,
+            local_path: None,
+        }
+    }
+
+    fn at(reason: &'static str, path: &str) -> Self {
+        Self {
+            local_path: Some(path.into()),
+            ..Self::new(reason)
+        }
+    }
+
+    fn in_package(mut self, id: &str) -> Self {
+        self.local_package = Some(id.into());
+        self
+    }
+}
+
+impl fmt::Display for InventoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+impl fmt::Debug for InventoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for InventoryError {}
+
+#[derive(Deserialize)]
+struct Manifest {
+    package_version: String,
+}
+#[derive(Deserialize)]
+struct Layout {
+    content: Vec<LayoutEntry>,
+}
+#[derive(Deserialize)]
+struct LayoutEntry {
+    path: String,
+    size: u64,
+}
+
+fn parse_metadata<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &str) -> Result<T> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+        .map_err(|_| InventoryError::at("invalid package JSON or missing required field", path))
+}
+
+#[derive(PartialEq, Eq)]
+struct Signature {
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl Signature {
+    fn from_metadata(meta: Metadata, path: &str) -> Result<Self> {
+        if !meta.is_file() {
+            return Err(InventoryError::at(
+                "source entry is not a regular file",
+                path,
+            ));
+        }
+        Ok(Self {
+            size: meta.len(),
+            modified: meta
+                .modified()
+                .map_err(|_| InventoryError::at("cannot read source modification time", path))?,
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        })
+    }
+}
+
+struct Stamp {
+    signature: Signature,
+    #[cfg(windows)]
+    file: File,
+}
+
+impl Stamp {
+    fn read(root: &Path, path: &str) -> Result<Self> {
+        #[cfg(windows)]
+        let file = paths::open_resolved_source(root, path)?;
+        #[cfg(windows)]
+        let meta = file.metadata();
+        #[cfg(not(windows))]
+        let meta = fs::metadata(paths::resolve_file(root, path)?);
+        let meta = meta.map_err(|_| InventoryError::at("cannot inspect source file", path))?;
+        Ok(Self {
+            signature: Signature::from_metadata(meta, path)?,
+            #[cfg(windows)]
+            file,
+        })
+    }
+}
+
+fn changed(path: &str) -> InventoryError {
+    InventoryError::at("source file changed during inventory", path)
+}
+
+fn kind(path: &str) -> FileKind {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".ktx2.json") || lower.ends_with(".dds.json") {
+        return FileKind::Sidecar;
+    }
+    match lower.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("ktx2") => FileKind::Ktx2,
+        Some("dds") => FileKind::Dds,
+        Some("gltf" | "glb" | "cfg" | "xml") => FileKind::Anchor,
+        _ => FileKind::Other,
+    }
+}
+
+// Both generated metadata files occupy the package root even if unlisted.
+fn has_file_ancestor<T>(key: &str, files: &BTreeMap<String, T>) -> bool {
+    key.match_indices('/').any(|(end, _)| {
+        let parent = &key[..end];
+        matches!(parent, "MANIFEST.JSON" | "LAYOUT.JSON") || files.contains_key(parent)
+    })
+}
+
+const CHUNK: usize = 64 * 1024;
+const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Hash everything; retain only the metadata bytes that the scan consumes.
+fn read_file(
+    _root: &Path,
+    path: &str,
+    before: &Stamp,
+    kind: FileKind,
+    on_chunk: &mut impl FnMut(&str, usize),
+) -> Result<(SourceFile, Vec<u8>)> {
+    let capture = match kind {
+        FileKind::Layout | FileKind::Manifest if before.signature.size > METADATA_LIMIT => {
+            return Err(InventoryError::at(
+                "package metadata exceeds 64 MiB limit",
+                path,
+            ));
+        }
+        FileKind::Layout | FileKind::Manifest => before.signature.size as usize,
+        FileKind::Ktx2 => 80,
+        _ => 0,
+    };
+    #[cfg(not(windows))]
+    let opened = paths::open_resolved_source(_root, path)?;
+    #[cfg(not(windows))]
+    let file = &opened;
+    #[cfg(windows)]
+    let file = &before.file;
+    let check = || {
+        let meta = file
+            .metadata()
+            .map_err(|_| InventoryError::at("cannot inspect open source file", path))?;
+        if Signature::from_metadata(meta, path)? != before.signature {
+            return Err(changed(path));
+        }
+        Ok(())
+    };
+    check()?;
+    let mut bytes = Vec::new();
+    let mut sha = Sha256::new();
+    let mut size = 0;
+    let mut buf = [0; CHUNK];
+    let mut reader = file;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|_| InventoryError::at("cannot read source file", path))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > before.signature.size {
+            return Err(changed(path));
+        }
+        bytes.extend_from_slice(&buf[..n.min(capture - bytes.len())]);
+        sha.update(&buf[..n]);
+        on_chunk(path, n);
+    }
+    if size != before.signature.size {
+        return Err(changed(path));
+    }
+    check()?;
+    Ok((
+        SourceFile {
+            kind,
+            size,
+            sha256: format!("{:x}", sha.finalize()),
+            sidecar: None,
+        },
+        bytes,
+    ))
+}
+
+fn raw_texture(header: &[u8], path: &str) -> Result<Texture> {
+    let h: &[u8; 80] = header
+        .try_into()
+        .map_err(|_| InventoryError::at("truncated KTX2 header", path))?;
+    if !h.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
+        return Err(InventoryError::at("invalid KTX2 identifier", path));
+    }
+    let word = |i: usize| u32::from_le_bytes([h[i], h[i + 1], h[i + 2], h[i + 3]]);
+    Ok(Texture {
+        dimensions: Dimensions {
+            width: word(20),
+            height: word(24),
+        },
+        mip_count: word(40),
+        vk_format: word(12),
+    })
+}
+
+struct Package {
+    root: PathBuf,
+    #[cfg(windows)]
+    directory: File,
+    stamps: BTreeMap<String, Stamp>,
+    // Preserve exact layout spelling when pairing a sidecar on any host.
+    paths: BTreeMap<String, String>,
+    inventory: PackageInventory,
+}
+
+impl Package {
+    fn prepare(root: PathBuf, on_chunk: &mut impl FnMut(&str, usize)) -> Result<Self> {
+        #[cfg(windows)]
+        let directory = windows::directory(&root)
+            .map_err(|_| InventoryError::new("cannot open selected package root"))?;
+        let mut files = BTreeMap::new();
+        let mut stamps = BTreeMap::new();
+        let mut metadata = |path: &str, kind| {
+            let stamp = Stamp::read(&root, path)?;
+            let (record, bytes) = read_file(&root, path, &stamp, kind, on_chunk)?;
+            files.insert(path.to_owned(), record);
+            stamps.insert(path.to_owned(), stamp);
+            Ok(bytes)
+        };
+        let manifest: Manifest = parse_metadata(
+            &metadata("manifest.json", FileKind::Manifest)?,
+            "manifest.json",
+        )?;
+        if manifest.package_version.trim().is_empty() {
+            return Err(InventoryError::at("empty package version", "manifest.json"));
+        }
+        let layout: Layout =
+            parse_metadata(&metadata("layout.json", FileKind::Layout)?, "layout.json")?;
+        let mut paths = BTreeMap::new();
+        for entry in &layout.content {
+            validate_virtual_path(&entry.path)?;
+            let key = paths::folded(&entry.path);
+            if paths.contains_key(&key)
+                || matches!(key.as_str(), "MANIFEST.JSON" | "LAYOUT.JSON")
+                    && !files.contains_key(&entry.path)
+            {
+                return Err(InventoryError::at(
+                    "case-insensitive layout path collision",
+                    &entry.path,
+                ));
+            }
+            paths.insert(key, entry.path.clone());
+        }
+        for (key, path) in &paths {
+            if has_file_ancestor(key, &paths) {
+                return Err(InventoryError::at(
+                    "layout file also maps to a directory",
+                    path,
+                ));
+            }
+        }
+        for entry in layout.content {
+            let stamp = Stamp::read(&root, &entry.path)?;
+            if stamp.signature.size != entry.size {
+                return Err(InventoryError::at(
+                    "file size differs from layout",
+                    &entry.path,
+                ));
+            }
+            // Do not replace the original stamp if the layout lists its own metadata.
+            stamps.entry(entry.path).or_insert(stamp);
+        }
+        Ok(Self {
+            root,
+            #[cfg(windows)]
+            directory,
+            stamps,
+            paths,
+            inventory: PackageInventory {
+                package_version: manifest.package_version,
+                textures: BTreeMap::new(),
+                files,
+            },
+        })
+    }
+
+    fn hash_entries(&mut self, on_chunk: &mut impl FnMut(&str, usize)) -> Result<()> {
+        for (path, stamp) in &self.stamps {
+            if self.inventory.files.contains_key(path) {
+                continue;
+            }
+            let kind = kind(path);
+            let (mut record, bytes) = read_file(&self.root, path, stamp, kind, on_chunk)?;
+            if matches!(kind, FileKind::Ktx2 | FileKind::Dds) {
+                let companion = format!("{path}.json");
+                record.sidecar = self
+                    .paths
+                    .get(&paths::folded(&companion))
+                    .filter(|name| name.eq_ignore_ascii_case(&companion))
+                    .cloned();
+            }
+            if kind == FileKind::Ktx2 {
+                let header = raw_texture(&bytes, path)?;
+                self.inventory.textures.insert(path.clone(), header);
+            }
+            self.inventory.files.insert(path.clone(), record);
+        }
+        Ok(())
+    }
+
+    fn check_stamps(&self, selected: &Path) -> Result<()> {
+        if fs::canonicalize(selected).ok().as_ref() != Some(&self.root) {
+            return Err(InventoryError::new("selected package root changed"));
+        }
+        #[cfg(windows)]
+        {
+            let id = |f: &File| {
+                windows::identity(f)
+                    .map_err(|_| InventoryError::new("cannot identify selected package root"))
+            };
+            let current = windows::directory(selected)
+                .map_err(|_| InventoryError::new("cannot reopen selected package root"))?;
+            if id(&current)? != id(&self.directory)? {
+                return Err(InventoryError::new("selected package root changed"));
+            }
+        }
+        for (path, stamp) in &self.stamps {
+            let current = Stamp::read(&self.root, path)?;
+            if current.signature != stamp.signature {
+                return Err(changed(path));
+            }
+            #[cfg(windows)]
+            {
+                let id = |f: &File| {
+                    windows::identity(f)
+                        .map_err(|_| InventoryError::at("cannot identify source file", path))
+                };
+                if id(&current.file)? != id(&stamp.file)? {
+                    return Err(changed(path));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scan(sources: &[PathBuf], mut on_chunk: impl FnMut(&str, usize)) -> Result<Inventory> {
+    let roots = paths::checked_sources(sources, &[])?;
+    let mut identifiers = BTreeSet::new();
+    let mut selected = Vec::new();
+    for (spelling, root) in roots {
+        let id = spelling
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(InventoryError::new("missing package folder identifier"))?;
+        validate_virtual_path(id)?;
+        if !identifiers.insert(paths::folded(id)) {
+            return Err(InventoryError::new("ambiguous package identifier").in_package(id));
+        }
+        let package = Package::prepare(root, &mut on_chunk).map_err(|e| e.in_package(id))?;
+        selected.push((id.to_owned(), spelling, package));
+    }
+    for (id, _, package) in &mut selected {
+        package
+            .hash_entries(&mut on_chunk)
+            .map_err(|e| e.in_package(id))?;
+    }
+    for (id, source, package) in &selected {
+        package.check_stamps(source).map_err(|e| e.in_package(id))?;
+    }
+    let packages = selected
+        .into_iter()
+        .map(|(id, _, p)| (id, p.inventory))
+        .collect();
+    // Ordered keys and JSON framing bind package IDs, paths, sizes and hashes
+    // without ambiguous string concatenation or serializing absolute roots.
+    let mut sha = Sha256::new();
+    serde_json::to_writer(&mut sha, &packages)
+        .map_err(|_| InventoryError::new("cannot fingerprint inventory"))?;
+    Ok(Inventory {
+        schema_version: SCHEMA_VERSION,
+        source_fingerprint: format!("{:x}", sha.finalize()),
+        packages,
+    })
+}
+
+/// Inventory only the selected package folders and their layout-declared files.
+/// The optional I/O limit is bytes per second, applied to every hashed chunk.
+pub fn scan_packages(
+    sources: &[PathBuf],
+    bytes_per_second: Option<NonZeroU64>,
+) -> Result<Inventory> {
+    scan(sources, |_, n| {
+        if let Some(rate) = bytes_per_second {
+            std::thread::sleep(Duration::from_secs_f64(n as f64 / rate.get() as f64));
+        }
+    })
+}
+
+/// Call before consuming a plan and again before publishing staged output.
+/// Rehash the selected files; a saved document cannot authorize file access.
+pub fn revalidate_sources(
+    sources: &[PathBuf],
+    expected_fingerprint: &str,
+    bytes_per_second: Option<NonZeroU64>,
+) -> Result<()> {
+    if scan_packages(sources, bytes_per_second)?.source_fingerprint != expected_fingerprint {
+        return Err(InventoryError::new(
+            "source fingerprint differs from approved snapshot",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

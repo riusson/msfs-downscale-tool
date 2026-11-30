@@ -2,3 +2,5 @@
 
 pub mod formats;
 pub mod models;
+
+pub mod inventory;
