@@ -56,6 +56,30 @@ fn edit(path: PathBuf, change: impl FnOnce(&mut Value)) {
 }
 
 #[test]
+fn early_report_read_requires_a_regular_file_in_the_bundle() {
+    let overlay = Overlay::new();
+    let report = overlay.bundle.join("build-report.json");
+    fs::remove_file(&report).unwrap();
+    let rejected = |detail: &str| {
+        let error = overlay.verify(false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains(detail), "{error}");
+    };
+    rejected("missing bundle file: build-report.json");
+    fs::create_dir(&report).unwrap();
+    rejected("unexpected bundle entry: build-report.json");
+    #[cfg(unix)]
+    {
+        fs::remove_dir(&report).unwrap();
+        std::os::unix::fs::symlink(overlay.bundle.join("plan.json"), &report).unwrap();
+        rejected("unexpected bundle entry: build-report.json");
+        fs::remove_file(&report).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(report).unwrap();
+        rejected("unexpected bundle entry: build-report.json");
+    }
+}
+
+#[test]
 fn retained_mips_and_metadata_are_compared_independently_of_layout() {
     let overlay = Overlay::new();
     let path = overlay.package.join(TEX);

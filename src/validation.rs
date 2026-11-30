@@ -12,7 +12,10 @@ use crate::models::{
     BuildReport, Dimensions, Inventory, Plan, SCHEMA_VERSION, TextureAction, Validation,
     ValidationStatus,
 };
-use cap_tempfile::{ambient_authority, cap_std::fs::Dir};
+use cap_tempfile::{
+    ambient_authority,
+    cap_std::fs::{Dir, Metadata, OpenOptions, OpenOptionsExt},
+};
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
@@ -42,15 +45,47 @@ pub(crate) const OVERLAY_PACKAGE_VERSION: &str = "1.0.0";
 // Covers the builder's fixed metadata fields, including the entire build report.
 const FIXED_JSON_BYTES: u64 = 4096;
 
+fn check_json_file(meta: &Metadata, path: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use cap_tempfile::cap_std::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid(format!("unexpected reparse point: {path}")));
+        }
+    }
+    if !meta.is_file() {
+        return Err(invalid(format!("unexpected bundle entry: {path}")));
+    }
+    Ok(())
+}
+
 fn bounded_json<T>(
     dir: &Dir,
     path: &str,
     limit: u64,
     parse: impl FnOnce(&mut dyn Read) -> serde_json::Result<T>,
 ) -> io::Result<T> {
-    let file = dir.open(path)?;
+    let meta = dir.symlink_metadata(path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => invalid(format!("missing bundle file: {path}")),
+        _ => e,
+    })?;
+    check_json_file(&meta, path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    // The entry can be replaced after the type check (including with a FIFO).
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = dir.open_with(path, &options)?;
+    let meta = file.metadata()?;
+    check_json_file(&meta, path)?;
     let too_large = || invalid(format!("{path}: exceeds {limit} byte limit"));
-    if file.metadata()?.len() > limit {
+    if meta.len() > limit {
         return Err(too_large());
     }
     // The open file may grow after the metadata check.
@@ -581,6 +616,15 @@ pub fn verify_completed_with_cancel(
     {
         return Err(invalid("inventory differs from approved snapshot"));
     }
+    let bundle = Dir::open_ambient_dir(bundle, ambient_authority())?;
+    let saved: BuildReport = bounded_json(&bundle, "build-report.json", FIXED_JSON_BYTES, |r| {
+        serde_json::from_reader(r)
+    })?;
+    if saved.source_fingerprint != approved.source_fingerprint {
+        return Err(invalid(
+            "build-report.json: source fingerprint differs from the selected snapshot; rerun preview and build a new bundle",
+        ));
+    }
     let mut replacements = Vec::new();
     for (id, rows) in &approved.packages {
         for (path, row) in rows {
@@ -590,7 +634,6 @@ pub fn verify_completed_with_cancel(
         }
     }
     inventory::validate_overlay_mapping(inventory, &replacements).map_err(local)?;
-    let bundle = Dir::open_ambient_dir(bundle, ambient_authority())?;
     let (mut report, scan) =
         verify_bundle(sources, approved, inventory, &bundle, None, |output| {
             if full_source_hashes {
@@ -638,11 +681,7 @@ pub fn verify_completed_with_cancel(
         scan.check_stamps(&cancelled).map_err(local)?;
         report.validation.full_source_hashes = ValidationStatus::Passed;
     }
-    let saved: BuildReport = bounded_json(&bundle, "build-report.json", FIXED_JSON_BYTES, |r| {
-        serde_json::from_reader(r)
-    })?;
-    if saved.source_fingerprint != report.source_fingerprint
-        || saved.written_textures != report.written_textures
+    if saved.written_textures != report.written_textures
         || saved.written_texture_bytes != report.written_texture_bytes
         || saved.validation.native_converter != ValidationStatus::NotRun
         || saved.validation.simulator != ValidationStatus::NotRun

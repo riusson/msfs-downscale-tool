@@ -39,6 +39,88 @@ fn plan_id(preview: &str) -> &str {
 }
 
 #[test]
+fn manifest_version_stays_on_one_preview_line() {
+    let f = Fixture::new();
+    let source = f.package(
+        "base",
+        &[("wing.ktx2", &ktx2::texture(142, 4096, 8, 3, &[]))],
+    );
+    let forged = "0".repeat(64);
+    let version = format!("été\tβ\u{1b}\nPlan ID: {forged}");
+    fs::write(
+        source.join("manifest.json"),
+        serde_json::json!({"package_version": version}).to_string(),
+    )
+    .unwrap();
+    let bundle = f.0.join("bundle");
+    let text = stdout(command("preview", &source, &bundle).output().unwrap(), 0);
+    let packages: Vec<_> = text.lines().filter(|s| s.starts_with("Package:")).collect();
+    assert_eq!(
+        packages,
+        [format!(r"Package: base été\tβ\u{{1b}}\nPlan ID: {forged}")]
+    );
+    let ids: Vec<_> = text
+        .lines()
+        .filter_map(|s| s.strip_prefix("Plan ID: "))
+        .collect();
+    assert_eq!(ids.len(), 1);
+    assert_ne!(ids[0], forged);
+    stdout(
+        command("build", &source, &bundle)
+            .args(["--expect-plan", ids[0]])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let package = fs::read_dir(&bundle)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|e| e.file_type().unwrap().is_dir())
+        .unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(package.path().join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["dependencies"][0]["package_version"], version);
+}
+
+#[test]
+fn verify_distinguishes_source_mismatch_from_unexpected_bundle_entries() {
+    let f = Fixture::new();
+    let source = f.package(
+        "base",
+        &[
+            ("wing.ktx2", &ktx2::texture(142, 4096, 8, 3, &[])),
+            ("aircraft.cfg", b"v1"),
+        ],
+    );
+    let bundle = f.0.join("bundle");
+    let preview = stdout(command("preview", &source, &bundle).output().unwrap(), 0);
+    stdout(
+        command("build", &source, &bundle)
+            .args(["--expect-plan", plan_id(&preview)])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let verify = || {
+        let result = command("verify", &source, &bundle).output().unwrap();
+        assert_eq!(result.status.code(), Some(4));
+        String::from_utf8(result.stderr).unwrap()
+    };
+    fs::write(source.join("aircraft.cfg"), b"v2").unwrap();
+    let mismatch = verify();
+    for detail in ["source fingerprint", "rerun preview", "build a new bundle"] {
+        assert!(mismatch.contains(detail), "{mismatch}");
+    }
+    fs::write(source.join("aircraft.cfg"), b"v1").unwrap();
+    fs::write(bundle.join("extra.txt"), b"extra").unwrap();
+    let unexpected = verify();
+    assert!(
+        unexpected.contains("unexpected bundle entry: extra.txt"),
+        "{unexpected}"
+    );
+}
+
+#[test]
 fn help_and_version_run_without_a_package() {
     let cli = env!("CARGO_BIN_EXE_msfs-downscale");
     for (arg, expected) in [

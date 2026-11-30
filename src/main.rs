@@ -92,7 +92,11 @@ fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Res
     let mut overlay_bytes = 0u128;
     for (id, rows) in &plan.packages {
         let package = &inventory.packages[id];
-        writeln!(out, "Package: {id} {}", package.package_version)?;
+        writeln!(
+            out,
+            "Package: {id} {}",
+            package.package_version.escape_debug()
+        )?;
         for (path, row) in rows {
             match row.action {
                 TextureAction::RetainMipTail {
