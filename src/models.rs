@@ -49,6 +49,9 @@ pub struct SourceFile {
     pub kind: FileKind,
     pub size: u64,
     pub sha256: String,
+    /// Exact layout spelling, if a companion `<texture>.json` is declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -69,9 +72,6 @@ pub struct Texture {
     pub mip_count: u32,
     /// Raw KTX2 vkFormat, including values the engine cannot process.
     pub vk_format: u32,
-    /// Exact layout spelling, if a companion `<texture>.json` is declared.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sidecar: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

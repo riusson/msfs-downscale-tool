@@ -107,10 +107,10 @@ fn selected_layout_is_the_namespace_and_snapshot_is_repeatable() {
             },
             mip_count: 4,
             vk_format: 987,
-            sidecar: Some(companion.to_owned())
         }
     );
     assert_eq!(p.files.len(), 6);
+    assert_eq!(p.files[texture].sidecar.as_deref(), Some(companion));
     assert_eq!(p.files[companion].kind, FileKind::Sidecar);
     assert_eq!(
         p.files[companion].sha256,
@@ -281,6 +281,31 @@ fn resolves_links_and_rejects_escape_case_only_siblings_and_dangling_roots() {
             .contains("outside package")
     );
     assert!(open_source_file(&base, "escape/outside.cfg").is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn rejects_junction_escape_and_nonexistent_output_under_aliased_source() {
+    let f = Fixture::new();
+    let base = f.package("base", &[]);
+    let other = f.package("other", &[("outside.cfg", b"abc")]);
+    let alias = base.join("Alias été");
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ErrorAction Stop -ItemType Junction -Path $env:TEST_ALIAS -Target $env:TEST_TARGET | Out-Null"])
+        .env("TEST_ALIAS", &alias)
+        .env("TEST_TARGET", &other)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read(alias.join("outside.cfg")).unwrap(), b"abc");
+    assert!(validate_roots(&[other], &[alias.join("new/work")]).is_err());
+    layout(&base, &[("Alias été/outside.cfg", 3)]);
+    assert!(open_source_file(&base, "Alias été/outside.cfg").is_err());
+    assert_eq!(
+        scan_packages(&[base], None).unwrap_err().to_string(),
+        "source file resolves outside package"
+    );
 }
 
 #[test]

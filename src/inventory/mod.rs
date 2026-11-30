@@ -205,12 +205,13 @@ fn read_file(
             kind,
             size,
             sha256: format!("{:x}", sha.finalize()),
+            sidecar: None,
         },
         bytes,
     ))
 }
 
-fn raw_texture(header: &[u8], path: &str, sidecar: Option<String>) -> Result<Texture> {
+fn raw_texture(header: &[u8], path: &str) -> Result<Texture> {
     let h: &[u8; 80] = header
         .try_into()
         .map_err(|_| InventoryError::at("truncated KTX2 header", path))?;
@@ -225,7 +226,6 @@ fn raw_texture(header: &[u8], path: &str, sidecar: Option<String>) -> Result<Tex
         },
         mip_count: word(40),
         vk_format: word(12),
-        sidecar,
     })
 }
 
@@ -299,10 +299,13 @@ impl Package {
                 continue;
             }
             let kind = kind(path);
-            let (record, bytes) = read_file(&self.root, path, stamp, kind, on_chunk)?;
-            if kind == FileKind::Ktx2 {
+            let (mut record, bytes) = read_file(&self.root, path, stamp, kind, on_chunk)?;
+            if matches!(kind, FileKind::Ktx2 | FileKind::Dds) {
                 let companion = format!("{}.JSON", paths::folded(path));
-                let header = raw_texture(&bytes, path, self.paths.get(&companion).cloned())?;
+                record.sidecar = self.paths.get(&companion).cloned();
+            }
+            if kind == FileKind::Ktx2 {
+                let header = raw_texture(&bytes, path)?;
                 self.inventory.textures.insert(path.clone(), header);
             }
             self.inventory.files.insert(path.clone(), record);
