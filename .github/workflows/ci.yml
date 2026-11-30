@@ -1,0 +1,60 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    name: Cargo (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_NET_OFFLINE: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /src/
+            /tests/
+
+      - run: rustup component add --toolchain stable rustfmt clippy
+      - run: cargo fetch --locked
+        env:
+          CARGO_NET_OFFLINE: "false"
+      - run: cargo build --locked
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets
+      - run: cargo test --locked --workspace
+      - run: cargo run --locked -- --help
+      - run: cargo run --locked -- --version
+
+      - name: Launch CLI through a Windows junction and case alias
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $package = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'Synthetic package')
+          Copy-Item -LiteralPath target/debug/msfs-downscale.exe -Destination (Join-Path $package.FullName 'Tool.EXE')
+          $alias = New-Item -ItemType Junction -Path (Join-Path $env:RUNNER_TEMP 'Alias été') -Target $package.FullName
+          & (Join-Path $alias.FullName 'tool.exe') --version
+          exit $LASTEXITCODE
+
+      - name: Native coverage outside this job
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            echo "SKIP: native Windows junction and case lookup require a Windows filesystem."
+          fi
+          echo "SKIP: real conversion is deferred to the separately gated Windows lane in issue #7."
