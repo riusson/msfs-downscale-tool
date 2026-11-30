@@ -19,7 +19,18 @@ pub(super) fn check_directory(dir: &Dir, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
+pub(super) fn volume_id(dir: &Dir) -> io::Result<(u32, u32, u64)> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    // Distinct bind mounts can have the same device but reject a rename with EXDEV.
+    let stat = statx(dir, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
+    if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err(io::Error::other("cannot identify filesystem mount"));
+    }
+    Ok((stat.stx_dev_major, stat.stx_dev_minor, stat.stx_mnt_id))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(super) fn volume_id(dir: &Dir) -> io::Result<rustix::fs::Dev> {
     Ok(rustix::fs::fstat(dir)?.st_dev)
 }

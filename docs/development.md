@@ -19,6 +19,48 @@ The CLI runs without MSFS, a converter or package inputs. The first build needs 
 
 To run both platforms from Arch without installing Rust on the host, see [Local checks with Podman and WinBoat](arch-winboat.md).
 
+## Aggressive 2K CLI
+
+Run `cargo build --locked` from the repository root. Set `source` below to the **package directory containing `manifest.json` and `layout.json`**. Use a new output bundle and a separate work directory on the same local filesystem, outside the source and simulator-managed folders. Keep the aircraft installation unchanged while running these commands.
+
+Linux (Bash):
+
+```bash
+cli=./target/debug/msfs-downscale
+source="$HOME/Aircraft/Test package"
+output="$HOME/Overlays/Test 2K"
+work="$HOME/Overlay staging"
+"$cli" preview --source "$source" --output "$output" --work "$work"
+# Review the changes, then paste the Plan ID printed by a successful preview.
+read -r -p 'Reviewed Plan ID: ' plan
+"$cli" build --source "$source" --output "$output" --work "$work" --expect-plan "$plan" &&
+  "$cli" verify --source "$source" --output "$output"
+```
+
+Windows (PowerShell):
+
+```powershell
+$cli = '.\target\debug\msfs-downscale.exe'
+$source = 'D:\Aircraft\Test package'
+$output = 'D:\Overlays\Test 2K'
+$work = 'D:\Overlay staging'
+& $cli preview --source $source --output $output --work $work
+if ($LASTEXITCODE -ne 0) { throw 'Preview failed; see reason above.' }
+$plan = Read-Host 'Reviewed Plan ID'
+& $cli build --source $source --output $output --work $work --expect-plan $plan
+if ($LASTEXITCODE -eq 0) { & $cli verify --source $source --output $output }
+```
+
+Preview and build check the work and output locations before scanning the aircraft. Put the work directory on the output volume (on Linux, use the same mount, even for bind mounts of the same filesystem). Neither directory needs to exist yet.
+
+Preview writes nothing. It lists changes, kept textures, exclusions, blockers, and estimated compressed mip bytes. That estimate excludes sidecars, headers, padding and package metadata. Build checks the reviewed plan ID during its own source scan, then stages and independently verifies the files before publishing a new bundle.
+
+Verify compares the current source snapshot with the one recorded in the bundle. If they differ, review a fresh preview and build to a new output directory. With matching snapshots, verify checks the saved plan, retained mip bytes, package files and full source hashes. It does not modify either directory.
+
+Progress and diagnostics go to stderr; reports and the `Plan ID:` line go to stdout. Press Ctrl+C to request cancellation. Exit codes: `0` success, `1` operational error (for example insufficient disk space), `2` argument error, `3` invalid paths, source, blocked or stale plan, `4` verification mismatch, `130` cancelled. A cancelled build before publication leaves no installable bundle. Never install from the work directory.
+
+**Manual activation:** Close MSFS. Leave the base package enabled and disable competing texture overlays. Using your add-on manager, enable only the generated `msfs-downscale-…` package folder inside the output bundle (the exact folder name is in `README.txt`), then start MSFS. To roll back, close MSFS, disable that overlay and restart. The CLI never enables anything. Verification proves package integrity on disk. Evidence of simulator loading and rollback requires checking the same texture's effective virtual path in MSFS: base → overlay → base.
+
 ## Linux agents
 
 No paid aircraft, MSFS installation, Windows converter, Wine or proprietary fixtures are required for normal development. Generate filesystem fixtures in temporary directories from format specifications; never extract a real texture to make a fixture.

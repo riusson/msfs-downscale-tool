@@ -6,8 +6,11 @@ mod ktx2;
 mod package;
 
 use msfs_downscale::inventory::validate_roots;
-use msfs_downscale::{build::build_aggressive, planning::plan_aggressive};
-use std::{fs, path::PathBuf, process::Command};
+use msfs_downscale::{
+    build::{build_aggressive, preflight_build},
+    planning::plan_aggressive,
+};
+use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt, path::PathBuf, process::Command};
 
 #[test]
 fn bind_aliases_are_checked_in_a_private_mount_namespace() {
@@ -32,6 +35,16 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         validate_roots(sources, &[root.join("covered")]).unwrap();
         validate_roots(sources, &[root.join("hidden-child")]).unwrap();
         let dest = root.join("bundle");
+        let work_mount = root.join("staging mount");
+        let work = work_mount.join("work");
+        assert_eq!(
+            fs::metadata(&root).unwrap().dev(),
+            fs::metadata(&work_mount).unwrap().dev()
+        );
+        let error = preflight_build(sources, &dest, &work).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::CrossesDevices);
+        assert!(!dest.exists() && !work.exists());
+
         build_aggressive(sources, &plan, &dest, &root.join("disjoint/work"), || false).unwrap();
         assert!(dest.join("build-report.json").is_file());
         return;
@@ -50,6 +63,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         "visible-child",
         "covered",
         "hidden-child",
+        "staging mount",
         "source/inner",
         "source/inner/child",
     ] {
@@ -72,6 +86,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
                mount --bind "$1/covered" "$1/source/inner"
                mount --bind "$1/external" "$1/source/inner"
                mount --bind "$1/visible-child" "$1/source/inner/visible"
+               mount --bind "$1/staging mount" "$1/staging mount"
                exec "$2" --exact bind_aliases_are_checked_in_a_private_mount_namespace"#,
             "bind-test",
         ])

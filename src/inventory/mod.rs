@@ -38,6 +38,16 @@ pub struct InventoryError {
 }
 
 impl InventoryError {
+    /// Include private package-relative context for local user interfaces.
+    pub fn local_detail(&self) -> String {
+        match (&self.local_package, &self.local_path) {
+            (Some(id), Some(path)) => format!("{id}/{path}: {self}"),
+            (Some(id), None) => format!("{id}: {self}"),
+            (_, Some(path)) => format!("{path}: {self}"),
+            _ => self.to_string(),
+        }
+    }
+
     fn new(reason: &'static str) -> Self {
         Self {
             reason,
