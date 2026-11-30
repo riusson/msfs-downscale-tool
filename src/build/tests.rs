@@ -317,6 +317,52 @@ fn sources_are_guarded_during_the_final_stamp_walk() {
     }
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[test]
+fn package_swap_during_final_stamps_never_publishes_a_substitute() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let package_name = validation::package_name(&plan).unwrap();
+    let tried = Cell::new(false);
+    let result = build(
+        &sources,
+        &plan,
+        &dest,
+        &work,
+        |checkpoint| {
+            if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
+                let stage = fs::read_dir(&work).unwrap().next().unwrap().unwrap().path();
+                let package = stage.join("bundle").join(&package_name);
+                let moved = fs::rename(&package, stage.join("original"));
+                #[cfg(windows)]
+                assert_eq!(moved.unwrap_err().raw_os_error(), Some(32)); // sharing violation
+                #[cfg(unix)]
+                {
+                    moved.unwrap();
+                    fs::create_dir(package).unwrap();
+                }
+            }
+            false
+        },
+        platform::available,
+    );
+    assert!(tried.get());
+    #[cfg(unix)]
+    {
+        assert!(result.unwrap_err().to_string().contains(&package_name));
+        assert!(!dest.exists());
+    }
+    #[cfg(windows)]
+    {
+        result.unwrap();
+        assert!(dest.join(package_name).join(TEXTURE).is_file());
+    }
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+}
+
 #[test]
 fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() {
     let f = Fixture::new();
@@ -395,7 +441,14 @@ fn substituted_bundle_is_never_published() {
 
 #[test]
 fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
-    for fault in ["cancel", "write", "validation", "mutation", "race"] {
+    for fault in [
+        "cancel",
+        "write",
+        "validation",
+        "manifest",
+        "mutation",
+        "race",
+    ] {
         let f = Fixture::new();
         let sources = [base(&f)];
         let dest = f.0.join("out");
@@ -430,6 +483,12 @@ fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
                 "validation" if bundle.join("plan.json").exists() => {
                     fs::write(package.join(SIDECAR), b"corrupt").unwrap()
                 }
+                "manifest" if bundle.join("plan.json").exists() => {
+                    let path = package.join("manifest.json");
+                    let mut manifest = json_file(path.clone());
+                    manifest["package_order_hint"] = "CUSTOM_SIMOBJECTS".into();
+                    fs::write(path, manifest.to_string()).unwrap();
+                }
                 "mutation" if package.join(TEXTURE).exists() => {
                     // A final scan denies concurrent writes on Windows. Mutate
                     // before it starts, after at least one payload is staged.
@@ -443,6 +502,9 @@ fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
         })
         .unwrap_err();
         assert!(fired.get(), "{fault}");
+        if fault == "manifest" {
+            assert!(err.to_string().contains("package_order_hint"), "{err}");
+        }
         if fault == "race" {
             assert!(dest.is_dir());
             assert_eq!(fs::read_dir(dest).unwrap().count(), 0);

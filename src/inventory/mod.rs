@@ -8,6 +8,8 @@ pub(crate) mod windows;
 
 pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
+#[cfg(windows)]
+pub(crate) use paths::folded;
 pub(crate) use paths::resolved_root;
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 

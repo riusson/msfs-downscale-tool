@@ -1,0 +1,290 @@
+use super::*;
+use crate::{
+    build::build_aggressive, planning::aggressive_snapshot, synthetic_ktx2,
+    synthetic_package::Fixture,
+};
+use serde_json::{Value, json};
+use std::fs;
+
+const TEX: &str = "Textures/paint.ktx2";
+const SIDE: &str = "Textures/paint.KTX2.JSON";
+const KVD: &[u8] = b"\x04\x00\x00\x00k\0v\0";
+
+struct Overlay {
+    _temp: Fixture,
+    roots: [PathBuf; 1],
+    plan: Plan,
+    inventory: Inventory,
+    bundle: PathBuf,
+    package: PathBuf,
+}
+
+impl Overlay {
+    fn new() -> Self {
+        let temp = Fixture::new();
+        let roots = [temp.package(
+            "base",
+            &[
+                (TEX, &synthetic_ktx2::texture(142, 32, 16, 5, KVD)),
+                (SIDE, b"{}"),
+                ("anchor.cfg", b"before"),
+            ],
+        )];
+        let (plan, inventory) = aggressive_snapshot(&roots, 8, |_, _| Ok(())).unwrap();
+        let bundle = temp.0.join("out");
+        build_aggressive(&roots, &plan, &bundle, &temp.0.join("work"), || false).unwrap();
+        let package = bundle.join(package_name(&plan).unwrap());
+        Self {
+            _temp: temp,
+            roots,
+            plan,
+            inventory,
+            bundle,
+            package,
+        }
+    }
+
+    fn verify(&self, full: bool) -> io::Result<BuildReport> {
+        verify_completed(&self.roots, &self.plan, &self.inventory, &self.bundle, full)
+    }
+}
+
+fn edit(path: PathBuf, change: impl FnOnce(&mut Value)) {
+    let mut doc = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    change(&mut doc);
+    fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
+}
+
+#[test]
+fn retained_mips_and_metadata_are_compared_independently_of_layout() {
+    let overlay = Overlay::new();
+    let path = overlay.package.join(TEX);
+    let original = fs::read(&path).unwrap();
+    let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    for (fault, message) in [
+        ("payload", "mip 2 differs from source mip 4"),
+        ("dfd", "DFD"),
+        ("kvd", "KVD"),
+        ("width", "dimensions"),
+        ("layer", "2D"),
+        ("format", "vkFormat"),
+        ("levels", "mip count"),
+    ] {
+        let mut bytes = original.clone();
+        match fault {
+            "payload" => {
+                let offset = u64::from_le_bytes(bytes[128..136].try_into().unwrap());
+                bytes[offset as usize] ^= 1;
+            }
+            "dfd" => {
+                let offset = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
+                bytes[offset as usize + 13] ^= 1;
+            }
+            "kvd" => {
+                let offset = u32::from_le_bytes(bytes[56..60].try_into().unwrap());
+                bytes[offset as usize + 6] ^= 1;
+            }
+            "width" => bytes[20] = 7,
+            "layer" => bytes[32] = 1,
+            "format" => bytes = synthetic_ktx2::texture(137, 8, 4, 3, KVD),
+            "levels" => bytes = synthetic_ktx2::texture(142, 8, 4, 2, KVD),
+            _ => unreachable!(),
+        }
+        fs::write(&path, bytes).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let error = overlay.verify(true).unwrap_err().to_string();
+        assert!(
+            error.contains(TEX) && error.contains(message),
+            "{fault}: {error}"
+        );
+    }
+    // Rehash the entire source, not just the changed texture.
+    inventory::revalidate_sources(&overlay.roots, &overlay.plan.source_fingerprint, None).unwrap();
+}
+
+#[test]
+fn quick_verification_checks_the_source_header_against_the_approved_inventory() {
+    let overlay = Overlay::new();
+    let output = overlay.package.join(TEX);
+    let stamp = fs::metadata(&output).unwrap().modified().unwrap();
+    for (format, width, count, field) in [
+        (137, 32, 5, "vkFormat"),   // BC3 has the same block size as BC5 SNORM.
+        (142, 33, 5, "dimensions"), // Both widths give 8 at retained level 2.
+        (142, 32, 4, "mip count"),
+    ] {
+        let source = synthetic_ktx2::texture(format, width, 16, count, KVD);
+        fs::write(overlay.roots[0].join(TEX), &source).unwrap();
+        let file = File::create(&output).unwrap();
+        Ktx2::read(io::Cursor::new(source))
+            .unwrap()
+            .write_mip_tail(2, &file)
+            .unwrap();
+        file.set_modified(stamp).unwrap();
+        drop(file);
+        let err = overlay.verify(false).unwrap_err().to_string();
+        assert!(
+            err.contains(TEX) && err.contains(field) && err.contains("inventory"),
+            "{field}: {err}"
+        );
+    }
+}
+
+#[test]
+fn metadata_tampering_is_rejected_against_the_approved_plan() {
+    let overlay = Overlay::new();
+    for (filename, key, value, reason) in [
+        (
+            "manifest.json",
+            "dependencies",
+            json!([]),
+            "missing dependency",
+        ),
+        (
+            "manifest.json",
+            "dependencies",
+            json!([{"name":"base","package_version":"wrong"}]),
+            "incorrect or duplicate dependency",
+        ),
+        (
+            "manifest.json",
+            "minimum_game_version",
+            json!("9"),
+            "minimum_game_version",
+        ),
+        (
+            "manifest.json",
+            "package_order_hint",
+            json!("wrong"),
+            "package_order_hint",
+        ),
+        (
+            "manifest.json",
+            "total_package_size",
+            json!("0"),
+            "total_package_size",
+        ),
+        ("layout.json", "date", json!(1), "date"),
+        ("layout.json", "size", json!(0), "size"),
+        ("layout.json", "path", json!("../escape"), "unexpected"),
+    ] {
+        let path = overlay.package.join(filename);
+        let original = fs::read(&path).unwrap();
+        edit(path.clone(), |doc| {
+            let obj = if filename == "layout.json" {
+                &mut doc["content"][0]
+            } else {
+                doc
+            };
+            obj[key] = value;
+        });
+        let err = overlay.verify(false).unwrap_err().to_string();
+        assert!(err.contains(filename) && err.contains(reason), "{err}");
+        fs::write(path, original).unwrap();
+    }
+    let layout = overlay.package.join("layout.json");
+    let original = fs::read(&layout).unwrap();
+    for spelling in [TEX.to_owned(), TEX.to_uppercase()] {
+        edit(layout.clone(), |doc| {
+            let rows = doc["content"].as_array_mut().unwrap();
+            let mut duplicate = rows.iter().find(|row| row["path"] == TEX).unwrap().clone();
+            duplicate["path"] = spelling.into();
+            rows.push(duplicate);
+        });
+        assert!(
+            overlay
+                .verify(false)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate path")
+        );
+        fs::write(&layout, &original).unwrap();
+    }
+    let extra = overlay.package.join("unlisted.txt");
+    fs::write(&extra, b"").unwrap();
+    assert!(
+        overlay
+            .verify(false)
+            .unwrap_err()
+            .to_string()
+            .contains("unlisted.txt")
+    );
+    fs::remove_file(extra).unwrap();
+    fs::write(overlay.package.join(SIDE), b"[]").unwrap();
+    assert!(
+        overlay
+            .verify(false)
+            .unwrap_err()
+            .to_string()
+            .contains("sidecar differs")
+    );
+    fs::remove_file(overlay.package.join(SIDE)).unwrap();
+    edit(layout, |doc| {
+        doc["content"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["path"] != SIDE)
+    });
+    let err = overlay.verify(false).unwrap_err().to_string();
+    assert!(err.contains("missing") && err.contains(SIDE), "{err}");
+}
+
+#[test]
+fn reports_distinguish_structural_checks_from_full_source_hashes_and_external_evidence() {
+    let overlay = Overlay::new();
+    let saved = overlay.bundle.join("build-report.json");
+    let report: BuildReport = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(
+        report.validation,
+        Validation {
+            structural: ValidationStatus::Passed,
+            full_source_hashes: ValidationStatus::Passed,
+            native_converter: ValidationStatus::NotRun,
+            simulator: ValidationStatus::NotRun,
+        }
+    );
+    assert_eq!(overlay.verify(true).unwrap(), report);
+    edit(saved.clone(), |doc| {
+        doc["validation"]["native_converter"] = "passed".into()
+    });
+    assert!(
+        overlay
+            .verify(false)
+            .unwrap_err()
+            .to_string()
+            .contains("build-report.json")
+    );
+    edit(saved.clone(), |doc| {
+        doc.as_object_mut().unwrap().remove("validation");
+    });
+    let legacy: BuildReport = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
+    assert_eq!(legacy.validation, Validation::default());
+    fs::write(overlay.roots[0].join("anchor.cfg"), b"after!").unwrap();
+    let current = overlay.verify(false).unwrap();
+    assert_eq!(
+        current.validation.full_source_hashes,
+        ValidationStatus::NotRun
+    );
+    assert_eq!(current.validation.structural, ValidationStatus::Passed);
+    assert!(
+        overlay
+            .verify(true)
+            .unwrap_err()
+            .to_string()
+            .contains("fingerprint")
+    );
+    edit(overlay.bundle.join("plan.json"), |doc| {
+        doc["max_dimension"] = 1.into()
+    });
+    assert!(
+        overlay
+            .verify(false)
+            .unwrap_err()
+            .to_string()
+            .contains("approved plan")
+    );
+}

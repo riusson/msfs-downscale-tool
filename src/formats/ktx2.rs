@@ -489,6 +489,61 @@ impl<R: Read + Seek> Ktx2<R> {
         self.levels.iter().map(|entry| entry.length).sum()
     }
 
+    /// Compare parsed levels by logical index, independently of writer offsets and padding.
+    pub(crate) fn verify_tail(
+        &mut self,
+        output: &mut Ktx2<impl Read + Seek>,
+        first: u32,
+        target: Dimensions,
+        check: &impl Fn() -> io::Result<()>,
+    ) -> io::Result<()> {
+        let tail = self
+            .levels
+            .get(first as usize..)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("first mip outside stored chain"))?;
+        if self.texture.vk_format != output.texture.vk_format {
+            return Err(invalid("vkFormat differs from source"));
+        }
+        if target != output.texture.dimensions || target != mip_size(self.texture.dimensions, first)
+        {
+            return Err(invalid("retained dimensions differ from plan or source"));
+        }
+        if tail.len() != output.levels.len() {
+            return Err(invalid("retained mip count differs from source tail"));
+        }
+        if self.dfd != output.dfd {
+            return Err(invalid("DFD differs from source"));
+        }
+        if self.kvd != output.kvd {
+            return Err(invalid("KVD differs from source"));
+        }
+        let mut expected = [0; 8192];
+        let mut actual = [0; 8192];
+        for (index, (src, dst)) in tail.iter().zip(&output.levels).enumerate() {
+            if src.length != dst.length {
+                return Err(invalid(format!("mip {index} length differs")));
+            }
+            self.source.seek(SeekFrom::Start(src.offset))?;
+            output.source.seek(SeekFrom::Start(dst.offset))?;
+            let mut left = src.length;
+            while left != 0 {
+                check()?;
+                let n = left.min(actual.len() as u64) as usize;
+                self.source.read_exact(&mut expected[..n])?;
+                output.source.read_exact(&mut actual[..n])?;
+                if expected[..n] != actual[..n] {
+                    return Err(invalid(format!(
+                        "mip {index} differs from source mip {}",
+                        first as usize + index
+                    )));
+                }
+                left -= n as u64;
+            }
+        }
+        Ok(())
+    }
+
     /// Choose the largest stored mip fitting a positive cap on both axes.
     pub fn fit_cap(&self, cap: u32) -> io::Result<CapFit> {
         Ok(match first_level_for_cap(&self.texture, cap)? {

@@ -143,6 +143,24 @@ pub struct BuildReport {
     pub written_textures: u64,
     /// On-disk texture bytes, excluding sidecars and package metadata.
     pub written_texture_bytes: u64,
+    #[serde(default)]
+    pub validation: Validation,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValidationStatus {
+    #[default]
+    NotRun,
+    Passed,
+}
+
+#[derive(Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Validation {
+    pub structural: ValidationStatus,
+    pub full_source_hashes: ValidationStatus,
+    pub native_converter: ValidationStatus,
+    pub simulator: ValidationStatus,
 }
 
 fn read_unique_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>

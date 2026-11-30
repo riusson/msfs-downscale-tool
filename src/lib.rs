@@ -6,6 +6,7 @@ pub mod models;
 
 pub mod inventory;
 pub mod planning;
+pub mod validation;
 
 #[cfg(test)]
 #[path = "../tests/support/ktx2.rs"]

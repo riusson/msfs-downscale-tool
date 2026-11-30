@@ -3,8 +3,9 @@ mod platform;
 
 use crate::formats::ktx2::Ktx2;
 use crate::inventory::{self, InventoryError, open_source_file, validate_roots};
-use crate::models::{BuildReport, Inventory, Plan, SCHEMA_VERSION, TextureAction};
+use crate::models::{BuildReport, Inventory, Plan, TextureAction};
 use crate::planning::aggressive_snapshot;
+use crate::validation;
 use cap_tempfile::{
     TempDir, ambient_authority,
     cap_std::fs::{Dir, OpenOptions},
@@ -22,7 +23,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn local(error: InventoryError) -> io::Error {
+pub(crate) fn local(error: InventoryError) -> io::Error {
     let detail = match (&error.local_package, &error.local_path) {
         (Some(id), Some(path)) => format!("{id}/{path}: {error}"),
         (_, Some(path)) => format!("{path}: {error}"),
@@ -65,30 +66,33 @@ struct LayoutEntry<'a> {
 
 fn entry<'a>(dir: &Dir, path: &'a str) -> io::Result<LayoutEntry<'a>> {
     let meta = dir.metadata(path)?;
+    Ok(LayoutEntry {
+        path,
+        size: meta.len(),
+        date: filetime(&meta)?,
+    })
+}
+
+pub(crate) fn filetime(meta: &cap_tempfile::cap_std::fs::Metadata) -> io::Result<u64> {
     let age = meta
         .modified()?
         .into_std()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?;
-    let date = u64::try_from(age.as_nanos() / 100 + 116_444_736_000_000_000)
-        .map_err(|_| invalid("layout FILETIME out of range"))?;
-    Ok(LayoutEntry {
-        path,
-        size: meta.len(),
-        date,
-    })
+    u64::try_from(age.as_nanos() / 100 + 116_444_736_000_000_000)
+        .map_err(|_| invalid("layout FILETIME out of range"))
 }
 
 // Use the contributing manifests' highest declared minimum, comparing version
 // components numerically. Do not copy vendor metadata into the overlay.
-fn game_version(
+pub(crate) fn game_version(
     root: &Path,
     inventory: &crate::models::SourceFile,
 ) -> io::Result<Option<(Vec<u32>, String)>> {
     let mut bytes = Vec::new();
     open_source_file(root, "manifest.json")
         .map_err(local)?
-        .take(inventory.size + 1)
+        .take(inventory.size.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if format!("{:x}", Sha256::digest(&bytes)) != inventory.sha256 {
         return Err(invalid("manifest.json changed since preview"));
@@ -145,12 +149,6 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
         return Err(invalid("no textures to replace"));
     }
     Ok(bytes)
-}
-
-fn digest(dir: &Dir, path: &str) -> io::Result<String> {
-    let mut hash = Sha256::new();
-    io::copy(&mut dir.open(path)?, &mut hash)?;
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 // Anchor creation to the existing, resolved prefix. If a missing component
@@ -278,11 +276,7 @@ fn build(
     write_bytes(&stage, "INCOMPLETE", b"Staging only. Do not install.\n")?;
     stage.create_dir("bundle")?;
     let bundle = stage.open_dir("bundle")?;
-    let package_name = format!(
-        "msfs-downscale-{}-{}",
-        fresh.max_dimension,
-        &fresh.source_fingerprint[..16]
-    );
+    let package_name = validation::package_name(&fresh)?;
     if inventory
         .packages
         .keys()
@@ -292,10 +286,9 @@ fn build(
     }
     bundle.create_dir(&package_name)?;
     let output = bundle.open_dir(&package_name)?;
-    let report = write_package(sources, &fresh, &inventory, &output, || {
+    write_package(sources, &fresh, &inventory, &output, || {
         check(Checkpoint::Building)
     })?;
-    write_json(&bundle, "build-report.json", &report)?;
     write_json(&bundle, "plan.json", &fresh)?;
     write_bytes(
         &bundle,
@@ -309,18 +302,28 @@ fn build(
         .as_bytes(),
     )?;
 
-    let verified_sources = verify_staged(sources, &fresh, &inventory, &output, on_chunk)?;
+    let (report, verified_sources) =
+        validation::verify_stage(sources, &fresh, &inventory, &bundle, &output, || {
+            check(Checkpoint::Building)
+        })?;
+    write_json(&bundle, "build-report.json", &report)?;
     check(Checkpoint::Building)?;
     verified_sources
         .check_stamps(|| cancelled(Checkpoint::CheckingSourceStamp))
         .map_err(local)?;
-    drop(output);
-    platform::publish(&stage, bundle, &parent, name, || {
-        check(Checkpoint::BeforePublish)?;
-        validate_roots(sources, &writable).map_err(local)?;
-        platform::check_directory(&work, &writable[1])?;
-        platform::check_directory(&parent, parent_path)
-    })
+    platform::publish(
+        &stage,
+        bundle,
+        (&package_name, output),
+        &parent,
+        name,
+        || {
+            check(Checkpoint::BeforePublish)?;
+            validate_roots(sources, &writable).map_err(local)?;
+            platform::check_directory(&work, &writable[1])?;
+            platform::check_directory(&parent, parent_path)
+        },
+    )
     .map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -354,13 +357,7 @@ fn write_package(
     inventory: &Inventory,
     output: &Dir,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<BuildReport> {
-    let mut report = BuildReport {
-        schema_version: SCHEMA_VERSION,
-        source_fingerprint: fresh.source_fingerprint.clone(),
-        written_textures: 0,
-        written_texture_bytes: 0,
-    };
+) -> io::Result<()> {
     let mut layout = Vec::new();
     let mut dependencies = BTreeMap::new();
     let mut minimum = None;
@@ -374,7 +371,7 @@ fn write_package(
             .packages
             .get(id)
             .ok_or_else(|| invalid("selected package changed"))?;
-        let previous_count = report.written_textures;
+        let previous_count = layout.len();
         for (path, row) in &fresh.packages[id] {
             let TextureAction::RetainMipTail { first_level, .. } = row.action else {
                 continue;
@@ -383,8 +380,6 @@ fn write_package(
             let item = stage_file(source, output, path, |input, file| {
                 Ktx2::read(input)?.write_mip_tail(first_level, file)
             })?;
-            report.written_textures += 1;
-            report.written_texture_bytes += item.size;
             layout.push(item);
             if let Some(sidecar) = &package.files[path].sidecar {
                 layout.push(stage_file(source, output, sidecar, |input, file| {
@@ -396,7 +391,7 @@ fn write_package(
                 })?);
             }
         }
-        if report.written_textures != previous_count {
+        if layout.len() != previous_count {
             dependencies.insert(id.to_owned(), &package.package_version);
             minimum = minimum.max(game_version(source, &package.files["manifest.json"])?);
         }
@@ -409,7 +404,7 @@ fn write_package(
         .map(|(name, version)| json!({"name": name, "package_version": version}))
         .collect();
     let mut manifest = json!({
-        "dependencies": deps, "content_type": "MISC", "package_version": "1.0.0",
+        "dependencies": deps, "content_type": "MISC", "package_version": validation::OVERLAY_PACKAGE_VERSION,
         "title": format!("Local Aggressive {} texture overlay", fresh.max_dimension),
         "creator": "MSFS Downscale Tool", "package_order_hint": "CUSTOM_SIMOBJECTS_PATCH",
         "total_package_size": total.to_string()
@@ -417,56 +412,7 @@ fn write_package(
     if let Some((_, version)) = minimum {
         manifest["minimum_game_version"] = version.into();
     }
-    write_json(output, "manifest.json", &manifest)?;
-    Ok(report)
-}
-
-fn verify_staged(
-    sources: &[PathBuf],
-    fresh: &Plan,
-    inventory: &Inventory,
-    output: &Dir,
-    on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
-) -> io::Result<inventory::GuardedScan> {
-    // Compare the actual staged bytes to the mip tail regenerated from the
-    // handle being fingerprinted. A transient source swap cannot mix versions.
-    let snapshot = inventory::scan_guarded(sources, on_chunk, |id, path, _, input| {
-        let Some(row) = fresh.packages.get(id).and_then(|p| p.get(path)) else {
-            return Ok(());
-        };
-        let TextureAction::RetainMipTail { first_level, .. } = row.action else {
-            return Ok(());
-        };
-        let mut expected = Sha256::new();
-        Ktx2::read(input)
-            .and_then(|mut k| k.write_mip_tail(first_level, &mut expected))
-            .map_err(|_| InventoryError::at("cannot verify source mip tail", path))?;
-        let actual = digest(output, path)
-            .map_err(|_| InventoryError::at("cannot read staged texture", path))?;
-        if actual != format!("{:x}", expected.finalize()) {
-            return Err(InventoryError::at(
-                "staged mip tail differs from source",
-                path,
-            ));
-        }
-        let files = &inventory.packages[id].files;
-        if let Some(sidecar) = &files[path].sidecar {
-            let actual = digest(output, sidecar)
-                .map_err(|_| InventoryError::at("cannot read staged sidecar", sidecar))?;
-            if actual != files[sidecar].sha256 {
-                return Err(InventoryError::at(
-                    "staged sidecar differs from source",
-                    sidecar,
-                ));
-            }
-        }
-        Ok(())
-    })
-    .map_err(local)?;
-    if snapshot.fingerprint != fresh.source_fingerprint {
-        return Err(invalid("source changed during build"));
-    }
-    Ok(snapshot)
+    write_json(output, "manifest.json", &manifest)
 }
 
 #[cfg(test)]

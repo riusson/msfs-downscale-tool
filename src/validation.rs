@@ -1,0 +1,628 @@
+//! Read-only verification against the caller's approved plan and inventory.
+#[cfg(test)]
+mod metadata_tests;
+#[cfg(test)]
+mod tests;
+use crate::build::{filetime, game_version, local};
+use crate::formats::ktx2::Ktx2;
+use crate::inventory::{
+    self, GuardedScan, InventoryError, open_source_file, validate_virtual_path,
+};
+use crate::models::{
+    BuildReport, Dimensions, Inventory, Plan, SCHEMA_VERSION, TextureAction, Validation,
+    ValidationStatus,
+};
+use cap_tempfile::{ambient_authority, cap_std::fs::Dir};
+use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+pub(crate) fn package_name(plan: &Plan) -> io::Result<String> {
+    let hash = &plan.source_fingerprint;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("invalid source fingerprint"));
+    }
+    Ok(format!(
+        "msfs-downscale-{}-{}",
+        plan.max_dimension,
+        &hash[..16]
+    ))
+}
+
+pub(crate) const OVERLAY_PACKAGE_VERSION: &str = "1.0.0";
+
+// Covers the builder's fixed metadata fields, including the entire build report.
+const FIXED_JSON_BYTES: u64 = 4096;
+
+fn bounded_json<T>(
+    dir: &Dir,
+    path: &str,
+    limit: u64,
+    parse: impl FnOnce(&mut dyn Read) -> serde_json::Result<T>,
+) -> io::Result<T> {
+    let file = dir.open(path)?;
+    let too_large = || invalid(format!("{path}: exceeds {limit} byte limit"));
+    if file.metadata()?.len() > limit {
+        return Err(too_large());
+    }
+    // The open file may grow after the metadata check.
+    let mut limited = file.take(limit.saturating_add(1));
+    let result = parse(&mut BufReader::new(&mut limited));
+    if limited.limit() == 0 {
+        return Err(too_large());
+    }
+    result.map_err(|e| invalid(format!("{path}: {e}")))
+}
+
+fn plan_byte_limit(plan: &Plan) -> io::Result<u64> {
+    struct Count(u64);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len() as u64);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(FIXED_JSON_BYTES);
+    serde_json::to_writer_pretty(&mut count, plan)?;
+    Ok(count.0)
+}
+
+// Per approved string: one pretty-printed row's keys, numbers and whitespace,
+// plus the longest JSON escape (six bytes per input byte).
+fn metadata_byte_limit<'a>(strings: impl Iterator<Item = &'a str>) -> u64 {
+    strings.fold(FIXED_JSON_BYTES, |limit, text| {
+        limit
+            .saturating_add(128)
+            .saturating_add((text.len() as u64).saturating_mul(6))
+    })
+}
+
+// Descend only into expected directories. Unlisted entries are errors even
+// when absent from both layout.json and the manifest's total size.
+fn check_tree(dir: &Dir, files: BTreeSet<String>) -> io::Result<()> {
+    // Windows may keep the casing of the first texture's parent directory
+    // even when a later planned path spells the same directory differently.
+    #[cfg(windows)]
+    let key = inventory::folded;
+    #[cfg(not(windows))]
+    let key = str::to_owned;
+    let mut remaining = BTreeMap::new();
+    for path in files {
+        if remaining.insert(key(&path), path).is_some() {
+            return Err(invalid("duplicate case-insensitive bundle path"));
+        }
+    }
+    let dirs: BTreeSet<String> = remaining
+        .keys()
+        .flat_map(|p| p.match_indices('/').map(|(i, _)| p[..i].to_owned()))
+        .collect();
+    let mut pending = vec![String::new()];
+    while let Some(parent) = pending.pop() {
+        let entries = if parent.is_empty() {
+            dir.entries()?
+        } else {
+            dir.read_dir(&parent)?
+        };
+        for item in entries {
+            let item = item?;
+            let name = item
+                .file_name()
+                .into_string()
+                .map_err(|_| invalid("non-Unicode bundle entry"))?;
+            let path = if parent.is_empty() {
+                name
+            } else {
+                format!("{parent}/{name}")
+            };
+            let ty = item.file_type()?;
+            #[cfg(windows)]
+            {
+                use cap_tempfile::cap_std::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if dir.symlink_metadata(&path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+                {
+                    return Err(invalid(format!("unexpected reparse point: {path}")));
+                }
+            }
+            let spelling = key(&path);
+            if ty.is_dir() && dirs.contains(&spelling) {
+                pending.push(path);
+            } else if !ty.is_file() || remaining.remove(&spelling).is_none() {
+                return Err(invalid(format!("unexpected bundle entry: {path}")));
+            }
+        }
+    }
+    if let Some(path) = remaining.values().next() {
+        return Err(invalid(format!("missing bundle file: {path}")));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct Row {
+    path: String,
+    size: u64,
+    date: u64,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    package_version: String,
+    dependencies: Vec<Dependency>,
+    package_order_hint: String,
+    minimum_game_version: Option<String>,
+    total_package_size: String,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
+    name: String,
+    package_version: String,
+}
+
+fn verify_manifest(
+    output: &Dir,
+    mut dependencies: BTreeMap<String, String>,
+    minimum: Option<String>,
+    total: u64,
+) -> io::Result<()> {
+    let limit = metadata_byte_limit(
+        dependencies
+            .iter()
+            .flat_map(|(id, version)| [id.as_str(), version.as_str()])
+            .chain(minimum.as_deref()),
+    );
+    let manifest: Manifest = bounded_json(output, "manifest.json", limit, |r| {
+        serde_json::from_reader(r)
+    })?;
+    if manifest.package_version != OVERLAY_PACKAGE_VERSION {
+        return Err(invalid("manifest.json: incorrect package_version"));
+    }
+    for dep in manifest.dependencies {
+        if dependencies.remove(&dep.name) != Some(dep.package_version) {
+            return Err(invalid(format!(
+                "manifest.json: incorrect or duplicate dependency {}",
+                dep.name
+            )));
+        }
+    }
+    if let Some(id) = dependencies.keys().next() {
+        return Err(invalid(format!("manifest.json: missing dependency {id}")));
+    }
+    if manifest.package_order_hint != "CUSTOM_SIMOBJECTS_PATCH" {
+        return Err(invalid("manifest.json: incorrect package_order_hint"));
+    }
+    if manifest.minimum_game_version != minimum {
+        return Err(invalid("manifest.json: incorrect minimum_game_version"));
+    }
+    if manifest.total_package_size != total.to_string() {
+        return Err(invalid("manifest.json: incorrect total_package_size"));
+    }
+    Ok(())
+}
+
+// Stream the content array against the approved paths; an excess row is
+// rejected before even deserializing its path.
+struct LayoutRows<F> {
+    remaining: usize,
+    check: F,
+    row_error: Option<io::Error>,
+}
+
+impl<'de, F: FnMut(&Row) -> io::Result<()>> Visitor<'de> for &mut LayoutRows<F> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a layout with a content array")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut found = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "content" {
+                if found {
+                    return Err(A::Error::duplicate_field("content"));
+                }
+                found = true;
+                map.next_value_seed(&mut *self)?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        if !found {
+            return Err(A::Error::missing_field("content"));
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while let Some(row) = seq.next_element_seed(NextRow(self.remaining))? {
+            if let Err(e) = (self.check)(&row) {
+                self.row_error = Some(io::Error::new(e.kind(), format!("{}: {e}", row.path)));
+                return Err(A::Error::custom("layout row check failed"));
+            }
+            self.remaining -= 1;
+        }
+        Ok(())
+    }
+}
+
+impl<'de, F: FnMut(&Row) -> io::Result<()>> DeserializeSeed<'de> for &mut LayoutRows<F> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_seq(self)
+    }
+}
+
+struct NextRow(usize);
+
+impl<'de> DeserializeSeed<'de> for NextRow {
+    type Value = Row;
+    fn deserialize<D: Deserializer<'de>>(self, de: D) -> Result<Row, D::Error> {
+        if self.0 == 0 {
+            return Err(D::Error::custom(
+                "excess layout rows: unexpected or duplicate path",
+            ));
+        }
+        Row::deserialize(de)
+    }
+}
+
+fn check_layout_rows(
+    output: &Dir,
+    limit: u64,
+    remaining: usize,
+    check: impl FnMut(&Row) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut rows = LayoutRows {
+        remaining,
+        check,
+        row_error: None,
+    };
+    let parsed = bounded_json(output, "layout.json", limit, |reader| {
+        let mut de = serde_json::Deserializer::from_reader(reader);
+        (&mut de).deserialize_map(&mut rows)?;
+        de.end()
+    });
+    parsed.map_err(|e| rows.row_error.unwrap_or(e))
+}
+
+// None denotes a texture; sidecars carry their source size and digest.
+fn verify_layout(
+    output: &Dir,
+    mut files: BTreeMap<&str, Option<(u64, &str)>>,
+    report: &mut BuildReport,
+) -> io::Result<u64> {
+    let limit = metadata_byte_limit(files.keys().copied());
+    let remaining = files.len();
+    let mut total = 0u64;
+    check_layout_rows(output, limit, remaining, |row| {
+        let path = row.path.as_str();
+        let (path, sidecar) = files
+            .remove_entry(path)
+            .ok_or_else(|| invalid("layout.json: unexpected or duplicate path"))?;
+        let meta = output.metadata(path)?;
+        if row.size != meta.len() {
+            return Err(invalid("layout.json: size differs"));
+        }
+        if let Some((size, expected)) = sidecar {
+            let mut reader = output.open(path)?.take(size.saturating_add(1));
+            let mut hash = Sha256::new();
+            if size != meta.len()
+                || io::copy(&mut reader, &mut hash)? != size
+                || format!("{:x}", hash.finalize()) != expected
+            {
+                return Err(invalid("sidecar differs from source"));
+            }
+        } else {
+            report.written_textures += 1;
+            report.written_texture_bytes = report
+                .written_texture_bytes
+                .checked_add(meta.len())
+                .ok_or_else(|| invalid("layout.json: texture size overflow"))?;
+        }
+        if row.date != filetime(&meta)? {
+            return Err(invalid("layout.json: date differs"));
+        }
+        total = total
+            .checked_add(meta.len())
+            .ok_or_else(|| invalid("layout.json: package size overflow"))?;
+        Ok(())
+    })?;
+    if let Some(path) = files.keys().next() {
+        return Err(invalid(format!("layout.json: missing {path}")));
+    }
+    Ok(total)
+}
+
+fn verify_bundle<T>(
+    sources: &[PathBuf],
+    plan: &Plan,
+    inventory: &Inventory,
+    bundle: &Dir,
+    staged_output: Option<&Dir>,
+    verify_payloads: impl FnOnce(&Dir) -> io::Result<T>,
+) -> io::Result<(BuildReport, T)> {
+    let name = package_name(plan)?;
+    let mut tree = BTreeSet::from([
+        "plan.json".into(),
+        "README.txt".into(),
+        format!("{name}/layout.json"),
+        format!("{name}/manifest.json"),
+    ]);
+    if staged_output.is_none() {
+        tree.insert("build-report.json".into());
+    }
+    let mut files = BTreeMap::new();
+    let mut dependencies = BTreeMap::new();
+    let mut minimum = None;
+    let mut ids = BTreeSet::new();
+    for root in sources {
+        let absolute = std::path::absolute(root)?;
+        let id = absolute
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| invalid("invalid package ID"))?;
+        let rows = plan
+            .packages
+            .get(id)
+            .ok_or_else(|| invalid(format!("missing plan for {id}")))?;
+        let package = inventory
+            .packages
+            .get(id)
+            .ok_or_else(|| invalid(format!("missing inventory for {id}")))?;
+        if !ids.insert(id.to_owned()) {
+            return Err(invalid(format!("duplicate package ID: {id}")));
+        }
+        let previous = files.len();
+        for (path, row) in rows {
+            match row.action {
+                TextureAction::Blocked => return Err(invalid(format!("blocked: {id}/{path}"))),
+                TextureAction::RetainMipTail { .. } => (),
+                _ => continue,
+            }
+            let source = package
+                .files
+                .get(path)
+                .ok_or_else(|| invalid(format!("missing inventory for {id}/{path}")))?;
+            let mut add = |path, hash| {
+                validate_virtual_path(path).map_err(local)?;
+                if files.insert(path, hash).is_some() {
+                    return Err(invalid(format!("multiple outputs at {path}")));
+                }
+                tree.insert(format!("{name}/{path}"));
+                Ok(())
+            };
+            add(path, None)?;
+            if let Some(path) = &source.sidecar {
+                let file = package
+                    .files
+                    .get(path)
+                    .ok_or_else(|| invalid(format!("missing inventory for {id}/{path}")))?;
+                add(path, Some((file.size, file.sha256.as_str())))?;
+            }
+        }
+        if files.len() != previous {
+            dependencies.insert(id.to_owned(), package.package_version.clone());
+            let manifest = package
+                .files
+                .get("manifest.json")
+                .ok_or_else(|| invalid(format!("{id}: missing manifest inventory")))?;
+            minimum = minimum.max(game_version(root, manifest)?);
+        }
+    }
+    if files.is_empty() || ids.len() != inventory.packages.len() || ids.len() != plan.packages.len()
+    {
+        return Err(invalid(
+            "empty overlay or selected package set differs from approved snapshot",
+        ));
+    }
+    check_tree(bundle, tree)?;
+    let saved: Plan = bounded_json(bundle, "plan.json", plan_byte_limit(plan)?, |r| {
+        serde_json::from_reader(r)
+    })?;
+    if saved != *plan {
+        return Err(invalid("plan.json differs from approved plan"));
+    }
+    let output = match staged_output {
+        Some(held) => held.try_clone()?,
+        None => bundle.open_dir(&name)?,
+    };
+    let guard = verify_payloads(&output)?;
+    let mut report = BuildReport {
+        schema_version: SCHEMA_VERSION,
+        source_fingerprint: plan.source_fingerprint.clone(),
+        written_textures: 0,
+        written_texture_bytes: 0,
+        validation: Validation::default(),
+    };
+    let total = verify_layout(&output, files, &mut report)?;
+    verify_manifest(
+        &output,
+        dependencies,
+        minimum.map(|(_, version)| version),
+        total,
+    )?;
+    report.validation.structural = ValidationStatus::Passed;
+    Ok((report, guard))
+}
+
+fn compare(
+    output: &Dir,
+    path: &str,
+    source: &File,
+    inventoried: Option<&crate::models::Texture>,
+    first: u32,
+    target: Dimensions,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    let compare = || {
+        let mut src = Ktx2::read(source)?;
+        if let Some(expected) = inventoried {
+            let actual = src.texture();
+            if actual.vk_format != expected.vk_format {
+                return Err(invalid("source vkFormat differs from inventory"));
+            }
+            if actual.dimensions != expected.dimensions {
+                return Err(invalid("source dimensions differ from inventory"));
+            }
+            if actual.mip_count != expected.mip_count {
+                return Err(invalid("source mip count differs from inventory"));
+            }
+        }
+        let mut dst = Ktx2::read(output.open(path)?)?;
+        src.verify_tail(&mut dst, first, target, check)
+    };
+    compare().map_err(|e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}")))
+}
+
+fn verify_guarded(
+    sources: &[PathBuf],
+    plan: &Plan,
+    output: &Dir,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<GuardedScan> {
+    // Compare using the very source handle being hashed and guarded through publication.
+    let mut detail = None;
+    let scan = inventory::scan_guarded(
+        sources,
+        |path, _| check().map_err(|_| InventoryError::at("verification cancelled", path)),
+        |id, path, _, input| {
+            if let Some(row) = plan.packages.get(id).and_then(|rows| rows.get(path))
+                && let TextureAction::RetainMipTail {
+                    first_level,
+                    target,
+                } = row.action
+                && let Err(e) = compare(output, path, input, None, first_level, target, check)
+            {
+                detail = Some(e);
+                return Err(InventoryError::at("retained mip verification failed", path));
+            }
+            Ok(())
+        },
+    )
+    .map_err(|e| detail.unwrap_or_else(|| local(e)))?;
+    if scan.fingerprint != plan.source_fingerprint {
+        return Err(invalid("source fingerprint differs from approved snapshot"));
+    }
+    Ok(scan)
+}
+
+pub(crate) fn verify_stage(
+    sources: &[PathBuf],
+    plan: &Plan,
+    inventory: &Inventory,
+    bundle: &Dir,
+    output: &Dir,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<(BuildReport, GuardedScan)> {
+    check()?;
+    let (mut report, scan) =
+        verify_bundle(sources, plan, inventory, bundle, Some(output), |output| {
+            verify_guarded(sources, plan, output, &check)
+        })?;
+    report.validation.full_source_hashes = ValidationStatus::Passed;
+    Ok((report, scan))
+}
+
+/// Verify an existing bundle without writing to it. Supply the original inventory
+/// and approved plan. Full verification additionally rehashes every inventoried input.
+pub fn verify_completed(
+    sources: &[PathBuf],
+    approved: &Plan,
+    inventory: &Inventory,
+    bundle: &Path,
+    full_source_hashes: bool,
+) -> io::Result<BuildReport> {
+    inventory::validate_roots(sources, &[bundle.to_owned()]).map_err(local)?;
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &inventory.packages)?;
+    if inventory.source_fingerprint != approved.source_fingerprint
+        || format!("{:x}", hash.finalize()) != approved.source_fingerprint
+    {
+        return Err(invalid("inventory differs from approved snapshot"));
+    }
+    let mut replacements = Vec::new();
+    for (id, rows) in &approved.packages {
+        for (path, row) in rows {
+            if matches!(row.action, TextureAction::RetainMipTail { .. }) {
+                replacements.push((id.as_str(), path.as_str()));
+            }
+        }
+    }
+    inventory::validate_overlay_mapping(inventory, &replacements).map_err(local)?;
+    let bundle = Dir::open_ambient_dir(bundle, ambient_authority())?;
+    let (mut report, scan) =
+        verify_bundle(sources, approved, inventory, &bundle, None, |output| {
+            if full_source_hashes {
+                return verify_guarded(sources, approved, output, &|| Ok(())).map(Some);
+            }
+            for root in sources {
+                let absolute = std::path::absolute(root)?;
+                let id = absolute
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| invalid("invalid package ID"))?;
+                let rows = approved
+                    .packages
+                    .get(id)
+                    .ok_or_else(|| invalid(format!("missing plan for {id}")))?;
+                for (path, row) in rows {
+                    if let TextureAction::RetainMipTail {
+                        first_level,
+                        target,
+                    } = row.action
+                    {
+                        let expected = inventory
+                            .packages
+                            .get(id)
+                            .and_then(|package| package.textures.get(path))
+                            .ok_or_else(|| {
+                                invalid(format!("missing texture inventory for {id}/{path}"))
+                            })?;
+                        let src = open_source_file(root, path).map_err(local)?;
+                        compare(
+                            output,
+                            path,
+                            &src,
+                            Some(expected),
+                            first_level,
+                            target,
+                            &|| Ok(()),
+                        )?;
+                    }
+                }
+            }
+            Ok(None)
+        })?;
+    if let Some(scan) = scan {
+        scan.check_stamps(|| false).map_err(local)?;
+        report.validation.full_source_hashes = ValidationStatus::Passed;
+    }
+    let saved: BuildReport = bounded_json(&bundle, "build-report.json", FIXED_JSON_BYTES, |r| {
+        serde_json::from_reader(r)
+    })?;
+    if saved.source_fingerprint != report.source_fingerprint
+        || saved.written_textures != report.written_textures
+        || saved.written_texture_bytes != report.written_texture_bytes
+        || saved.validation.native_converter != ValidationStatus::NotRun
+        || saved.validation.simulator != ValidationStatus::NotRun
+    {
+        return Err(invalid(
+            "build-report.json differs from verified mip-only output",
+        ));
+    }
+    Ok(report)
+}
