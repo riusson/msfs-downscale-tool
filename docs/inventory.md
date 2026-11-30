@@ -26,6 +26,8 @@ Each package's rows are ordered by layout path. `keep` leaves the base texture i
 
 For KTX2, a missing index or an out-of-bounds section or mip blocks the build even when the declared texture format is unsupported. Key/value metadata above the reader's 16 MiB limit is an exclusion when its declared range fits; the reader does not allocate or inspect the oversized section.
 
+The `aggressive-v2` rule blocks a trim to one level if the companion's `Flags` includes `FL_BITMAP_MIPMAP`, its flags cannot be read (including a sidecar over 1 MiB), or the KTX2 contains opaque `ASOBO_flags`. No flags are rewritten. Retaining two or more levels does not change this mipmap policy.
+
 When available, the three estimates count compressed mip payload bytes: all source levels, the levels remaining in the effective texture, and the levels the overlay would supply. A kept texture has the same source and result payload and zero overlay payload. These numbers exclude container metadata, padding and sidecars; they do not measure resident VRAM.
 
 ## Staged build

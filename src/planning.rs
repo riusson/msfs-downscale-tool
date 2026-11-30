@@ -4,9 +4,42 @@ use crate::inventory::{self, InventoryError};
 use crate::models::{
     Decision, FileKind, Inventory, Mode, PayloadEstimate, Plan, SCHEMA_VERSION, TextureAction,
 };
-use std::{collections::BTreeMap, fmt, fs::File, io, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    fs::File,
+    io::{self, Read, Seek},
+    path::PathBuf,
+};
 
-pub const RULE_REVISION: &str = "aggressive-v1";
+pub const RULE_REVISION: &str = "aggressive-v2";
+
+fn single_level_sidecar_blocker(mut file: &File) -> io::Result<Option<&'static str>> {
+    const LIMIT: u64 = 1024 * 1024;
+    if file.metadata()?.len() > LIMIT {
+        return Ok(Some(
+            "cannot check single-level mip policy: sidecar exceeds 1 MiB",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.rewind()?;
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    #[derive(serde::Deserialize)]
+    struct Sidecar {
+        #[serde(rename = "Flags", default)]
+        flags: Vec<String>,
+    }
+    let reason = match serde_json::from_slice::<Sidecar>(bytes) {
+        Ok(sidecar) if bytes.trim_ascii_start().starts_with(b"{") => sidecar
+            .flags
+            .iter()
+            .any(|f| f == "FL_BITMAP_MIPMAP")
+            .then_some("sidecar FL_BITMAP_MIPMAP requires multiple mip levels"),
+        _ => Some("cannot check single-level mip policy: invalid sidecar flags"),
+    };
+    Ok(reason)
+}
 
 #[derive(Debug)]
 pub enum PlanError {
@@ -70,6 +103,12 @@ fn inspect(file: &File, cap: u32) -> io::Result<Decision> {
                 first_level,
                 target,
             } => {
+                if texture.texture().mip_count - first_level == 1 && texture.has_asobo_flags() {
+                    return Ok(decision(
+                        TextureAction::Blocked,
+                        "cannot establish single-level mip policy for embedded ASOBO_flags",
+                    ));
+                }
                 let mut retained = 0;
                 for level in first_level..texture.texture().mip_count {
                     retained += texture.payload_length(level)?;
@@ -119,7 +158,19 @@ pub(crate) fn aggressive_snapshot(
         ));
     }
     let mut packages = BTreeMap::<String, BTreeMap<String, Decision>>::new();
-    let inventory = inventory::scan_with_inspection(sources, on_chunk, |id, path, file| {
+    let mut sidecar_blockers = BTreeMap::<String, BTreeMap<String, &'static str>>::new();
+    let inventory = inventory::scan_with_inspection(sources, on_chunk, |id, path, kind, file| {
+        if kind == FileKind::Sidecar {
+            if let Some(reason) = single_level_sidecar_blocker(file)
+                .map_err(|_| InventoryError::at("cannot inspect sidecar for planning", path))?
+            {
+                sidecar_blockers
+                    .entry(id.into())
+                    .or_default()
+                    .insert(path.into(), reason);
+            }
+            return Ok(());
+        }
         let row = inspect(file, max_dimension)
             .map_err(|_| InventoryError::at("cannot inspect KTX2 for planning", path))?;
         packages
@@ -140,10 +191,16 @@ pub(crate) fn aggressive_snapshot(
                         "DDS source textures are unsupported",
                     ),
                 );
-            } else if matches!(
-                rows.get(path).map(|row| &row.action),
-                Some(TextureAction::RetainMipTail { .. })
-            ) {
+            } else if let Some(row) = rows.get_mut(path)
+                && let TextureAction::RetainMipTail { first_level, .. } = row.action
+            {
+                if package.textures[path].mip_count - first_level == 1
+                    && let Some(sidecar) = &file.sidecar
+                    && let Some(reason) = sidecar_blockers.get(id).and_then(|b| b.get(sidecar))
+                {
+                    *row = decision(TextureAction::Blocked, format!("{sidecar}: {reason}"));
+                    continue;
+                }
                 replacements.push((id.as_str(), path.as_str()));
             }
         }

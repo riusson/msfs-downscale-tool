@@ -416,7 +416,7 @@ fn verify_staged(
 ) -> io::Result<inventory::GuardedScan> {
     // Compare the actual staged bytes to the mip tail regenerated from the
     // handle being fingerprinted. A transient source swap cannot mix versions.
-    let snapshot = inventory::scan_guarded(sources, on_chunk, |id, path, input| {
+    let snapshot = inventory::scan_guarded(sources, on_chunk, |id, path, _, input| {
         let Some(row) = fresh.packages.get(id).and_then(|p| p.get(path)) else {
             return Ok(());
         };

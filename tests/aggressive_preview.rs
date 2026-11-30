@@ -46,7 +46,7 @@ fn uncatalogued_package_applies_2k_cap_to_unknown_and_cockpit_textures() {
     assert_eq!(plan.schema_version, SchemaVersion::V1);
     assert_eq!(plan.mode, Mode::Aggressive);
     assert_eq!(plan.max_dimension, 2048);
-    assert_eq!(plan.rule_revision, "aggressive-v1");
+    assert_eq!(plan.rule_revision, "aggressive-v2");
     let rows = &plan.packages["unlisted-aircraft"];
     assert_eq!(rows.len(), 4);
     assert_eq!(rows["textures/000.ktx2"].action, retain(1, 2048, 2048));
@@ -63,6 +63,57 @@ fn uncatalogued_package_applies_2k_cap_to_unknown_and_cockpit_textures() {
     assert_eq!(
         serde_json::from_slice::<Plan>(&serde_json::to_vec(&plan).unwrap()).unwrap(),
         plan
+    );
+}
+
+#[test]
+fn last_retained_level_must_agree_with_preserved_metadata() {
+    use msfs_downscale::build::build_aggressive;
+    let f = Installation::new();
+    let flagged = b"\xef\xbb\xbf{\"Flags\":[\"FL_BITMAP_MIPMAP\"]}";
+    let embedded = b"\x0d\0\0\0ASOBO_flags\0\x01\0\0\0";
+    let two = ktx2::texture(133, 1024, 4, 2, &[]);
+    let blocked = [f.package(
+        "blocked",
+        &[
+            ("t.ktx2", &two),
+            ("T.KTX2.JSON", flagged),
+            ("opaque.ktx2", &ktx2::texture(133, 1024, 4, 2, embedded)),
+            ("bad.ktx2", &two),
+            ("bad.ktx2.json", br#"{"Flags":false}"#),
+        ],
+    )];
+    let plan = plan_aggressive(&blocked, 512).unwrap();
+    let dest = f.0.join("bundle");
+    let work = f.0.join("work");
+    for (path, reason) in [
+        ("t.ktx2", "FL_BITMAP_MIPMAP"),
+        ("opaque.ktx2", "ASOBO_flags"),
+        ("bad.ktx2", "invalid sidecar"),
+    ] {
+        let row = &plan.packages["blocked"][path];
+        assert_eq!(row.action, TextureAction::Blocked);
+        assert!(row.reason.contains(reason));
+        assert!(row.payload_estimate.is_none());
+    }
+    assert!(build_aggressive(&blocked, &plan, &dest, &work, || false).is_err());
+    assert!(!dest.exists() && !work.exists());
+
+    let ok = [f.package(
+        "compatible",
+        &[
+            ("one.ktx2", &two),
+            ("one.ktx2.json", br#"{"Flags":["FL_BITMAP_COMPRESSION"]}"#),
+            ("chain.ktx2", &ktx2::texture(133, 1024, 4, 3, embedded)),
+            ("chain.ktx2.json", flagged),
+        ],
+    )];
+    let plan = plan_aggressive(&ok, 512).unwrap();
+    assert_eq!(
+        build_aggressive(&ok, &plan, &dest, &work, || false)
+            .unwrap()
+            .written_textures,
+        2
     );
 }
 

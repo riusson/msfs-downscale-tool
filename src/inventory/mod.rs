@@ -236,7 +236,7 @@ fn read_observed(
     if size != before.signature.size {
         return Err(changed(path));
     }
-    if kind == FileKind::Ktx2 {
+    if matches!(kind, FileKind::Ktx2 | FileKind::Sidecar) {
         inspect(file)?;
     }
     check()?;
@@ -356,7 +356,7 @@ impl Package {
     fn hash_entries(
         &mut self,
         on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
-        mut inspect: impl FnMut(&str, &File) -> Result<()>,
+        mut inspect: impl FnMut(&str, FileKind, &File) -> Result<()>,
     ) -> Result<()> {
         for (path, stamp) in &self.stamps {
             if self.inventory.files.contains_key(path) {
@@ -365,7 +365,7 @@ impl Package {
             let kind = kind(path);
             let (mut record, bytes) =
                 read_observed(&self.root, path, stamp, kind, on_chunk, |file| {
-                    inspect(path, file)
+                    inspect(path, kind, file)
                 })?;
             if matches!(kind, FileKind::Ktx2 | FileKind::Dds) {
                 let companion = format!("{path}.json");
@@ -428,16 +428,16 @@ fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Invent
             on_chunk(path, n);
             Ok(())
         },
-        |_, _, _| Ok(()),
+        |_, _, _, _| Ok(()),
     )
 }
 
-/// Inspect hashed KTX2 handles before their final signature check. Discard
+/// Inspect hashed KTX2 and sidecar handles before their final signature check. Discard
 /// observations unless the complete inventory passes its final stamp checks.
 pub(crate) fn scan_with_inspection(
     sources: &[PathBuf],
     on_chunk: impl FnMut(&str, usize) -> Result<()>,
-    inspect: impl FnMut(&str, &str, &File) -> Result<()>,
+    inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
 ) -> Result<Inventory> {
     let scan = scan_guarded(sources, on_chunk, inspect)?;
     scan.check_stamps()?;
@@ -470,7 +470,7 @@ impl GuardedScan {
 pub(crate) fn scan_guarded(
     sources: &[PathBuf],
     mut on_chunk: impl FnMut(&str, usize) -> Result<()>,
-    mut inspect: impl FnMut(&str, &str, &File) -> Result<()>,
+    mut inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
 ) -> Result<GuardedScan> {
     let roots = paths::checked_sources(sources, &[])?;
     let mut identifiers = BTreeSet::new();
@@ -489,7 +489,9 @@ pub(crate) fn scan_guarded(
     }
     for (id, _, package) in &mut selected {
         package
-            .hash_entries(&mut on_chunk, |path, file| inspect(id, path, file))
+            .hash_entries(&mut on_chunk, |path, kind, file| {
+                inspect(id, path, kind, file)
+            })
             .map_err(|e| e.in_package(id))?;
     }
     let packages: BTreeMap<_, _> = selected

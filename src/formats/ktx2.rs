@@ -187,8 +187,9 @@ fn validate_dfd(dfd: &[u8], format: &Format) -> io::Result<()> {
     Ok(())
 }
 
-fn validate_kvd(mut kvd: &[u8]) -> io::Result<()> {
+fn validate_kvd(mut kvd: &[u8]) -> io::Result<bool> {
     let mut previous = "";
+    let mut has_asobo_flags = false;
     while !kvd.is_empty() {
         let (length, rest) = kvd
             .split_at_checked(4)
@@ -212,6 +213,7 @@ fn validate_kvd(mut kvd: &[u8]) -> io::Result<()> {
             return Err(invalid("invalid 2D KTXorientation value"));
         }
         previous = key;
+        has_asobo_flags |= key == "ASOBO_flags";
         let (padding, rest) = rest
             .split_at_checked(length.wrapping_neg() % 4)
             .ok_or_else(|| invalid("truncated KVD padding"))?;
@@ -220,7 +222,7 @@ fn validate_kvd(mut kvd: &[u8]) -> io::Result<()> {
         }
         kvd = rest;
     }
-    Ok(())
+    Ok(has_asobo_flags)
 }
 
 struct Level {
@@ -286,6 +288,7 @@ pub struct Ktx2<R> {
     levels: Vec<Level>,
     dfd: Vec<u8>,
     kvd: Vec<u8>,
+    has_asobo_flags: bool,
 }
 
 impl<R: Read + Seek> Ktx2<R> {
@@ -432,7 +435,7 @@ impl<R: Read + Seek> Ktx2<R> {
         }
         let mut kvd = vec![0; kvd_length as usize];
         source.read_exact(&mut kvd)?;
-        validate_kvd(&kvd).map_err(malformed_io)?;
+        let has_asobo_flags = validate_kvd(&kvd).map_err(malformed_io)?;
         let mut padding = [0; 15];
         source.read_exact(&mut padding[..(first_payload - metadata_end) as usize])?;
         if padding != [0; 15] {
@@ -446,6 +449,7 @@ impl<R: Read + Seek> Ktx2<R> {
             levels,
             dfd,
             kvd,
+            has_asobo_flags,
         })
     }
 
@@ -461,6 +465,10 @@ impl<R: Read + Seek> Ktx2<R> {
 
     pub fn texture(&self) -> &Texture {
         &self.texture
+    }
+
+    pub(crate) fn has_asobo_flags(&self) -> bool {
+        self.has_asobo_flags
     }
 
     /// Stored compressed payload byte length at zero-based `level`.
