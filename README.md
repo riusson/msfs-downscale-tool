@@ -29,7 +29,7 @@ Smaller files and estimated texture payload reductions are **not measured reside
 
 ## Status
 
-The Rust library can [inventory selected local package layouts](docs/inventory.md). The CLI still prints only help and version information; overlay building is not implemented. The scripts in [reference/](reference/README.md) remain experimental; there is no supported release yet.
+The Rust library can [inventory selected local package layouts and preview an Aggressive mip-only plan](docs/inventory.md#aggressive-preview). The CLI still prints only help and version information; overlay building is not implemented. The scripts in [reference/](reference/README.md) remain experimental; there is no supported release yet.
 
 The [first milestone](docs/roadmap.md) is an Aggressive 2K A350 overlay built from existing mip levels. It is complete when MSFS loads a replacement texture and disabling the overlay restores the original.
 

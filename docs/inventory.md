@@ -18,6 +18,16 @@ Call `inventory::revalidate_sources(&sources, &plan.source_fingerprint, limit)` 
 
 Inventories are private local data. `InventoryError` display/debug text omits names, paths, raw I/O errors and metadata. Its `local_package` and `local_path` fields are for a local detailed error display only. The library does not write reports, log, or upload files.
 
+## Aggressive preview
+
+`planning::plan_aggressive(&sources, 2048)` returns a V1 `Plan` for a positive maximum dimension. It hashes the selected packages and inspects each KTX2 on the same guarded input, even if the raw header suggests the texture fits. An invalid request, scan failure, source change detected during the scan, or read error yields no plan.
+
+Each package's rows are ordered by layout path. `keep` leaves the base texture in place; `retain_mip_tail` starts at the largest stored level that fits both axes. `unsupported` reports an exclusion (including DDS). Any `blocked` row prevents a mip-only build: its reason identifies malformed KTX2 data, a missing fitting mip that requires re-encoding, or an ambiguous texture or sidecar destination. Other rows remain visible.
+
+For KTX2, a missing index or an out-of-bounds section or mip blocks the build even when the declared texture format is unsupported. Key/value metadata above the reader's 16 MiB limit is an exclusion when its declared range fits; the reader does not allocate or inspect the oversized section.
+
+When available, the three estimates count compressed mip payload bytes: all source levels, the levels remaining in the effective texture, and the levels the overlay would supply. A kept texture has the same source and result payload and zero overlay payload. These numbers exclude container metadata, padding and sidecars; they do not measure resident VRAM.
+
 ## Native Windows validation
 
 The Windows test suite uses synthetic junction aliases, present and missing roots, incompatible writers and a same-size in-place edit with its original modification time restored. To exercise additional host capabilities:

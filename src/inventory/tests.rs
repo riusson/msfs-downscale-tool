@@ -1,67 +1,9 @@
 use super::*;
 use serde_json::json;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-struct Fixture(PathBuf);
-
-impl Fixture {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "msfs-synthetic-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("cannot create synthetic fixture: {e}"),
-            }
-        }
-    }
-
-    fn package(&self, name: &str, entries: &[(&str, &[u8])]) -> PathBuf {
-        let root = self.0.join(name);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join("manifest.json"),
-            b"\xef\xbb\xbf{\"package_version\":\"9.1\",\"title\":\"not the package ID\"}",
-        )
-        .unwrap();
-        for (path, bytes) in entries {
-            let file = root.join(path);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, bytes).unwrap();
-        }
-        layout(
-            &root,
-            &entries
-                .iter()
-                .map(|(p, b)| (*p, b.len() as u64))
-                .collect::<Vec<_>>(),
-        );
-        root
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-fn layout(root: &Path, entries: &[(&str, u64)]) {
-    let content: Vec<_> = entries
-        .iter()
-        .map(|(path, size)| json!({"path": path, "size": size}))
-        .collect();
-    fs::write(
-        root.join("layout.json"),
-        json!({"content":content}).to_string(),
-    )
-    .unwrap();
-}
+#[path = "../../tests/support/package.rs"]
+mod package;
+use package::{Fixture, layout};
 
 // Deliberately no level index/payload: these are raw header observations only.
 fn header() -> [u8; 80] {
