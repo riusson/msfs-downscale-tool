@@ -1,8 +1,25 @@
 # Development and validation
 
+## Rust bootstrap (Linux and Windows)
+
+Use stable Rust (2024 edition) with Cargo, rustfmt and Clippy. With rustup, select `rustup default stable` and run `rustup component add rustfmt clippy`. Linux needs a C linker (for example GCC); the Windows MSVC toolchain needs Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
+
+From the repository root, run the same commands in a Linux terminal or Windows PowerShell:
+
+```sh
+cargo build --locked
+cargo run --locked -- --help
+cargo run --locked -- --version
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets
+cargo test --locked --workspace
+```
+
+The CLI runs without MSFS, a converter or package inputs. The first build needs access to the crates in `Cargo.lock` unless they are already cached. Tests use synthetic data.
+
 ## Linux agents
 
-No paid aircraft, MSFS installation, Windows converter, Wine or proprietary fixtures are required for normal development. Bootstrap must provide a Cargo project and document its Rust toolchain and Cargo build, test and lint commands. Generate fixtures in temporary directories from format specifications; never extract a real texture to make a fixture.
+No paid aircraft, MSFS installation, Windows converter, Wine or proprietary fixtures are required for normal development. Generate filesystem fixtures in temporary directories from format specifications; never extract a real texture to make a fixture.
 
 Unit tests cover pure models, parsing/writing, planning, adapters against fabricated package layouts, package validation and job state. Use a fake converter for timeout/failure/cancellation paths and an injectable platform boundary for Windows discovery/process logic.
 

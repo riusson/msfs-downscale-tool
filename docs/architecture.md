@@ -8,7 +8,7 @@ The plan is immutable, serializable and deterministic for a source fingerprint, 
 
 ## Proposed Rust module boundaries
 
-- `core::models`: versioned inventory, plan, progress, report and capability models.
+- `msfs_downscale::models` (`src/models.rs`): shared inventory, plan, progress and build report. The CLI is a binary in the same Cargo package. Capability queries will arrive with the converter.
 - `core::paths`: safe roots, virtual paths and collision detection.
 - `formats::ktx2`: strict bounded KTX2 parsing/writing and exact mip retention.
 - `formats::dds`: narrowly scoped DDS bridge for supported BC payloads. Converter use of DDS does not imply support for building overlays from DDS sources.
@@ -21,7 +21,7 @@ The plan is immutable, serializable and deterministic for a source fingerprint, 
 - gui/: Windows UI with worker execution, progress and cancellation.
 - tests/: programmatically generated fixtures only.
 
-Bootstrap should finalize names and typed interfaces before dependent agents implement components. Prefer a small standard-library core; justify additional runtime dependencies.
+Inventory and plan documents use the required JSON field `"schema_version": "V1"`. Both identify the same source snapshot by fingerprint. Packages are keyed by identifier and their entries by package-relative virtual path; ordered maps serialize these keys deterministically. A decision records a reason and either keeps the source, retains a mip tail starting at a specified level, or blocks the build. These records do not authorize filesystem access: inventory and build code must validate paths before using them. Serde supplies the shared serialization contract; `serde_json` is used by tests to check its wire format.
 
 ## Container scope
 
