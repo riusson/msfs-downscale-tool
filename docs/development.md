@@ -83,6 +83,8 @@ A packaged Windows smoke test must launch in a clean environment without a devel
 
 ## Manual simulator checks
 
+For the first milestone, use the [A350 Aggressive 2K load and rollback run sheet](a350-validation.md).
+
 On the owner's Windows machine, use a livery shipped with the aircraft to check effective VFS paths, aircraft/engine/wing variants, standard/HD cabins, text readability, glass, lighting, normals, markings, distant mips, package loading and rollback. Third-party livery compatibility checks belong to the later livery milestone.
 
 For memory comparisons, match simulator version, aircraft version, graphics texture setting, resolution, location, camera, weather/time, traffic, livery, cabin and aircraft state. Include the simulator's native texture quality options as controls. Warm loading, repeat measurements and report variability. Capture process/scene GPU memory rather than interpreting disk savings as VRAM savings.
