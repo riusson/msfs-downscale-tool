@@ -1,16 +1,16 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use msfs_downscale::build::{build_with_texconv, plan_id, preflight_build};
-use msfs_downscale::inventory::{discover_packages, validate_roots};
-use msfs_downscale::models::{BuildReport, Inventory, Plan, TextureAction};
-use msfs_downscale::planning::{PlanError, preview_aggressive};
-use msfs_downscale::validation::verify_completed_with_cancel;
+use msfs_downscale::models::{BuildReport, TextureAction};
+use msfs_downscale::workflow::{CAPS, Preview, Selection};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
-#[command(version, about = "Build inactive Aggressive 2K overlays")]
+#[command(
+    version,
+    about = "Build inactive aircraft texture overlays with a resolution cap"
+)]
 #[cfg_attr(all(windows, feature = "bundled-texconv"), command(after_long_help = concat!("Bundled Microsoft DirectXTex (may2026):\n", include_str!("../target/directxtex-may2026/LICENSE"))))]
 struct Cli {
     #[command(subcommand)]
@@ -28,7 +28,7 @@ enum Command {
         /// Plan ID printed by preview.
         #[arg(long)]
         expect_plan: String,
-        /// Override the packaged Windows x64 texconv.exe (resize rows only).
+        /// Override the packaged Windows x64 converter (resize rows only).
         #[arg(long)]
         texconv: Option<PathBuf>,
     },
@@ -41,9 +41,19 @@ struct PackagePaths {
     /// Aircraft package folder. Selecting the Fenix A320 also selects its installed family.
     #[arg(long)]
     source: PathBuf,
-    /// Bundle directory outside the source (must be new for preview/build).
+    /// Output package directory outside the source (must be new for preview/build).
     #[arg(long)]
     output: PathBuf,
+    /// Resolution cap in pixels: 512, 1024, 2048 or 4096.
+    #[arg(long, default_value = "2048", value_parser = parse_cap)]
+    cap: u32,
+}
+
+fn parse_cap(value: &str) -> Result<u32, String> {
+    match value.parse::<u32>() {
+        Ok(cap) if CAPS.contains(&cap) => Ok(cap),
+        _ => Err("expected 512, 1024, 2048 or 4096 pixels".into()),
+    }
 }
 
 #[derive(Args)]
@@ -58,8 +68,12 @@ struct BuildPaths {
 struct Failure(u8, String);
 
 impl PackagePaths {
-    fn sources(&self) -> Result<Vec<PathBuf>, Failure> {
-        discover_packages(&self.source).map_err(|e| Failure(3, e.local_detail()))
+    fn selection(&self) -> Selection {
+        Selection {
+            source: self.source.clone(),
+            output: self.output.clone(),
+            cap: self.cap,
+        }
     }
 }
 
@@ -75,25 +89,12 @@ fn cancelled() -> bool {
     CANCELLED.load(Ordering::Relaxed)
 }
 
-fn snapshot(paths: &PackagePaths, sources: &[PathBuf]) -> Result<(Plan, Inventory), Failure> {
-    eprintln!("Inspecting package and planning Aggressive 2K changes…");
-    preview_aggressive(sources, 2048, cancelled).map_err(|e| {
-        let detail = match e {
-            PlanError::Scan(error) => error.local_detail(),
-            other => other.to_string(),
-        };
-        Failure(3, format!("inspect {}: {detail}", paths.source.display()))
-    })
-}
-
-fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Result<(), Failure> {
-    writeln!(out, "Aggressive | {} px", plan.max_dimension)?;
+fn show_preview(out: &mut impl Write, preview: &Preview) -> Result<(), Failure> {
+    let plan = &preview.plan;
+    writeln!(out, "Resolution cap: {} px", plan.max_dimension)?;
     writeln!(out, "Source fingerprint: {}", plan.source_fingerprint)?;
-    let mut changed = 0;
-    let mut blocked = 0;
-    let mut overlay_bytes = 0u128;
     for (id, rows) in &plan.packages {
-        let package = &inventory.packages[id];
+        let package = &preview.inventory.packages[id];
         writeln!(
             out,
             "Package: {id} {}",
@@ -105,7 +106,6 @@ fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Res
                     first_level,
                     target,
                 } => {
-                    changed += 1;
                     write!(
                         out,
                         "change {path}: retain mip {first_level} and smaller, {}x{}",
@@ -120,7 +120,6 @@ fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Res
                 TextureAction::Resize {
                     target, mip_count, ..
                 } => {
-                    changed += 1;
                     let build_hint = if cfg!(not(windows)) {
                         "building this resize requires Windows"
                     } else if cfg!(feature = "bundled-texconv") {
@@ -136,7 +135,6 @@ fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Res
                 }
                 TextureAction::Unsupported => write!(out, "exclude {path}")?,
                 TextureAction::Blocked => {
-                    blocked += 1;
                     write!(out, "blocked {path}")?;
                 }
             }
@@ -147,23 +145,17 @@ fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Res
                     "; compressed payload {} -> {} bytes",
                     size.source_payload_bytes, size.result_payload_bytes
                 )?;
-                overlay_bytes += u128::from(size.overlay_payload_bytes);
             }
             writeln!(out)?;
         }
     }
     writeln!(
         out,
-        "Replacements: {changed}; estimated overlay mip payload: {overlay_bytes} bytes (excludes metadata and sidecars)."
+        "Replacements: {}; estimated overlay mip payload: {} bytes (excludes metadata and sidecars).",
+        preview.changed, preview.overlay_bytes
     )?;
-    if blocked != 0 {
-        return Err(Failure(
-            3,
-            format!("{blocked} blocking texture decision(s); see preview"),
-        ));
-    }
-    if changed == 0 {
-        return Err(Failure(3, "no textures to replace".into()));
+    if let Some(reason) = preview.build_blocker() {
+        return Err(Failure(3, reason));
     }
     Ok(())
 }
@@ -186,24 +178,26 @@ fn show_report(report: &BuildReport, paths: &PackagePaths) -> io::Result<()> {
     )?;
     writeln!(
         out,
-        "See {} for manual enable and rollback with MSFS closed.",
-        paths.output.join("README.txt").display()
+        "With MSFS closed, enable only the overlay folder containing manifest.json. Disable the overlay to roll back."
     )
 }
 
 fn preview(paths: &BuildPaths) -> Result<(), Failure> {
     let package = &paths.package;
-    let sources = package.sources()?;
-    preflight_build(&sources, &package.output, &paths.work)
-        .map_err(|e| Failure(3, format!("check source/output/work paths: {e}")))?;
-    let (plan, inventory) = snapshot(package, &sources)?;
+    eprintln!(
+        "Inspecting package with a {} px resolution cap…",
+        package.cap
+    );
+    let preview = package
+        .selection()
+        .preview(&paths.work, cancelled)
+        .map_err(|e| Failure(3, e.to_string()))?;
     let mut out = io::stdout().lock();
-    show_preview(&mut out, &plan, &inventory)?;
-    let id = plan_id(&plan)?;
+    show_preview(&mut out, &preview)?;
     if cancelled() {
         return Err(Failure(130, "cancelled".into()));
     }
-    writeln!(out, "Plan ID: {id}")?;
+    writeln!(out, "Plan ID: {}", preview.id)?;
     out.flush()?;
     Ok(())
 }
@@ -215,25 +209,23 @@ fn build(
 ) -> Result<(), Failure> {
     let package = &paths.package;
     eprintln!("Building and verifying staged bundle…");
-    let report = build_with_texconv(
-        &package.sources()?,
-        2048,
-        expected,
-        &package.output,
-        &paths.work,
-        texconv,
-        cancelled,
-    )
-    .map_err(|e| {
-        let code = match e.kind() {
-            io::ErrorKind::AlreadyExists
-            | io::ErrorKind::InvalidInput
-            | io::ErrorKind::CrossesDevices => 3,
-            _ => 1,
-        };
-        Failure(code, format!("build {}: {e}", package.output.display()))
-    })?;
+    let report = package
+        .selection()
+        .build(&paths.work, expected, texconv, |_| cancelled())
+        .map_err(|e| {
+            let code = match e.kind() {
+                io::ErrorKind::AlreadyExists
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::CrossesDevices => 3,
+                _ => 1,
+            };
+            Failure(code, format!("build {}: {e}", package.output.display()))
+        })?;
     show_report(&report, package)?;
+    println!(
+        "Build logs: {}",
+        msfs_downscale::build::log_directory()?.display()
+    );
     Ok(())
 }
 
@@ -248,22 +240,11 @@ fn run(command: Command) -> Result<(), Failure> {
             texconv,
         } => build(&paths, &expect_plan, texconv.as_deref()),
         Command::Verify(paths) => {
-            let sources = paths.sources()?;
-            validate_roots(&sources, std::slice::from_ref(&paths.output))
-                .map_err(|e| Failure(3, format!("check source/output paths: {e}")))?;
-            let (plan, inventory) = snapshot(&paths, &sources)?;
             eprintln!("Verifying completed bundle and full source hashes…");
-            let report = verify_completed_with_cancel(
-                &sources,
-                &plan,
-                &inventory,
-                &paths.output,
-                true,
-                cancelled,
-            )
-            .map_err(|e| {
+            let report = paths.selection().verify(cancelled).map_err(|e| {
                 let code = match e.kind() {
                     io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => 4,
+                    io::ErrorKind::InvalidInput => 3,
                     _ => 1,
                 };
                 Failure(code, format!("verify {}: {e}", paths.output.display()))

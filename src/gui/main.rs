@@ -1,0 +1,286 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
+mod job;
+mod page;
+
+#[cfg(test)]
+#[path = "../../tests/support/ktx2.rs"]
+mod ktx2;
+#[cfg(test)]
+#[path = "../../tests/support/package.rs"]
+mod package;
+#[cfg(test)]
+mod tests;
+
+use eframe::egui::{self, Color32};
+use job::{Aircraft, Outcome, Review, Task};
+use msfs_downscale::workflow::Selection;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+fn accent(dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgb(118, 205, 249)
+    } else {
+        Color32::from_rgb(0, 94, 158)
+    }
+}
+
+// Wayland's desktop appearance preference comes from the Settings portal.
+#[cfg(target_os = "linux")]
+fn follow_desktop_theme(ctx: egui::Context) {
+    use ashpd::desktop::settings::{ColorScheme, Settings};
+    use futures_lite::StreamExt;
+    let _ = std::thread::Builder::new()
+        .name("desktop-appearance".into())
+        .spawn(move || {
+            futures_lite::future::block_on(async {
+                let settings = Settings::new().await?;
+                let mut changes = settings.receive_color_scheme_changed().await?;
+                let apply = |scheme| {
+                    ctx.set_theme(match scheme {
+                        ColorScheme::PreferDark => egui::ThemePreference::Dark,
+                        ColorScheme::PreferLight => egui::ThemePreference::Light,
+                        _ => egui::ThemePreference::System,
+                    })
+                };
+                apply(settings.color_scheme().await?);
+                while let Some(scheme) = changes.next().await {
+                    apply(scheme);
+                }
+                Ok::<_, ashpd::Error>(())
+            })
+        });
+}
+
+enum Event {
+    Progress(&'static str),
+    Finished(std::io::Result<Outcome>),
+}
+
+struct Worker {
+    events: Receiver<Event>,
+    cancel: Arc<AtomicBool>,
+}
+
+struct Desktop {
+    source: PathBuf,
+    aircraft: Option<Aircraft>,
+    output_parent: Option<PathBuf>,
+    output: PathBuf,
+    cap: u32,
+    worker: Option<Worker>,
+    review: Option<Review>,
+    status: String,
+    verified: bool,
+    details_page: usize,
+    blockers_page: usize,
+    close_after_job: bool,
+}
+
+impl Desktop {
+    fn new(ctx: &egui::Context) -> Self {
+        ctx.all_styles_mut(|style| {
+            style.visuals.override_text_color = Some(if style.visuals.dark_mode {
+                Color32::from_gray(232)
+            } else {
+                Color32::from_gray(38)
+            });
+            style.spacing.interact_size.y = 30.0;
+            style.spacing.button_padding = egui::vec2(12.0, 6.0);
+            style.spacing.item_spacing.y = 6.0;
+            style.visuals.widgets.active.bg_stroke =
+                egui::Stroke::new(2.0_f32, accent(style.visuals.dark_mode));
+        });
+        Self {
+            source: PathBuf::new(),
+            aircraft: None,
+            output_parent: None,
+            output: PathBuf::new(),
+            cap: 2048,
+            worker: None,
+            review: None,
+            status: String::new(),
+            verified: false,
+            details_page: 0,
+            blockers_page: 0,
+            close_after_job: false,
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, task: Task) {
+        if self.worker.is_some() {
+            return;
+        }
+        let selection = Selection {
+            source: self.source.clone(),
+            output: self.output.clone(),
+            cap: self.cap,
+        };
+        let (sender, events) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let ctx = ctx.clone();
+        self.invalidate();
+        self.status = "Checking package selection…".into();
+        let spawn = std::thread::Builder::new()
+            .name("overlay-job".into())
+            .spawn(move || {
+                let result = task.run(
+                    selection,
+                    || flag.load(Ordering::Relaxed),
+                    |stage| {
+                        let _ = sender.send(Event::Progress(stage));
+                        ctx.request_repaint();
+                    },
+                );
+                let _ = sender.send(Event::Finished(result));
+                ctx.request_repaint();
+            });
+        match spawn {
+            Ok(_) => self.worker = Some(Worker { events, cancel }),
+            Err(error) => self.status = format!("Could not start worker: {error}"),
+        }
+    }
+
+    fn receive(&mut self) {
+        let Some(worker) = &self.worker else { return };
+        loop {
+            match worker.events.try_recv() {
+                Ok(Event::Progress(stage)) => self.status = stage.into(),
+                Ok(Event::Finished(result)) => {
+                    match result {
+                        Ok(Outcome::Aircraft(aircraft)) => {
+                            self.aircraft = Some(aircraft);
+                            self.update_destination();
+                        }
+                        Ok(Outcome::Reviewed(review)) => {
+                            self.status = if review.blocker.is_none() {
+                                "Preview ready. No files have been written.".into()
+                            } else if review.blockers.is_empty() {
+                                "No pack needed. No supported textures need reducing at this size."
+                                    .into()
+                            } else {
+                                "Cannot create this pack. Resolve the blockers below and preview again.".into()
+                            };
+                            self.review = Some(review);
+                        }
+                        Ok(Outcome::Verified { report, created }) => {
+                            self.verified = true;
+                            let message = if created {
+                                "Pack created and verified. It is not enabled yet."
+                            } else {
+                                "Existing pack verified on disk. Activation was not checked."
+                            };
+                            self.status = format!(
+                                "{message}\nTextures in the pack: {}. Location: {}",
+                                report.written_textures,
+                                self.output.display()
+                            );
+                            if created && let Ok(logs) = msfs_downscale::build::log_directory() {
+                                self.status
+                                    .push_str(&format!("\nBuild logs: {}", logs.display()));
+                            }
+                        }
+                        Err(_) if worker.cancel.load(Ordering::Relaxed) => {
+                            self.status = "Cancelled.".into()
+                        }
+                        Err(error) => self.status = format!("Could not finish: {error}"),
+                    }
+                    break;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.status =
+                        "Worker stopped unexpectedly. Verify any existing output before use."
+                            .into();
+                    break;
+                }
+                Err(TryRecvError::Empty) => return,
+            }
+        }
+        self.worker = None;
+    }
+
+    fn invalidate(&mut self) {
+        self.review = None;
+        self.verified = false;
+        self.status.clear();
+        self.details_page = 0;
+        self.blockers_page = 0;
+    }
+
+    fn update_destination(&mut self) {
+        self.invalidate();
+        self.output.clear();
+        if let Some(name) = self.source.file_name() {
+            let mut folder = name.to_owned();
+            folder.push(format!("-downscaled-textures-{}", cap_label(self.cap)));
+            self.output = match &self.output_parent {
+                Some(parent) => parent.join(folder),
+                None => self.source.with_file_name(folder),
+            };
+        }
+    }
+}
+
+fn cap_label(cap: u32) -> &'static str {
+    match cap {
+        4096 => "4K",
+        2048 => "2K",
+        1024 => "1K",
+        _ => "512",
+    }
+}
+
+impl eframe::App for Desktop {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.receive();
+        let busy = self.worker.is_some();
+        if ctx.input(|i| i.viewport().close_requested())
+            && let Some(worker) = &self.worker
+        {
+            worker.cancel.store(true, Ordering::Relaxed);
+            self.close_after_job = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        } else if self.close_after_job && !busy {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false; 2])
+                .show(ui, |ui| self.page(ui));
+        });
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([830.0, 820.0])
+            .with_min_inner_size([360.0, 320.0]),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "MSFS Downscale Tool",
+        options,
+        Box::new(|cc| {
+            #[cfg(target_os = "linux")]
+            follow_desktop_theme(cc.egui_ctx.clone());
+            Ok(Box::new(Desktop::new(&cc.egui_ctx)))
+        }),
+    );
+    // A Windows GUI launch normally has no console for startup errors.
+    #[cfg(windows)]
+    if let Err(error) = &result {
+        rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title("MSFS Downscale Tool")
+            .set_description(format!(
+                "Could not open the desktop window: {error}\n\nCheck that the graphics driver supports OpenGL, or use the CLI."
+            ))
+            .show();
+    }
+    result
+}

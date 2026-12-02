@@ -56,7 +56,7 @@ pub(crate) fn overlay_mapping_blockers(
             )
             .in_package(id));
         }
-        for path in package.files.keys() {
+        for path in package.files.keys().chain(&package.missing) {
             owners
                 .entry(paths::folded(path))
                 .and_modify(|owner| *owner = None)

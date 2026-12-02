@@ -38,7 +38,7 @@ fn generated_manifest_requires_its_own_exact_package_version() {
         }
         dir.write("manifest.json", doc.to_string()).unwrap();
         let dependencies = BTreeMap::from([("base".into(), OVERLAY_PACKAGE_VERSION.into())]);
-        let result = verify_manifest(&dir, dependencies, None, 1);
+        let result = verify_manifest(&dir, dependencies, None, 1, None);
         if version == Some(OVERLAY_PACKAGE_VERSION) {
             result.unwrap();
         } else {
@@ -69,19 +69,12 @@ fn completed_bundle_enforces_byte_limits_and_stops_before_decoding_an_excess_row
     let (plan, inventory) = aggressive_snapshot(&roots, 8, |_, _| Ok(())).unwrap();
     let bundle = temp.0.join("out");
     build_aggressive(&roots, &plan, &bundle, &temp.0.join("work"), || false).unwrap();
-    let package = bundle.join(package_name(&plan).unwrap());
+    let package = &bundle;
     let verify = || verify_completed(&roots, &plan, &inventory, &bundle, false);
 
-    for path in [
-        bundle.join("plan.json"),
-        bundle.join("build-report.json"),
-        package.join("manifest.json"),
-        package.join("layout.json"),
-    ] {
+    for path in [package.join("manifest.json"), package.join("layout.json")] {
         let original = fs::read(&path).unwrap();
-        if !path.ends_with("build-report.json") {
-            assert!(original.len() as u64 > FIXED_JSON_BYTES);
-        }
+        assert!(original.len() as u64 > FIXED_JSON_BYTES);
         let mut padded = original.clone();
         padded.resize(original.len() + 32 * 1024, b' ');
         fs::write(&path, padded).unwrap();

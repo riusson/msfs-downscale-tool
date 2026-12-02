@@ -70,7 +70,7 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
     for full in [false, true] {
         validation::verify_completed(&sources, &plan, &inventory, &dest, full).unwrap();
     }
-    let path = package_dir(&dest).join(TEXTURE);
+    let path = dest.join(TEXTURE);
     let stamp = fs::metadata(&path).unwrap().modified().unwrap();
     let mut bytes = fs::read(&path).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
@@ -85,16 +85,8 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
         validation::verify_completed(&sources, &plan, &inventory, &dest, true)
             .unwrap_err()
             .to_string()
-            .contains("build-report")
+            .contains("resized SHA-256")
     );
-}
-
-fn package_dir(bundle: &Path) -> PathBuf {
-    fs::read_dir(bundle)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.is_dir())
-        .unwrap()
 }
 
 #[test]
@@ -283,11 +275,11 @@ fn completed_bundle_matches_layout_and_only_depends_on_contributors() {
     let report = build_aggressive(&sources, &plan, &dest, &work, || false).unwrap();
     assert_eq!(report.written_textures, 2);
     assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
-    assert_eq!(json_file(dest.join("build-report.json")), json!(report));
-    assert_eq!(json_file(dest.join("plan.json")), json!(plan));
-    assert!(dest.join("README.txt").is_file());
+    for record in ["build-report.json", "plan.json", "README.txt"] {
+        assert!(!dest.join(record).exists());
+    }
     assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
-    let package = package_dir(&dest);
+    let package = &dest;
     let manifest = json_file(package.join("manifest.json"));
     assert_eq!(
         manifest["dependencies"],
@@ -421,7 +413,7 @@ fn cross_volume_build_stops_before_space_check_or_staging() {
         (8, "unapproved"),
         &dest,
         &work,
-        || panic!("mip-only build queried converter"),
+        || panic!("invalid roots queried converter"),
         |_| false,
         |_| panic!("space check must not run for cross-volume paths"),
     )
@@ -492,7 +484,7 @@ fn writable_directory_handles_do_not_authorize_retargeted_output() {
         &work,
         || panic!("mip-only build queried converter"),
         |checkpoint| {
-            if checkpoint == Checkpoint::BeforePublish {
+            if checkpoint == BuildPhase::BeforePublish {
                 fs::rename(&parent, &moved).unwrap();
                 fs::create_dir(&parent).unwrap();
             }
@@ -522,7 +514,7 @@ fn staged_write_cannot_follow_a_directory_link_into_source() {
             && let Ok(mut stages) = fs::read_dir(&work)
             && let Some(stage) = stages.next()
         {
-            let package = package_dir(&stage.unwrap().path().join("bundle"));
+            let package = stage.unwrap().path().join("package");
             std::os::unix::fs::symlink(&sources[0], package.join("Textures")).unwrap();
             injected.set(true);
         }
@@ -551,7 +543,7 @@ fn sources_are_guarded_during_the_final_stamp_walk() {
         &work,
         || panic!("mip-only build queried converter"),
         |checkpoint| {
-            if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
+            if checkpoint == BuildPhase::CheckingSourceStamp && !tried.replace(true) {
                 #[cfg(unix)]
                 fs::write(&anchor, b"new revision").unwrap();
                 #[cfg(windows)]
@@ -589,7 +581,6 @@ fn package_swap_during_final_stamps_never_publishes_a_substitute() {
     let plan = plan_aggressive(&sources, 8).unwrap();
     let dest = f.0.join("out");
     let work = f.0.join("work");
-    let package_name = validation::package_name(&plan).unwrap();
     let tried = Cell::new(false);
     let result = build(
         &sources,
@@ -598,9 +589,9 @@ fn package_swap_during_final_stamps_never_publishes_a_substitute() {
         &work,
         || panic!("mip-only build queried converter"),
         |checkpoint| {
-            if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
+            if checkpoint == BuildPhase::CheckingSourceStamp && !tried.replace(true) {
                 let stage = fs::read_dir(&work).unwrap().next().unwrap().unwrap().path();
-                let package = stage.join("bundle").join(&package_name);
+                let package = stage.join("package");
                 let moved = fs::rename(&package, stage.join("original"));
                 #[cfg(windows)]
                 assert_eq!(moved.unwrap_err().raw_os_error(), Some(32)); // sharing violation
@@ -617,13 +608,18 @@ fn package_swap_during_final_stamps_never_publishes_a_substitute() {
     assert!(tried.get());
     #[cfg(unix)]
     {
-        assert!(result.unwrap_err().to_string().contains(&package_name));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("package directory changed")
+        );
         assert!(!dest.exists());
     }
     #[cfg(windows)]
     {
         result.unwrap();
-        assert!(dest.join(package_name).join(TEXTURE).is_file());
+        assert!(dest.join(TEXTURE).is_file());
     }
     assert_eq!(fs::read_dir(work).unwrap().count(), 0);
 }
@@ -637,7 +633,7 @@ fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() 
     let work = f.0.join("work");
     fs::create_dir(&work).unwrap();
     fs::write(work.join("unrelated"), b"keep").unwrap();
-    for stop in [Checkpoint::CheckingSourceStamp, Checkpoint::BeforePublish] {
+    for stop in [BuildPhase::CheckingSourceStamp, BuildPhase::BeforePublish] {
         let started_walk = Cell::new(false);
         let error = build(
             &sources,
@@ -646,9 +642,9 @@ fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() 
             &work,
             || panic!("mip-only build queried converter"),
             |checkpoint| match checkpoint {
-                Checkpoint::CheckingSourceStamp => started_walk.replace(true) && stop == checkpoint,
-                Checkpoint::BeforePublish => stop == checkpoint,
-                Checkpoint::Building => false,
+                BuildPhase::CheckingSourceStamp => started_walk.replace(true) && stop == checkpoint,
+                BuildPhase::BeforePublish => stop == checkpoint,
+                _ => false,
             },
             platform::available,
         )
@@ -673,8 +669,8 @@ fn substituted_bundle_is_never_published() {
         if let Ok(mut dirs) = fs::read_dir(&work)
             && let Some(stage) = dirs.next()
         {
-            let bundle = stage.unwrap().path().join("bundle");
-            if bundle.join("plan.json").is_file() && !tried.replace(true) {
+            let bundle = stage.unwrap().path().join("package");
+            if bundle.join("manifest.json").is_file() && !tried.replace(true) {
                 let moved = fs::rename(&bundle, f.0.join("original"));
                 #[cfg(windows)]
                 assert_eq!(moved.unwrap_err().raw_os_error(), Some(32)); // sharing violation
@@ -694,14 +690,14 @@ fn substituted_bundle_is_never_published() {
             result
                 .unwrap_err()
                 .to_string()
-                .contains("bundle directory changed")
+                .contains("package directory changed")
         );
         assert!(!dest.exists());
     }
     #[cfg(windows)]
     {
         result.unwrap();
-        assert_eq!(json_file(dest.join("plan.json")), json!(plan));
+        assert!(dest.join(TEXTURE).is_file());
     }
 }
 
@@ -736,8 +732,7 @@ fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
                 return false;
             };
             assert!(stage.join("INCOMPLETE").is_file());
-            let bundle = stage.join("bundle");
-            let package = package_dir(&bundle);
+            let package = stage.join("package");
             match fault {
                 "cancel" => {
                     fired.set(true);
@@ -746,10 +741,10 @@ fn failures_after_staging_never_publish_or_clean_an_unowned_path() {
                 "write" => {
                     fs::write(package.join("Textures"), b"blocks directory creation").unwrap()
                 }
-                "validation" if bundle.join("plan.json").exists() => {
+                "validation" if package.join("manifest.json").exists() => {
                     fs::write(package.join(SIDECAR), b"corrupt").unwrap()
                 }
-                "manifest" if bundle.join("plan.json").exists() => {
+                "manifest" if package.join("manifest.json").exists() => {
                     let path = package.join("manifest.json");
                     let mut manifest = json_file(path.clone());
                     manifest["package_order_hint"] = "CUSTOM_SIMOBJECTS".into();

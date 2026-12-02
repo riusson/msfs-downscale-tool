@@ -8,6 +8,7 @@ pub mod models;
 pub mod inventory;
 pub mod planning;
 pub mod validation;
+pub mod workflow;
 
 #[cfg(test)]
 #[path = "../tests/support/ktx2.rs"]

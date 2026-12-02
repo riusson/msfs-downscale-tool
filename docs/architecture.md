@@ -17,8 +17,8 @@ The plan is immutable, serializable and deterministic for a source fingerprint, 
 - converters/: backend protocol, fake backend, Windows DirectXTex implementation.
 - build/: staged transactions, sidecars, reports, layouts and manifests.
 - validation/: independent output/source verification.
-- CLI: automation-friendly commands over the same application service used by the GUI.
-- gui/: Windows UI with worker execution, progress and cancellation.
+- `workflow`: shared package discovery, path preflight, preview, reviewed-plan build and completed-bundle verification. The CLI keeps its command-line presentation and exit codes.
+- `src/gui/`: optional Windows and Wayland desktop binary. Folder selection reads manifest titles for display; preview and build rediscover the package set through the shared workflow. A single job worker sends progress and results to the UI; cancellation is cooperative through engine checkpoints.
 - tests/: programmatically generated fixtures only.
 
 Inventory and plan documents use the required JSON field `"schema_version": "V1"`. Both identify the same source snapshot by fingerprint. Packages are keyed by identifier and their entries by package-relative virtual path; ordered maps serialize these keys deterministically. A decision records a reason and either keeps the source, retains a mip tail starting at a specified level, or blocks the build. These records do not authorize filesystem access: inventory and build code must validate paths before using them. Serde supplies the shared serialization contract; `serde_json` is used by tests to check its wire format.
@@ -51,7 +51,7 @@ Version and rule updates require review and new Windows checks. Runtime fingerpr
 
 ## Reversible output
 
-Use separate output and staging roots, validate disk space, write a clear incomplete marker, then verify and atomically mark completion. Completed overlays contain only required changed textures/sidecars plus a consistent layout, manifest, README and build report. Preserve originals and do not automatically activate output.
+Use separate output and staging roots, validate disk space, write a clear incomplete marker, then verify and atomically publish the package directory. The output contains only changed textures, their sidecars, `layout.json` and `manifest.json`. Store the reviewed plan and build report in the tool’s per-user log directory. Preserve originals and do not automatically activate output.
 
 Manifests must reflect real base-package requirements and validated patch priority. Disable competing profiles. An overlay surviving an aircraft update on disk does not prove compatibility.
 

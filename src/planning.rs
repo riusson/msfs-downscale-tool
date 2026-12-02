@@ -233,6 +233,15 @@ pub(crate) fn aggressive_snapshot(
     let mut replacements = Vec::new();
     for (id, package) in &inventory.packages {
         let rows = packages.entry(id.clone()).or_default();
+        for path in &package.missing {
+            rows.insert(
+                path.clone(),
+                decision(
+                    TextureAction::Unsupported,
+                    "listed in layout.json but not found on disk",
+                ),
+            );
+        }
         for (path, file) in &package.files {
             if file.kind == FileKind::Dds {
                 rows.insert(
@@ -250,6 +259,17 @@ pub(crate) fn aggressive_snapshot(
                     TextureAction::Resize { mip_count, .. } => mip_count,
                     _ => continue,
                 };
+                if file
+                    .sidecar
+                    .as_ref()
+                    .is_some_and(|s| package.missing.contains(s))
+                {
+                    *row = decision(
+                        TextureAction::Unsupported,
+                        "declared texture sidecar is missing",
+                    );
+                    continue;
+                }
                 if count == 1
                     && let Some(sidecar) = &file.sidecar
                     && let Some(reason) = sidecar_blockers.get(id).and_then(|b| b.get(sidecar))

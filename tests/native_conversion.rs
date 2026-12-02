@@ -136,10 +136,7 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
         .unwrap();
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
         verify_completed(&sources, &plan, &inventory, &dest, true).unwrap();
-        let package = dest.join(format!(
-            "msfs-downscale-8-{}",
-            &plan.source_fingerprint[..16]
-        ));
+        let package = dest;
         assert_eq!(fs::read(package.join("t.ktx2.json")).unwrap(), sidecar);
         let out = fs::read(package.join("t.ktx2")).unwrap();
         assert_eq!(out[40], if count == 1 { 1 } else { 4 });

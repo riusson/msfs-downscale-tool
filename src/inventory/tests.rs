@@ -309,9 +309,12 @@ fn unreadable_entries_are_actionable_locally_but_diagnostics_are_redacted() {
             .contains("identifier")
     );
     fs::remove_file(root.join("secret.ktx2")).unwrap();
-    let err = scan_packages(sources, None).unwrap_err();
-    assert_eq!(err.local_path.as_deref(), Some("secret.ktx2"));
-    assert_eq!(err.to_string(), "cannot resolve source file");
+    let inventory = scan_packages(sources, None).unwrap();
+    assert!(
+        inventory.packages["private-package"]
+            .missing
+            .contains("secret.ktx2")
+    );
     fs::write(root.join("manifest.json"), "{}").unwrap();
     assert_eq!(
         scan_packages(sources, None)

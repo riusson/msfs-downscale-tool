@@ -1,0 +1,197 @@
+use msfs_downscale::build::BuildPhase;
+use msfs_downscale::models::{BuildReport, TextureAction};
+use msfs_downscale::workflow::{Preview, Selection};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::Path;
+
+pub struct Aircraft {
+    pub selected: String,
+    pub packages: BTreeMap<String, String>,
+}
+
+impl Aircraft {
+    fn discover(source: &Path, cancelled: impl Fn() -> bool) -> io::Result<Self> {
+        use msfs_downscale::inventory::{discover_packages, package_title};
+        let roots = discover_packages(source).map_err(|e| io::Error::other(e.local_detail()))?;
+        let mut packages = BTreeMap::new();
+        let mut selected = String::new();
+        for root in roots {
+            if cancelled() {
+                return Err(io::Error::other("cancelled"));
+            }
+            let id = root
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let title = package_title(&root).map_err(|e| io::Error::other(format!(
+                "Choose the aircraft folder containing manifest.json and layout.json. {id}: {}", e.local_detail()
+            )))?.unwrap_or_else(|| id.replace(['-', '_'], " "));
+            if source
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(root.file_name().unwrap_or_default()))
+            {
+                selected.clone_from(&title);
+            }
+            packages.insert(id, title);
+        }
+        Ok(Self { selected, packages })
+    }
+}
+
+pub enum Task {
+    Aircraft,
+    Preview,
+    Build(String),
+    Verify,
+}
+
+pub enum Outcome {
+    Aircraft(Aircraft),
+    Reviewed(Review),
+    Verified { report: BuildReport, created: bool },
+}
+
+pub struct Review {
+    pub id: String,
+    pub blocker: Option<String>,
+    pub blockers: Vec<String>,
+    pub packages: Vec<String>,
+    pub summary: String,
+    pub rows: Vec<String>,
+}
+
+impl From<Preview> for Review {
+    fn from(preview: Preview) -> Self {
+        let mut blocker = preview.build_blocker();
+        let mut packages = Vec::new();
+        let mut blocked_rows = Vec::new();
+        let mut rows = Vec::new();
+        let mut needs_converter = false;
+        let mut kept = 0;
+        let mut excluded = 0;
+        let mut exclusions = BTreeSet::new();
+        for (id, entries) in preview.plan.packages {
+            packages.push(id.clone());
+            for (path, row) in entries {
+                let action = match row.action {
+                    TextureAction::RetainMipTail { target, .. } => {
+                        format!("Change to {} × {}", target.width, target.height)
+                    }
+                    TextureAction::Resize { target, .. } => {
+                        needs_converter = true;
+                        format!(
+                            "Resize to {} × {} with texconv",
+                            target.width, target.height
+                        )
+                    }
+                    TextureAction::Keep { .. } => {
+                        kept += 1;
+                        "Unchanged".into()
+                    }
+                    TextureAction::Unsupported => {
+                        excluded += 1;
+                        exclusions.insert(row.reason.clone());
+                        "Excluded".into()
+                    }
+                    TextureAction::Blocked => "Blocked".into(),
+                };
+                let mut line = format!("{action}   ·   {id}/{path}   —   {}", row.reason);
+                if let Some(size) = row.payload_estimate {
+                    use std::fmt::Write;
+                    let _ = write!(
+                        line,
+                        "   ·   {} to {} payload bytes",
+                        size.source_payload_bytes, size.result_payload_bytes
+                    );
+                }
+                if matches!(row.action, TextureAction::Blocked) {
+                    blocked_rows.push(line);
+                } else {
+                    rows.push(line);
+                }
+            }
+        }
+        if needs_converter && let Err(error) = msfs_downscale::build::converter_formats(None) {
+            let reason = format!("Use the packaged Windows GUI to resize these textures. {error}");
+            blocker.get_or_insert_with(|| reason.clone());
+            blocked_rows.push(reason);
+        }
+        let reasons = exclusions.into_iter().collect::<Vec<_>>().join("; ");
+        Self {
+            id: preview.id,
+            blocker,
+            blockers: blocked_rows,
+            packages,
+            summary: format!(
+                "Textures reduced: {}     Unchanged: {kept}     Excluded: {excluded}\n{}Estimated texture payload: {} bytes (excluding metadata and sidecars).",
+                preview.changed,
+                if reasons.is_empty() {
+                    String::new()
+                } else {
+                    format!("Excluded from the pack: {reasons}.\n")
+                },
+                preview.overlay_bytes
+            ),
+            rows,
+        }
+    }
+}
+
+impl Task {
+    pub fn run(
+        self,
+        selection: Selection,
+        cancelled: impl Fn() -> bool,
+        progress: impl Fn(&'static str),
+    ) -> io::Result<Outcome> {
+        let work = selection.output.with_file_name(".msfs-downscale-staging");
+        match self {
+            Self::Aircraft => {
+                progress("Finding the aircraft and its related packages…");
+                Aircraft::discover(&selection.source, cancelled).map(Outcome::Aircraft)
+            }
+            Self::Preview => {
+                progress("Inspecting packages and planning texture changes…");
+                let review = selection.preview(&work, &cancelled)?.into();
+                if cancelled() {
+                    return Err(io::Error::other("preview cancelled"));
+                }
+                Ok(Outcome::Reviewed(review))
+            }
+            Self::Build(id) => {
+                let last = Cell::new(None);
+                selection
+                    .build(&work, &id, None, |phase| {
+                        if last.replace(Some(phase)) != Some(phase) {
+                            progress(match phase {
+                                BuildPhase::CheckingPlan => {
+                                    "Checking the reviewed plan against current sources…"
+                                }
+                                BuildPhase::Staging => "Writing the inactive overlay in staging…",
+                                BuildPhase::Verifying => {
+                                    "Verifying staged files and source hashes…"
+                                }
+                                BuildPhase::CheckingSourceStamp => "Checking sources for changes…",
+                                BuildPhase::BeforePublish => "Publishing the verified bundle…",
+                            });
+                        }
+                        cancelled()
+                    })
+                    .map(|report| Outcome::Verified {
+                        report,
+                        created: true,
+                    })
+            }
+            Self::Verify => {
+                progress("Verifying the existing bundle against current sources and full hashes…");
+                selection.verify(cancelled).map(|report| Outcome::Verified {
+                    report,
+                    created: false,
+                })
+            }
+        }
+    }
+}

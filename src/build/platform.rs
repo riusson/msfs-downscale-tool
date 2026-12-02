@@ -72,19 +72,17 @@ fn check_child(parent: &Dir, name: &str, child: &Dir) -> io::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn publish(
     stage: &Dir,
-    bundle: Dir,
-    (package_name, output): (&str, Dir),
+    output: Dir,
     parent: &Dir,
     name: &OsStr,
     before_rename: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use rustix::fs::{RenameFlags, renameat_with};
     before_rename()?;
-    check_child(&bundle, package_name, &output)?;
-    check_child(stage, "bundle", &bundle)?;
+    check_child(stage, "package", &output)?;
     Ok(renameat_with(
         stage,
-        "bundle",
+        "package",
         parent,
         name,
         RenameFlags::NOREPLACE,
@@ -95,7 +93,6 @@ pub(super) fn publish(
 pub(super) fn publish(
     _: &Dir,
     _: Dir,
-    _: (&str, Dir),
     _: &Dir,
     _: &OsStr,
     _: impl FnOnce() -> io::Result<()>,
@@ -143,33 +140,30 @@ pub(super) fn available(dir: &Dir) -> io::Result<u64> {
 #[cfg(windows)]
 pub(super) fn publish(
     _: &Dir,
-    bundle: Dir,
-    (package_name, output): (&str, Dir),
+    output: Dir,
     parent: &Dir,
     name: &OsStr,
     before_rename: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use crate::inventory::windows::{directory, final_path, identity};
-    use cap_tempfile::cap_std::fs::{OpenOptions, OpenOptionsExt as _};
     use std::fs::File;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, FILE_TRAVERSE, FileRenameInfo, SetFileInformationByHandle,
-        VOLUME_NAME_DOS,
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileRenameInfo,
+        SetFileInformationByHandle, VOLUME_NAME_DOS,
     };
-    let bundle = bundle.into_std_file();
-    let path = final_path(&bundle, VOLUME_NAME_DOS)?;
-    let expected = identity(&bundle)?;
+    let output = output.into_std_file();
+    let path = final_path(&output, VOLUME_NAME_DOS)?;
+    let expected = identity(&output)?;
     // Pin the file ID while exchanging cap-std's deny-delete handle for one
     // with DELETE access. A replacement cannot inherit an open object's ID.
     let held = directory(&path)?;
     if identity(&held)? != expected {
         return Err(io::Error::other("verified bundle directory changed"));
     }
-    drop(bundle);
+    drop(output);
     let rename = File::options()
         .access_mode(DELETE | FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -197,25 +191,6 @@ pub(super) fn publish(
     }
     before_rename()?;
     let rename = Dir::from_std_file(rename);
-    // Close both child handles before asking Windows to rename their parent.
-    {
-        let output = output.into_std_file();
-        let named = rename
-            .open_with(
-                package_name,
-                OpenOptions::new()
-                    .access_mode(FILE_READ_ATTRIBUTES)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT),
-            )?
-            .into_std();
-        if named.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || identity(&named)? != identity(&output)?
-        {
-            return Err(io::Error::other(format!(
-                "verified {package_name} directory changed"
-            )));
-        }
-    }
     let ok = unsafe {
         SetFileInformationByHandle(rename.as_raw_handle(), FileRenameInfo, info.cast(), length)
     };
