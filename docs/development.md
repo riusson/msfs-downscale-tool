@@ -23,6 +23,8 @@ To run both platforms from Arch without installing Rust on the host, see [Local 
 
 Run `cargo build --locked` from the repository root. Set `source` below to the **package directory containing `manifest.json` and `layout.json`**. Use a new output bundle and a separate work directory on the same local filesystem, outside the source and simulator-managed folders. Keep the aircraft installation unchanged while running these commands.
 
+For Fenix, set `source` to `fnx-aircraft-320`. The CLI looks beside that folder for the required `fnx-aircraft-a32x-common` and optional `fnx-aircraft-319-321`. Preview lists their declared versions. A present but invalid member blocks the build; if you install or remove the expansion, run preview again. All detected family members are overlay dependencies, even when their textures are already within the cap.
+
 Linux (Bash):
 
 ```bash

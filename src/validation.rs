@@ -449,7 +449,7 @@ fn verify_bundle<T>(
                 add(path, Some((file.size, file.sha256.as_str())))?;
             }
         }
-        if files.len() != previous {
+        if package.required_dependency || files.len() != previous {
             dependencies.insert(id.to_owned(), package.package_version.clone());
             let manifest = package
                 .files

@@ -442,7 +442,7 @@ fn write_package(
                 })?);
             }
         }
-        if layout.len() != previous_count {
+        if package.required_dependency || layout.len() != previous_count {
             dependencies.insert(id.to_owned(), &package.package_version);
             minimum = minimum.max(game_version(source, &package.files["manifest.json"])?);
         }

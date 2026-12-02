@@ -1,6 +1,6 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use msfs_downscale::build::{build_aggressive_by_id, plan_id, preflight_build};
-use msfs_downscale::inventory::validate_roots;
+use msfs_downscale::inventory::{discover_packages, validate_roots};
 use msfs_downscale::models::{BuildReport, Inventory, Plan, TextureAction};
 use msfs_downscale::planning::{PlanError, preview_aggressive};
 use msfs_downscale::validation::verify_completed_with_cancel;
@@ -37,7 +37,7 @@ enum Command {
 
 #[derive(Args)]
 struct PackagePaths {
-    /// Selected aircraft package folder containing manifest.json and layout.json.
+    /// Aircraft package folder. Selecting the Fenix A320 also selects its installed family.
     #[arg(long)]
     source: PathBuf,
     /// Bundle directory outside the source (must be new for preview/build).
@@ -56,6 +56,12 @@ struct BuildPaths {
 
 struct Failure(u8, String);
 
+impl PackagePaths {
+    fn sources(&self) -> Result<Vec<PathBuf>, Failure> {
+        discover_packages(&self.source).map_err(|e| Failure(3, e.local_detail()))
+    }
+}
+
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         Self(1, error.to_string())
@@ -68,9 +74,9 @@ fn cancelled() -> bool {
     CANCELLED.load(Ordering::Relaxed)
 }
 
-fn snapshot(paths: &PackagePaths) -> Result<(Plan, Inventory), Failure> {
+fn snapshot(paths: &PackagePaths, sources: &[PathBuf]) -> Result<(Plan, Inventory), Failure> {
     eprintln!("Inspecting package and planning Aggressive 2K changes…");
-    preview_aggressive(std::slice::from_ref(&paths.source), 2048, cancelled).map_err(|e| {
+    preview_aggressive(sources, 2048, cancelled).map_err(|e| {
         let detail = match e {
             PlanError::Scan(error) => error.local_detail(),
             other => other.to_string(),
@@ -173,10 +179,10 @@ fn show_report(report: &BuildReport, paths: &PackagePaths) -> io::Result<()> {
 
 fn preview(paths: &BuildPaths) -> Result<(), Failure> {
     let package = &paths.package;
-    let sources = std::slice::from_ref(&package.source);
-    preflight_build(sources, &package.output, &paths.work)
+    let sources = package.sources()?;
+    preflight_build(&sources, &package.output, &paths.work)
         .map_err(|e| Failure(3, format!("check source/output/work paths: {e}")))?;
-    let (plan, inventory) = snapshot(package)?;
+    let (plan, inventory) = snapshot(package, &sources)?;
     let mut out = io::stdout().lock();
     show_preview(&mut out, &plan, &inventory)?;
     let id = plan_id(&plan)?;
@@ -192,7 +198,7 @@ fn build(paths: &BuildPaths, expected: &str) -> Result<(), Failure> {
     let package = &paths.package;
     eprintln!("Building and verifying staged bundle…");
     let report = build_aggressive_by_id(
-        std::slice::from_ref(&package.source),
+        &package.sources()?,
         2048,
         expected,
         &package.output,
@@ -219,13 +225,13 @@ fn run(command: Command) -> Result<(), Failure> {
         Command::Preview(paths) => preview(&paths),
         Command::Build { paths, expect_plan } => build(&paths, &expect_plan),
         Command::Verify(paths) => {
-            let sources = std::slice::from_ref(&paths.source);
-            validate_roots(sources, std::slice::from_ref(&paths.output))
+            let sources = paths.sources()?;
+            validate_roots(&sources, std::slice::from_ref(&paths.output))
                 .map_err(|e| Failure(3, format!("check source/output paths: {e}")))?;
-            let (plan, inventory) = snapshot(&paths)?;
+            let (plan, inventory) = snapshot(&paths, &sources)?;
             eprintln!("Verifying completed bundle and full source hashes…");
             let report = verify_completed_with_cancel(
-                sources,
+                &sources,
                 &plan,
                 &inventory,
                 &paths.output,

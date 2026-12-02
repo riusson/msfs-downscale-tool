@@ -38,6 +38,181 @@ fn plan_id(preview: &str) -> &str {
         .unwrap()
 }
 
+fn fenix_member(
+    f: &Fixture,
+    id: &str,
+    title: &str,
+    version: &str,
+    path: &str,
+    width: u32,
+) -> std::path::PathBuf {
+    let root = f.package(id, &[(path, &ktx2::texture(142, width, 8, 2, &[]))]);
+    fs::write(
+        root.join("manifest.json"),
+        serde_json::json!({
+            "creator": "Fenix Simulations", "content_type": "AIRCRAFT",
+            "title": title, "package_version": version
+        })
+        .to_string(),
+    )
+    .unwrap();
+    root
+}
+
+#[test]
+fn fenix_selection_builds_and_verifies_exact_family_dependencies() {
+    let f = Fixture::new();
+    let base = fenix_member(
+        &f,
+        "fnx-aircraft-320",
+        "Synthetic A320",
+        "1.0",
+        "wing.ktx2",
+        4096,
+    );
+    let common = fenix_member(
+        &f,
+        "fnx-aircraft-a32x-common",
+        "Synthetic A32X Common",
+        "2.0",
+        "seat.ktx2",
+        1024,
+    );
+    // Neither an external repaint nor an old output is a source candidate.
+    for sibling in ["unrelated-repaint", "msfs-downscale-old"] {
+        f.package(sibling, &[("wing.ktx2", b"not a texture")]);
+    }
+    let mut stale_id = String::new();
+    for expanded in [false, true] {
+        let bundle = f.0.join(if expanded { "expanded" } else { "base-only" });
+        if expanded {
+            fenix_member(
+                &f,
+                "fnx-aircraft-319-321",
+                "Synthetic A319 + A321",
+                "3.0",
+                "liveries/bundled/paint.ktx2",
+                4096,
+            );
+            let result = command("build", &base, &bundle)
+                .args(["--expect-plan", &stale_id])
+                .output()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&result.stderr).contains("plan ID differs"));
+            stdout(result, 3);
+            assert!(!bundle.exists());
+        }
+        let preview = stdout(command("preview", &base, &bundle).output().unwrap(), 0);
+        assert!(preview.contains("Package: fnx-aircraft-320 1.0"));
+        assert!(preview.contains("Package: fnx-aircraft-a32x-common 2.0"));
+        assert!(preview.contains("keep seat.ktx2"));
+        assert_eq!(
+            preview.contains("Package: fnx-aircraft-319-321 3.0"),
+            expanded
+        );
+        assert_eq!(
+            preview.contains("change liveries/bundled/paint.ktx2"),
+            expanded
+        );
+        stale_id = plan_id(&preview).to_owned();
+        stdout(
+            command("build", &base, &bundle)
+                .args(["--expect-plan", &stale_id])
+                .output()
+                .unwrap(),
+            0,
+        );
+        stdout(command("verify", &base, &bundle).output().unwrap(), 0);
+        let package = fs::read_dir(&bundle)
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| e.file_type().unwrap().is_dir())
+            .unwrap();
+        let manifest_path = package.path().join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let mut expected = vec![
+            serde_json::json!({"name":"fnx-aircraft-320", "package_version":"1.0"}),
+            serde_json::json!({"name":"fnx-aircraft-a32x-common", "package_version":"2.0"}),
+        ];
+        if expanded {
+            expected.insert(
+                0,
+                serde_json::json!({"name":"fnx-aircraft-319-321", "package_version":"3.0"}),
+            );
+        }
+        assert_eq!(manifest["dependencies"], serde_json::Value::Array(expected));
+        manifest["dependencies"].as_array_mut().unwrap().pop(); // common contributed no replacement
+        fs::write(&manifest_path, manifest.to_string()).unwrap();
+        let verify = command("verify", &base, &bundle).output().unwrap();
+        assert!(String::from_utf8_lossy(&verify.stderr).contains("missing dependency"));
+        stdout(verify, 4);
+    }
+    let overlap = command("preview", &base, &common.join("output"))
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&overlap.stderr).contains("overlap"));
+    stdout(overlap, 3);
+    fs::rename(f.0.join("fnx-aircraft-319-321"), f.0.join("uninstalled")).unwrap();
+    let result = command("build", &base, &f.0.join("after-removal"))
+        .args(["--expect-plan", &stale_id])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("plan ID differs"));
+    stdout(result, 3);
+}
+
+#[test]
+fn fenix_discovery_reports_missing_invalid_and_ambiguous_members() {
+    let f = Fixture::new();
+    let base = fenix_member(
+        &f,
+        "fnx-aircraft-320",
+        "Synthetic A320",
+        "1",
+        "wing.ktx2",
+        4096,
+    );
+    let out = f.0.join("bundle");
+    let blocked = |detail: &str| {
+        let result = command("preview", &base, &out).output().unwrap();
+        let mut text = String::from_utf8(result.stderr.clone()).unwrap();
+        text.push_str(&stdout(result, 3));
+        assert!(text.contains(detail), "{text}");
+        assert!(!text.contains("Plan ID:") && !out.exists());
+    };
+    blocked("fnx-aircraft-a32x-common");
+    fenix_member(
+        &f,
+        "fnx-aircraft-a32x-common",
+        "Synthetic A32X Common",
+        "2",
+        "seat.ktx2",
+        512,
+    );
+    let expansion = fenix_member(
+        &f,
+        "fnx-aircraft-319-321",
+        "Synthetic A320",
+        "3",
+        "wing.ktx2",
+        4096,
+    );
+    blocked("fnx-aircraft-319-321/manifest.json");
+    let manifest = expansion.join("manifest.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    metadata["title"] = "Synthetic A319 + A321".into();
+    metadata["package_version"] = "unknown".into();
+    fs::write(&manifest, metadata.to_string()).unwrap();
+    blocked("invalid Fenix package version");
+    metadata["package_version"] = "3.1".into();
+    fs::write(&manifest, metadata.to_string()).unwrap();
+    blocked("blocked wing.ktx2");
+    fs::write(expansion.join("layout.json"), b"broken").unwrap();
+    blocked("fnx-aircraft-319-321/layout.json");
+}
+
 #[test]
 fn manifest_version_stays_on_one_preview_line() {
     let f = Fixture::new();

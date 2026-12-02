@@ -31,6 +31,9 @@ pub struct Inventory {
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PackageInventory {
     pub package_version: String,
+    /// The selected aircraft requires this package even if none of its textures change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub required_dependency: bool,
     /// Keyed by slash-separated virtual path within this package.
     #[serde(deserialize_with = "read_unique_map")]
     pub textures: BTreeMap<String, Texture>,
