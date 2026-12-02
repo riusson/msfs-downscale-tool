@@ -58,7 +58,7 @@ Use synthetic packages on a spaced Unicode path. Preview at 2K, build a new bund
 
 On the **Actions → Rust CI** page, open a successful `master` run or select **Run workflow** to build the chosen branch. The Windows job also runs on pull requests. Its artifact is available for seven days; the name identifies the Cargo version, Windows x64, source commit and run attempt. These are unsigned test builds, not public releases.
 
-Extract the ZIP. It contains only `msfs-downscale-gui.exe` and `msfs-downscale-gui.exe.sha256`. The run summary gives the SHA-256 of the **executable**. To verify it, compare that value with `Get-FileHash .\msfs-downscale-gui.exe -Algorithm SHA256` in PowerShell.
+Extract the ZIP. It contains only `msfs-downscale-gui-v<version>-windows-x64.exe` and its matching `.exe.sha256` file. The run summary gives the SHA-256 of the **executable**. To verify version 0.1.0, for example, compare that value with `Get-FileHash .\msfs-downscale-gui-v0.1.0-windows-x64.exe -Algorithm SHA256` in PowerShell.
 
 Double-click the executable on 64-bit Windows with an OpenGL 2.0+ graphics driver and the x64 Microsoft Visual C++ runtime. The executable includes the hash-checked Microsoft DirectXTex converter and MIT notice. No development tools, separate converter installation or runtime download are needed. To remove the app, close it and delete the executable. Generated packs and `%LOCALAPPDATA%\msfs-downscale\logs` remain; disable a pack in your add-on manager before deleting it.
 

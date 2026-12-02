@@ -112,13 +112,15 @@ jobs:
         run: |
           $commit = git rev-parse HEAD
           $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          $name = "msfs-downscale-gui-$version-windows-x64-$($commit.Substring(0, 12))"
+          $name = "msfs-downscale-gui-v$version-windows-x64"
+          $filename = "$name.exe"
           $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'portable-gui')
-          $exe = Join-Path $dir.FullName 'msfs-downscale-gui.exe'
+          $exe = Join-Path $dir.FullName $filename
           Copy-Item -LiteralPath $env:PACKAGED_GUI -Destination $exe
           $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  msfs-downscale-gui.exe" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
-          "name=$name" >> $env:GITHUB_OUTPUT
+          "$hash  $filename" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+          "filename=$filename" >> $env:GITHUB_OUTPUT
+          "name=$name-$($commit.Substring(0, 12))" >> $env:GITHUB_OUTPUT
           "Portable Windows x64 GUI **$version** from ``$commit``. Executable SHA-256: ``$hash``." >> $env:GITHUB_STEP_SUMMARY
           rustc -Vv
       - name: Retain the portable GUI for testing
@@ -126,7 +128,7 @@ jobs:
         with:
           name: ${{ steps.package.outputs.name }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/portable-gui/msfs-downscale-gui.exe
-            ${{ runner.temp }}/portable-gui/msfs-downscale-gui.exe.sha256
+            ${{ runner.temp }}/portable-gui/${{ steps.package.outputs.filename }}
+            ${{ runner.temp }}/portable-gui/${{ steps.package.outputs.filename }}.sha256
           if-no-files-found: error
           retention-days: 7
