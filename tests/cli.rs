@@ -404,23 +404,25 @@ fn cross_mount_paths_fail_before_preview_or_build_scans_the_package() {
 }
 
 #[test]
-fn blockers_print_reasons_and_do_not_create_output() {
+fn resize_preview_needs_no_converter_and_missing_tool_cannot_publish() {
     let f = Fixture::new();
     let source = f.package(
         "unknown",
         &[("panel.ktx2", &ktx2::texture(133, 4096, 8, 1, &[]))],
     );
     let output = f.0.join("bundle");
-    let preview = stdout(command("preview", &source, &output).output().unwrap(), 3);
-    assert!(preview.contains("blocked panel.ktx2") && preview.contains("re-encoding required"));
-    assert!(!preview.contains("Plan ID:"));
-    stdout(
-        command("build", &source, &output)
-            .args(["--expect-plan", "unapproved"])
-            .output()
-            .unwrap(),
-        3,
-    );
+    let preview = stdout(command("preview", &source, &output).output().unwrap(), 0);
+    assert!(preview.contains("resize to 2048x4") && preview.contains("--texconv"));
+    let id = preview
+        .lines()
+        .find_map(|l| l.strip_prefix("Plan ID: "))
+        .unwrap();
+    let result = command("build", &source, &output)
+        .args(["--expect-plan", id])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("texconv"));
     let overlap = command("preview", &source, &source.join("child"))
         .output()
         .unwrap();

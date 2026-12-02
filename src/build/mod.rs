@@ -1,5 +1,6 @@
 //! Build an inactive local bundle from an approved Aggressive preview.
 mod platform;
+use crate::converter::Converter;
 
 use crate::formats::ktx2::Ktx2;
 use crate::inventory::{self, InventoryError, open_source_file, validate_roots};
@@ -116,6 +117,7 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
     // Include the saved preview, metadata, layout paths and per-entry slack.
     let mut bytes = 64 * 1024 + serde_json::to_vec_pretty(plan)?.len() as u64;
     let mut changed = false;
+    let mut scratch = 0u64;
     for (id, rows) in &plan.packages {
         let package = &inventory.packages[id];
         bytes = bytes.saturating_add(package.files["manifest.json"].size);
@@ -126,7 +128,7 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
                     row.reason
                 )));
             }
-            if !matches!(row.action, TextureAction::RetainMipTail { .. }) {
+            if !row.action.writes_texture() {
                 continue;
             }
             changed = true;
@@ -135,7 +137,15 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
                 .payload_estimate
                 .as_ref()
                 .ok_or_else(|| invalid("missing mip estimate"))?;
-            // The retained container needs no larger index or metadata than its source.
+            if let TextureAction::Resize { mip_count, .. } = row.action {
+                bytes = bytes.saturating_add(u64::from(mip_count) * 24 + 16);
+                scratch = scratch.max(
+                    payload
+                        .source_payload_bytes
+                        .saturating_add(payload.result_payload_bytes)
+                        .saturating_add(8192),
+                );
+            }
             let size = file.size - payload.source_payload_bytes + payload.result_payload_bytes;
             bytes = bytes
                 .saturating_add(size)
@@ -150,7 +160,7 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
     if !changed {
         return Err(invalid_input("no textures to replace"));
     }
-    Ok(bytes)
+    Ok(bytes.saturating_add(scratch))
 }
 
 // Anchor creation to the existing, resolved prefix. If a missing component
@@ -237,12 +247,40 @@ pub fn build_aggressive_by_id(
     work: &Path,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<BuildReport> {
-    build(
+    build_with_texconv(
         sources,
         max_dimension,
         expected_id,
         destination,
         work,
+        None,
+        cancelled,
+    )
+}
+
+/// Query the pinned backend without launching it. Each vkFormat is supported as
+/// both input and output; the planner also checks the texture's transfer/alpha flags.
+pub fn converter_formats(texconv: Option<&Path>) -> io::Result<&'static [u32]> {
+    Converter::detect(texconv)?;
+    Ok(&[133, 137, 139, 142, 145])
+}
+
+/// The explicit converter path is only inspected if the approved plan needs a resize.
+pub fn build_with_texconv(
+    sources: &[PathBuf],
+    max_dimension: u32,
+    expected_id: &str,
+    destination: &Path,
+    work: &Path,
+    texconv: Option<&Path>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<BuildReport> {
+    build(
+        sources,
+        (max_dimension, expected_id),
+        destination,
+        work,
+        || Converter::detect(texconv),
         |_| cancelled(),
         platform::available,
     )
@@ -257,10 +295,10 @@ enum Checkpoint {
 
 fn build(
     sources: &[PathBuf],
-    max_dimension: u32,
-    expected_id: &str,
+    (max_dimension, expected_id): (u32, &str),
     destination: &Path,
     work: &Path,
+    load: impl FnOnce() -> io::Result<Converter>,
     cancelled: impl Fn(Checkpoint) -> bool,
     available: impl FnOnce(&Dir) -> io::Result<u64>,
 ) -> io::Result<BuildReport> {
@@ -300,6 +338,16 @@ fn build(
             "plan ID differs; run preview again and review its changes",
         ));
     }
+    let mut converter = None;
+    if let Some((path, _)) = fresh
+        .packages
+        .values()
+        .flatten()
+        .find(|(_, row)| matches!(row.action, TextureAction::Resize { .. }))
+    {
+        converter =
+            Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
+    }
     check(Checkpoint::Building)?;
     validate_roots(sources, &writable).map_err(local)?;
     let work = materialize(&std::path::absolute(work)?)?;
@@ -337,9 +385,15 @@ fn build(
     }
     bundle.create_dir(&package_name)?;
     let output = bundle.open_dir(&package_name)?;
-    write_package(sources, &fresh, &inventory, &output, || {
-        check(Checkpoint::Building)
-    })?;
+    let resized = write_package(
+        sources,
+        &fresh,
+        &inventory,
+        &output,
+        &stage,
+        converter.as_ref(),
+        || check(Checkpoint::Building),
+    )?;
     write_json(&bundle, "plan.json", &fresh)?;
     write_bytes(
         &bundle,
@@ -353,10 +407,17 @@ fn build(
         .as_bytes(),
     )?;
 
-    let (report, verified_sources) =
+    let (mut report, verified_sources) =
         validation::verify_stage(sources, &fresh, &inventory, &bundle, &output, || {
             check(Checkpoint::Building)
         })?;
+    if report.resized_sha256 != resized {
+        return Err(invalid("resized output changed during staging"));
+    }
+    report.converter = converter.as_ref().map(|c| c.id().into());
+    if report.converter.as_deref() == Some(crate::converter::PIN) {
+        report.validation.native_converter = crate::models::ValidationStatus::Passed;
+    }
     write_json(&bundle, "build-report.json", &report)?;
     check(Checkpoint::Building)?;
     verified_sources
@@ -407,8 +468,11 @@ fn write_package(
     fresh: &Plan,
     inventory: &Inventory,
     output: &Dir,
+    stage: &Dir,
+    converter: Option<&Converter>,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<BTreeMap<String, String>> {
+    let mut resized = BTreeMap::new();
     let mut layout = Vec::new();
     let mut dependencies = BTreeMap::new();
     let mut minimum = None;
@@ -424,12 +488,30 @@ fn write_package(
             .ok_or_else(|| invalid("selected package changed"))?;
         let previous_count = layout.len();
         for (path, row) in &fresh.packages[id] {
-            let TextureAction::RetainMipTail { first_level, .. } = row.action else {
+            if !row.action.writes_texture() {
                 continue;
-            };
+            }
             check()?;
             let item = stage_file(source, output, path, |input, file| {
-                Ktx2::read(input)?.write_mip_tail(first_level, file)
+                let mut src = Ktx2::read(input)?;
+                match row.action {
+                    TextureAction::RetainMipTail { first_level, .. } => {
+                        src.write_mip_tail(first_level, file)
+                    }
+                    TextureAction::Resize {
+                        source_level,
+                        target,
+                        mip_count,
+                    } => {
+                        let surface = src.surface(target, mip_count)?;
+                        let hash = converter
+                            .ok_or_else(|| invalid("missing resize backend"))?
+                            .resize(src, source_level, surface, stage, file, &check)?;
+                        resized.insert(path.clone(), hash);
+                        Ok(())
+                    }
+                    _ => Err(invalid("unexpected replacement method")),
+                }
             })?;
             layout.push(item);
             if let Some(sidecar) = &package.files[path].sidecar {
@@ -463,7 +545,8 @@ fn write_package(
     if let Some((_, version)) = minimum {
         manifest["minimum_game_version"] = version.into();
     }
-    write_json(output, "manifest.json", &manifest)
+    write_json(output, "manifest.json", &manifest)?;
+    Ok(resized)
 }
 
 #[cfg(test)]

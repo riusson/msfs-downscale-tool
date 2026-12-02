@@ -56,6 +56,15 @@ fn edit(path: PathBuf, change: impl FnOnce(&mut Value)) {
 }
 
 #[test]
+fn v2_mip_only_bundle_still_verifies_against_current_preview() {
+    let overlay = Overlay::new();
+    edit(overlay.bundle.join("plan.json"), |doc| {
+        doc["rule_revision"] = "aggressive-v2".into()
+    });
+    overlay.verify(true).unwrap();
+}
+
+#[test]
 fn early_report_read_requires_a_regular_file_in_the_bundle() {
     let overlay = Overlay::new();
     let report = overlay.bundle.join("build-report.json");

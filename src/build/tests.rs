@@ -25,6 +25,70 @@ fn json_file(path: PathBuf) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+#[test]
+fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication() {
+    use crate::formats::dds::Surface;
+    let f = Fixture::new();
+    let sources = [f.package(
+        "mixed",
+        &[
+            (TEXTURE, &ktx2::texture(142, 65, 33, 2, b"\x04\0\0\0k\0v\0")),
+            (SIDECAR, br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
+            ("tail.ktx2", &ktx2::texture(137, 32, 16, 3, &[])),
+        ],
+    )];
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let work = f.0.join("work");
+    let dest = f.0.join("out");
+    let run = |fake| {
+        build(
+            &sources,
+            (8, &plan_id(&plan).unwrap()),
+            &dest,
+            &work,
+            || Ok(Converter::Fake(fake)),
+            |_| false,
+            platform::available,
+        )
+    };
+    fn fake(dir: &Dir, surface: Surface) -> io::Result<()> {
+        let input = dir.read("source.dds")?;
+        assert_eq!(u32::from_le_bytes(input[16..20].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(input[128..132].try_into().unwrap()), 84);
+        let mut out = dir.create("source_resized.dds")?;
+        surface.write_header(&mut out)?;
+        for (i, len) in surface.lengths()?.into_iter().enumerate() {
+            out.write_all(&vec![i as u8; len as usize])?;
+        }
+        Ok(())
+    }
+    assert!(run(|d, _| d.write("source_resized.dds", b"bad DDS")).is_err());
+    assert!(!dest.exists() && fs::read_dir(&work).unwrap().count() == 0);
+    let report = run(fake).unwrap();
+    assert_eq!(report.written_textures, 2);
+    assert_eq!(report.resized_sha256.len(), 1);
+    for full in [false, true] {
+        validation::verify_completed(&sources, &plan, &inventory, &dest, full).unwrap();
+    }
+    let path = package_dir(&dest).join(TEXTURE);
+    let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    assert!(
+        validation::verify_completed(&sources, &plan, &inventory, &dest, true)
+            .unwrap_err()
+            .to_string()
+            .contains("build-report")
+    );
+}
+
 fn package_dir(bundle: &Path) -> PathBuf {
     fs::read_dir(bundle)
         .unwrap()
@@ -121,10 +185,10 @@ fn rejects_blocked_forged_stale_and_low_space_before_staging() {
     plan = plan_aggressive(&sources, 8).unwrap();
     let err = build(
         &sources,
-        plan.max_dimension,
-        &plan_id(&plan).unwrap(),
+        (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |_| false,
         |_| Ok(0),
     )
@@ -183,10 +247,10 @@ fn cross_volume_build_stops_before_space_check_or_staging() {
         .join("missing/overlay");
     let error = build(
         &sources,
-        8,
-        "unapproved",
+        (8, "unapproved"),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |_| false,
         |_| panic!("space check must not run for cross-volume paths"),
     )
@@ -252,10 +316,10 @@ fn writable_directory_handles_do_not_authorize_retargeted_output() {
     let moved = sources[0].join("moved-parent");
     let err = build(
         &sources,
-        plan.max_dimension,
-        &plan_id(&plan).unwrap(),
+        (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |checkpoint| {
             if checkpoint == Checkpoint::BeforePublish {
                 fs::rename(&parent, &moved).unwrap();
@@ -311,10 +375,10 @@ fn sources_are_guarded_during_the_final_stamp_walk() {
     let dest = f.0.join("second");
     let result = build(
         &sources,
-        plan.max_dimension,
-        &plan_id(&plan).unwrap(),
+        (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |checkpoint| {
             if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
                 #[cfg(unix)]
@@ -358,10 +422,10 @@ fn package_swap_during_final_stamps_never_publishes_a_substitute() {
     let tried = Cell::new(false);
     let result = build(
         &sources,
-        plan.max_dimension,
-        &plan_id(&plan).unwrap(),
+        (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |checkpoint| {
             if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
                 let stage = fs::read_dir(&work).unwrap().next().unwrap().unwrap().path();
@@ -406,10 +470,10 @@ fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() 
         let started_walk = Cell::new(false);
         let error = build(
             &sources,
-            plan.max_dimension,
-            &plan_id(&plan).unwrap(),
+            (plan.max_dimension, &plan_id(&plan).unwrap()),
             &dest,
             &work,
+            || panic!("mip-only build queried converter"),
             |checkpoint| match checkpoint {
                 Checkpoint::CheckingSourceStamp => started_walk.replace(true) && stop == checkpoint,
                 Checkpoint::BeforePublish => stop == checkpoint,

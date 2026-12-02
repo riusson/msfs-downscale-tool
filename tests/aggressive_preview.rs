@@ -46,7 +46,7 @@ fn uncatalogued_package_applies_2k_cap_to_unknown_and_cockpit_textures() {
     assert_eq!(plan.schema_version, SchemaVersion::V1);
     assert_eq!(plan.mode, Mode::Aggressive);
     assert_eq!(plan.max_dimension, 2048);
-    assert_eq!(plan.rule_revision, "aggressive-v2");
+    assert_eq!(plan.rule_revision, "aggressive-v3");
     let rows = &plan.packages["unlisted-aircraft"];
     assert_eq!(rows.len(), 4);
     assert_eq!(rows["textures/000.ktx2"].action, retain(1, 2048, 2048));
@@ -118,7 +118,7 @@ fn last_retained_level_must_agree_with_preserved_metadata() {
 }
 
 #[test]
-fn missing_mips_and_corruption_block_while_unsupported_inputs_are_exclusions() {
+fn missing_mips_resize_corruption_blocks_and_unsupported_inputs_are_excluded() {
     let installation = Installation::new();
     let mut array = ktx2::texture(133, 32, 8, 3, &[]);
     array[32..36].copy_from_slice(&1u32.to_le_bytes()); // one-layer array
@@ -140,8 +140,6 @@ fn missing_mips_and_corruption_block_while_unsupported_inputs_are_exclusions() {
     let plan = plan_aggressive(&[package], 7).unwrap();
     let rows = &plan.packages["mixed"];
     for path in [
-        "single.ktx2",
-        "partial.ktx2",
         "truncated.ktx2",
         "array-without-index.ktx2",
         "array-with-short-payload.ktx2",
@@ -150,9 +148,21 @@ fn missing_mips_and_corruption_block_while_unsupported_inputs_are_exclusions() {
         assert!(rows[path].payload_estimate.is_none(), "{path}");
         assert!(!rows[path].reason.is_empty(), "{path}");
     }
-    for path in ["single.ktx2", "partial.ktx2"] {
-        assert!(rows[path].reason.contains("re-encoding required"));
+    for (path, source_level, mip_count) in [("single.ktx2", 0, 1), ("partial.ktx2", 1, 3)] {
+        assert_eq!(
+            rows[path].action,
+            TextureAction::Resize {
+                source_level,
+                target: Dimensions {
+                    width: 7,
+                    height: 4
+                },
+                mip_count
+            }
+        );
     }
+    assert_payload(&rows["single.ktx2"], 256, 16, 16);
+    assert_payload(&rows["partial.ktx2"], 320, 32, 32);
     assert!(rows["truncated.ktx2"].reason.contains("truncated"));
     assert!(
         rows["array-without-index.ktx2"]

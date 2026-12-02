@@ -2,7 +2,8 @@
 use crate::formats::ktx2::{CapFit, Ktx2, Ktx2ReadError};
 use crate::inventory::{self, InventoryError};
 use crate::models::{
-    Decision, FileKind, Inventory, Mode, PayloadEstimate, Plan, SCHEMA_VERSION, TextureAction,
+    Decision, Dimensions, FileKind, Inventory, Mode, PayloadEstimate, Plan, SCHEMA_VERSION,
+    TextureAction,
 };
 use std::{
     collections::BTreeMap,
@@ -12,7 +13,7 @@ use std::{
     path::PathBuf,
 };
 
-pub const RULE_REVISION: &str = "aggressive-v2";
+pub const RULE_REVISION: &str = "aggressive-v3";
 
 fn single_level_sidecar_blocker(mut file: &File) -> io::Result<Option<&'static str>> {
     const LIMIT: u64 = 1024 * 1024;
@@ -91,45 +92,80 @@ fn inspect(file: &File, cap: u32) -> io::Result<Decision> {
         Err(Ktx2ReadError::Io(error)) => return Err(error),
     };
     let source_payload_bytes = texture.total_payload_bytes();
-    let (action, reason, result_payload_bytes, overlay_payload_bytes) =
-        match texture.fit_cap(cap)? {
-            CapFit::Keep { dimensions } => (
-                TextureAction::Keep { dimensions },
-                "base level fits the cap",
-                source_payload_bytes,
-                0,
-            ),
-            CapFit::RetainMipTail {
-                first_level,
-                target,
-            } => {
-                if texture.texture().mip_count - first_level == 1 && texture.has_asobo_flags() {
-                    return Ok(decision(
-                        TextureAction::Blocked,
-                        "cannot establish single-level mip policy for embedded ASOBO_flags",
-                    ));
-                }
-                let mut retained = 0;
-                for level in first_level..texture.texture().mip_count {
-                    retained += texture.payload_length(level)?;
-                }
-                (
-                    TextureAction::RetainMipTail {
-                        first_level,
-                        target,
-                    },
-                    "retain the largest stored mip that fits the cap and all smaller levels",
-                    retained,
-                    retained,
-                )
-            }
-            CapFit::ReencodingRequired { .. } => {
+    let (action, reason, result_payload_bytes, overlay_payload_bytes) = match texture
+        .fit_cap(cap)?
+    {
+        CapFit::Keep { dimensions } => (
+            TextureAction::Keep { dimensions },
+            "base level fits the cap",
+            source_payload_bytes,
+            0,
+        ),
+        CapFit::RetainMipTail {
+            first_level,
+            target,
+        } => {
+            if texture.texture().mip_count - first_level == 1 && texture.has_asobo_flags() {
                 return Ok(decision(
                     TextureAction::Blocked,
-                    "no stored mip fits the cap; re-encoding required",
+                    "cannot establish single-level mip policy for embedded ASOBO_flags",
                 ));
             }
-        };
+            let mut retained = 0;
+            for level in first_level..texture.texture().mip_count {
+                retained += texture.payload_length(level)?;
+            }
+            (
+                TextureAction::RetainMipTail {
+                    first_level,
+                    target,
+                },
+                "retain the largest stored mip that fits the cap and all smaller levels",
+                retained,
+                retained,
+            )
+        }
+        CapFit::ReencodingRequired { dimensions } => {
+            let longest = u64::from(dimensions.width.max(dimensions.height));
+            let scale =
+                |n: u32| ((u64::from(n) * u64::from(cap) + longest / 2) / longest).max(1) as u32;
+            let target = Dimensions {
+                width: scale(dimensions.width),
+                height: scale(dimensions.height),
+            };
+            let source_level = texture.texture().mip_count - 1;
+            let mip_count = if source_level == 0 {
+                1
+            } else {
+                cap.ilog2() + 1
+            };
+            if mip_count == 1 && source_level != 0 && texture.has_asobo_flags() {
+                return Ok(decision(
+                    TextureAction::Blocked,
+                    "cannot reduce mip count to one with embedded ASOBO_flags",
+                ));
+            }
+            let surface = match texture.surface(target, mip_count) {
+                Ok(surface) => surface,
+                Err(e) => return Ok(decision(TextureAction::Blocked, e.to_string())),
+            };
+            let bytes = surface
+                .lengths()?
+                .iter()
+                .try_fold(0u64, |sum, n| sum.checked_add(*n))
+                .ok_or_else(|| io::Error::other("converted payload size overflow"))?;
+            (
+                TextureAction::Resize {
+                    source_level,
+                    target,
+                    mip_count,
+                },
+                "resize with pinned Windows texconv",
+                bytes,
+                bytes,
+            )
+        }
+    };
     Ok(Decision {
         action,
         reason: reason.into(),
@@ -206,10 +242,15 @@ pub(crate) fn aggressive_snapshot(
                         "DDS source textures are unsupported",
                     ),
                 );
-            } else if let Some(row) = rows.get_mut(path)
-                && let TextureAction::RetainMipTail { first_level, .. } = row.action
-            {
-                if package.textures[path].mip_count - first_level == 1
+            } else if let Some(row) = rows.get_mut(path) {
+                let count = match row.action {
+                    TextureAction::RetainMipTail { first_level, .. } => {
+                        package.textures[path].mip_count - first_level
+                    }
+                    TextureAction::Resize { mip_count, .. } => mip_count,
+                    _ => continue,
+                };
+                if count == 1
                     && let Some(sidecar) = &file.sidecar
                     && let Some(reason) = sidecar_blockers.get(id).and_then(|b| b.get(sidecar))
                 {

@@ -9,8 +9,7 @@ use crate::inventory::{
     self, GuardedScan, InventoryError, open_source_file, validate_virtual_path,
 };
 use crate::models::{
-    BuildReport, Dimensions, Inventory, Plan, SCHEMA_VERSION, TextureAction, Validation,
-    ValidationStatus,
+    BuildReport, Inventory, Plan, SCHEMA_VERSION, TextureAction, Validation, ValidationStatus,
 };
 use cap_tempfile::{
     ambient_authority,
@@ -425,7 +424,7 @@ fn verify_bundle<T>(
         for (path, row) in rows {
             match row.action {
                 TextureAction::Blocked => return Err(invalid(format!("blocked: {id}/{path}"))),
-                TextureAction::RetainMipTail { .. } => (),
+                TextureAction::RetainMipTail { .. } | TextureAction::Resize { .. } => (),
                 _ => continue,
             }
             let source = package
@@ -465,9 +464,22 @@ fn verify_bundle<T>(
         ));
     }
     check_tree(bundle, tree)?;
-    let saved: Plan = bounded_json(bundle, "plan.json", plan_byte_limit(plan)?, |r| {
+    let mut saved: Plan = bounded_json(bundle, "plan.json", plan_byte_limit(plan)?, |r| {
         serde_json::from_reader(r)
     })?;
+    // V2 completed bundles could contain only byte-exact mip tails. Compare
+    // every decision and source identity, allowing only the revision to differ.
+    if staged_output.is_none()
+        && saved.rule_revision == "aggressive-v2"
+        && plan.rule_revision == crate::planning::RULE_REVISION
+        && !plan
+            .packages
+            .values()
+            .flat_map(|rows| rows.values())
+            .any(|r| matches!(r.action, TextureAction::Resize { .. }))
+    {
+        saved.rule_revision.clone_from(&plan.rule_revision);
+    }
     if saved != *plan {
         return Err(invalid("plan.json differs from approved plan"));
     }
@@ -481,8 +493,17 @@ fn verify_bundle<T>(
         source_fingerprint: plan.source_fingerprint.clone(),
         written_textures: 0,
         written_texture_bytes: 0,
+        resized_sha256: BTreeMap::new(),
+        converter: None,
         validation: Validation::default(),
     };
+    for (path, row) in plan.packages.values().flatten() {
+        if matches!(row.action, TextureAction::Resize { .. }) {
+            report
+                .resized_sha256
+                .insert(path.clone(), crate::converter::digest(output.open(path)?)?);
+        }
+    }
     let total = verify_layout(&output, files, &mut report)?;
     verify_manifest(
         &output,
@@ -499,8 +520,7 @@ fn compare(
     path: &str,
     source: &File,
     inventoried: Option<&crate::models::Texture>,
-    first: u32,
-    target: Dimensions,
+    action: &TextureAction,
     check: &impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let compare = || {
@@ -518,7 +538,16 @@ fn compare(
             }
         }
         let mut dst = Ktx2::read(output.open(path)?)?;
-        src.verify_tail(&mut dst, first, target, check)
+        match *action {
+            TextureAction::RetainMipTail {
+                first_level,
+                target,
+            } => src.verify_tail(&mut dst, first_level, target, check),
+            TextureAction::Resize {
+                target, mip_count, ..
+            } => src.verify_resize(&dst, target, mip_count),
+            _ => Err(invalid("unexpected replacement method")),
+        }
     };
     compare().map_err(|e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}")))
 }
@@ -536,14 +565,11 @@ fn verify_guarded(
         |path, _| check().map_err(|_| InventoryError::at("verification cancelled", path)),
         |id, path, _, input| {
             if let Some(row) = plan.packages.get(id).and_then(|rows| rows.get(path))
-                && let TextureAction::RetainMipTail {
-                    first_level,
-                    target,
-                } = row.action
-                && let Err(e) = compare(output, path, input, None, first_level, target, check)
+                && row.action.writes_texture()
+                && let Err(e) = compare(output, path, input, None, &row.action, check)
             {
                 detail = Some(e);
-                return Err(InventoryError::at("retained mip verification failed", path));
+                return Err(InventoryError::at("texture verification failed", path));
             }
             Ok(())
         },
@@ -617,7 +643,10 @@ pub fn verify_completed_with_cancel(
         return Err(invalid("inventory differs from approved snapshot"));
     }
     let bundle = Dir::open_ambient_dir(bundle, ambient_authority())?;
-    let saved: BuildReport = bounded_json(&bundle, "build-report.json", FIXED_JSON_BYTES, |r| {
+    let limit = metadata_byte_limit(approved.packages.values().flatten().filter_map(
+        |(path, row)| matches!(row.action, TextureAction::Resize { .. }).then_some(path.as_str()),
+    ));
+    let saved: BuildReport = bounded_json(&bundle, "build-report.json", limit, |r| {
         serde_json::from_reader(r)
     })?;
     if saved.source_fingerprint != approved.source_fingerprint {
@@ -628,7 +657,7 @@ pub fn verify_completed_with_cancel(
     let mut replacements = Vec::new();
     for (id, rows) in &approved.packages {
         for (path, row) in rows {
-            if matches!(row.action, TextureAction::RetainMipTail { .. }) {
+            if row.action.writes_texture() {
                 replacements.push((id.as_str(), path.as_str()));
             }
         }
@@ -650,11 +679,7 @@ pub fn verify_completed_with_cancel(
                     .get(id)
                     .ok_or_else(|| invalid(format!("missing plan for {id}")))?;
                 for (path, row) in rows {
-                    if let TextureAction::RetainMipTail {
-                        first_level,
-                        target,
-                    } = row.action
-                    {
+                    if row.action.writes_texture() {
                         let expected = inventory
                             .packages
                             .get(id)
@@ -663,15 +688,7 @@ pub fn verify_completed_with_cancel(
                                 invalid(format!("missing texture inventory for {id}/{path}"))
                             })?;
                         let src = open_source_file(root, path).map_err(local)?;
-                        compare(
-                            output,
-                            path,
-                            &src,
-                            Some(expected),
-                            first_level,
-                            target,
-                            &check,
-                        )?;
+                        compare(output, path, &src, Some(expected), &row.action, &check)?;
                     }
                 }
             }
@@ -681,14 +698,33 @@ pub fn verify_completed_with_cancel(
         scan.check_stamps(&cancelled).map_err(local)?;
         report.validation.full_source_hashes = ValidationStatus::Passed;
     }
-    if saved.written_textures != report.written_textures
+    if !report.resized_sha256.is_empty() {
+        report.converter = Some(crate::converter::PIN.into());
+        #[cfg(test)]
+        if saved.converter.as_deref() == Some("synthetic-test-backend") {
+            report.converter.clone_from(&saved.converter);
+        }
+    }
+    for (path, hash) in &report.resized_sha256 {
+        if saved.resized_sha256.get(path) != Some(hash) {
+            return Err(invalid(format!(
+                "build-report.json: resized SHA-256 differs for {path}"
+            )));
+        }
+    }
+    let native_at_build = if report.converter.as_deref() == Some(crate::converter::PIN) {
+        ValidationStatus::Passed
+    } else {
+        ValidationStatus::NotRun
+    };
+    if saved.resized_sha256.len() != report.resized_sha256.len()
+        || saved.converter != report.converter
+        || saved.written_textures != report.written_textures
         || saved.written_texture_bytes != report.written_texture_bytes
-        || saved.validation.native_converter != ValidationStatus::NotRun
+        || saved.validation.native_converter != native_at_build
         || saved.validation.simulator != ValidationStatus::NotRun
     {
-        return Err(invalid(
-            "build-report.json differs from verified mip-only output",
-        ));
+        return Err(invalid("build-report.json differs from verified output"));
     }
     check()?;
     Ok(report)

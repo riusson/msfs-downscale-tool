@@ -57,4 +57,25 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             echo "SKIP: native Windows junction and case lookup require a Windows filesystem."
           fi
-          echo "SKIP: real conversion is deferred to the separately gated Windows lane in issue #7."
+          echo "Native texconv is tested separately on Windows."
+
+  windows-conversion:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /src/
+            /tests/
+      - name: Verify the official DirectXTex binary and exercise synthetic BC surfaces
+        shell: pwsh
+        run: |
+          $env:MSFS_TEST_TEXCONV = Join-Path $env:RUNNER_TEMP 'texconv.exe'
+          Invoke-WebRequest 'https://github.com/microsoft/DirectXTex/releases/download/may2026/texconv.exe' -OutFile $env:MSFS_TEST_TEXCONV
+          if ((Get-FileHash $env:MSFS_TEST_TEXCONV -Algorithm SHA256).Hash -ne 'dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06') { throw 'Unexpected texconv SHA-256' }
+          cargo test --locked --test native_conversion -- --ignored
+          exit $LASTEXITCODE

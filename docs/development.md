@@ -55,6 +55,10 @@ if ($LASTEXITCODE -eq 0) { & $cli verify --source $source --output $output }
 
 Preview and build check the work and output locations before scanning the aircraft. Put the work directory on the output volume (on Linux, use the same mount, even for bind mounts of the same filesystem). Neither directory needs to exist yet.
 
+If preview lists `resize`, obtain **texconv.exe (x64)** from the [Microsoft DirectXTex may2026 release](https://github.com/microsoft/DirectXTex/releases/tag/may2026). Add `--texconv 'D:\Tools\DirectXTex\texconv.exe'` to the Windows **build** command. The executable must match the upstream asset SHA-256 `dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06`. The app does not search PATH, download, install or bundle it. The upstream [licence](https://github.com/microsoft/DirectXTex/blob/may2026/LICENSE) applies to DirectXTex. CI retrieves the pinned binary for Windows testing only; it is not redistributed.
+
+Resizing uses the smallest stored mip, scales the longest side to the cap, and rounds the other side to the nearest pixel (at least one). A single-mip texture stays single-mip; a partial chain gets a complete chain below the resized top. DFD/KVD and sidecars are copied unchanged. Unsupported transfer/alpha combinations block the plan. Linux can preview resize rows and verify converted bundles, but cannot build a plan requiring texconv. Verification compares the result with the approved dimensions, mip count, source metadata and recorded KTX2 SHA-256; it does not rerun lossy compression.
+
 Preview writes nothing. It lists changes, kept textures, exclusions, blockers, and estimated compressed mip bytes. That estimate excludes sidecars, headers, padding and package metadata. Build checks the reviewed plan ID during its own source scan, then stages and independently verifies the files before publishing a new bundle.
 
 Verify compares the current source snapshot with the one recorded in the bundle. If they differ, review a fresh preview and build to a new output directory. With matching snapshots, verify checks the saved plan, retained mip bytes, package files and full source hashes. It does not modify either directory.
@@ -77,7 +81,7 @@ Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive vo
 
 On Windows, CI copies the built CLI into a synthetic directory on the runner's temporary volume and launches it through a junction using a spaced Unicode path and different filename case. Linux explicitly skips this check. This demonstrates native path lookup; it does not test source/output containment. Add native containment cases with #2, including roots aliased through junctions. UNC shares, long paths and case-sensitive Windows directories are not exercised by the scaffold.
 
-Both jobs explicitly skip real conversion. With #7, add a separate **Windows-only** DirectXTex integration job using generated BC textures. Before any download or execution, review the upstream source, pin the release and expected checksum, and review dependency licences and redistribution terms. Verify the checksum before use; never accept an arbitrary executable URL. Until those prerequisites are met, leave the lane disabled and report the skip. It must not gate the mip-only A350 build. Portable fake-backend results are not evidence of native conversion.
+A separate Windows job runs `cargo test --locked --test native_conversion -- --ignored` with `MSFS_TEST_TEXCONV` pointing at the verified upstream executable. It uses synthetic BC textures and checks decoded channels and alpha as well as output containers. Portable fake-backend tests and Windows cross-compilation do not establish native conversion or simulator compatibility.
 
 ## Windows verification
 

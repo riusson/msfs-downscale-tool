@@ -24,11 +24,11 @@ Inventories are private local data. `InventoryError` display/debug text omits na
 
 `planning::plan_aggressive(&sources, 2048)` returns a V1 `Plan` for a positive maximum dimension. It hashes the selected packages and inspects each KTX2 on the same guarded input, even if the raw header suggests the texture fits. An invalid request, scan failure, source change detected during the scan, or read error yields no plan.
 
-Each package's rows are ordered by layout path. `keep` leaves the base texture in place; `retain_mip_tail` starts at the largest stored level that fits both axes. `unsupported` reports an exclusion (including DDS). Any `blocked` row prevents a mip-only build: its reason identifies malformed KTX2 data, a missing fitting mip that requires re-encoding, or an ambiguous texture or sidecar destination. Other rows remain visible.
+Each package's rows are ordered by layout path. `keep` leaves the base texture in place; `retain_mip_tail` starts at the largest stored level that fits both axes. `resize` requires the pinned converter and records the source level, target dimensions and output mip count. `unsupported` reports an exclusion (including DDS). Any `blocked` row prevents completion: its reason identifies malformed data, incompatible metadata or an ambiguous destination. Other rows remain visible.
 
 For KTX2, a missing index or an out-of-bounds section or mip blocks the build even when the declared texture format is unsupported. Key/value metadata above the reader's 16 MiB limit is an exclusion when its declared range fits; the reader does not allocate or inspect the oversized section.
 
-The `aggressive-v2` rule blocks a trim to one level if the companion's `Flags` includes `FL_BITMAP_MIPMAP`, its flags cannot be read (including a sidecar over 1 MiB), or the KTX2 contains opaque `ASOBO_flags`. No flags are rewritten. Retaining two or more levels does not change this mipmap policy.
+The `aggressive-v3` rule preserves the single-level checks from v2: if the companion's `Flags` includes `FL_BITMAP_MIPMAP` or its flags cannot be read (including a sidecar over 1 MiB), a single-level output is blocked. Opaque embedded `ASOBO_flags` block changing from multiple levels to one. No flags are rewritten. A completed v2 mip-only bundle can still be verified.
 
 When available, the three estimates count compressed mip payload bytes: all source levels, the levels remaining in the effective texture, and the levels the overlay would supply. A kept texture has the same source and result payload and zero overlay payload. These numbers exclude container metadata, padding and sidecars; they do not measure resident VRAM.
 

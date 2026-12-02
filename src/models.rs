@@ -104,15 +104,15 @@ pub struct Decision {
     pub payload_estimate: Option<PayloadEstimate>,
 }
 
-/// Compressed bytes estimated solely from validated stored level lengths.
+/// Compressed byte counts from validated input levels and planned BC block extents.
 /// These are neither file sizes nor estimates or measurements of resident VRAM.
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PayloadEstimate {
     /// All stored source levels.
     pub source_payload_bytes: u64,
-    /// Retained levels, including the complete source chain when kept.
+    /// All planned output levels, including the complete source chain when kept.
     pub result_payload_bytes: u64,
-    /// Zero for a kept texture; equals the result payload for a written mip tail.
+    /// Zero for a kept texture; equals the result payload for a replacement.
     pub overlay_payload_bytes: u64,
 }
 
@@ -125,6 +125,11 @@ pub enum TextureAction {
     RetainMipTail {
         first_level: u32,
         target: Dimensions,
+    },
+    Resize {
+        source_level: u32,
+        target: Dimensions,
+        mip_count: u32,
     },
     /// No build output is possible; the decision's reason explains why.
     Blocked,
@@ -139,6 +144,12 @@ pub struct Progress {
     pub total_textures: u64,
 }
 
+impl TextureAction {
+    pub fn writes_texture(&self) -> bool {
+        matches!(self, Self::RetainMipTail { .. } | Self::Resize { .. })
+    }
+}
+
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct BuildReport {
     pub schema_version: SchemaVersion,
@@ -146,6 +157,14 @@ pub struct BuildReport {
     pub written_textures: u64,
     /// On-disk texture bytes, excluding sidecars and package metadata.
     pub written_texture_bytes: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "read_unique_map"
+    )]
+    pub resized_sha256: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter: Option<String>,
     #[serde(default)]
     pub validation: Validation,
 }
