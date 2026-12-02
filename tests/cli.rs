@@ -9,7 +9,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn command(action: &str, source: &Path, output: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_msfs-downscale"));
+    let exe = std::env::var_os("MSFS_TEST_PACKAGED_CLI")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_msfs-downscale").into());
+    let mut cmd = Command::new(exe);
     cmd.arg(action)
         .arg("--source")
         .arg(source)
@@ -412,13 +414,21 @@ fn resize_preview_needs_no_converter_and_missing_tool_cannot_publish() {
     );
     let output = f.0.join("bundle");
     let preview = stdout(command("preview", &source, &output).output().unwrap(), 0);
-    assert!(preview.contains("resize to 2048x4") && preview.contains("--texconv"));
+    assert!(preview.contains("resize to 2048x4"));
+    #[cfg(not(windows))]
+    assert!(preview.contains("requires Windows") && !preview.contains("--texconv"));
+    #[cfg(all(windows, feature = "bundled-texconv"))]
+    assert!(preview.contains("bundled texconv") && !preview.contains("--texconv"));
+    #[cfg(all(windows, not(feature = "bundled-texconv")))]
+    assert!(preview.contains("--texconv PATH"));
     let id = preview
         .lines()
         .find_map(|l| l.strip_prefix("Plan ID: "))
         .unwrap();
     let result = command("build", &source, &output)
         .args(["--expect-plan", id])
+        .arg("--texconv")
+        .arg(f.0.join("missing.exe"))
         .output()
         .unwrap();
     assert!(!result.status.success());
@@ -429,6 +439,36 @@ fn resize_preview_needs_no_converter_and_missing_tool_cannot_publish() {
     assert!(String::from_utf8_lossy(&overlap.stderr).contains("overlap"));
     stdout(overlap, 3);
     assert!(!output.exists() && !f.0.join("staging").exists() && !source.join("child").exists());
+    #[cfg(all(windows, feature = "bundled-texconv"))]
+    {
+        stdout(
+            command("build", &source, &output)
+                .args(["--expect-plan", id])
+                .output()
+                .unwrap(),
+            0,
+        );
+        stdout(command("verify", &source, &output).output().unwrap(), 0);
+        let installed = f.0.join("texconv.exe");
+        fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/target/directxtex-may2026/texconv.exe"
+            ),
+            &installed,
+        )
+        .unwrap();
+        let output = f.0.join("override-bundle");
+        stdout(
+            command("build", &source, &output)
+                .args(["--expect-plan", id, "--texconv"])
+                .arg(&installed)
+                .output()
+                .unwrap(),
+            0,
+        );
+        stdout(command("verify", &source, &output).output().unwrap(), 0);
+    }
 }
 
 #[cfg(target_os = "linux")]

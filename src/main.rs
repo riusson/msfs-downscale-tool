@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
 #[command(version, about = "Build inactive Aggressive 2K overlays")]
+#[cfg_attr(all(windows, feature = "bundled-texconv"), command(after_long_help = concat!("Bundled Microsoft DirectXTex (may2026):\n", include_str!("../target/directxtex-may2026/LICENSE"))))]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -27,7 +28,7 @@ enum Command {
         /// Plan ID printed by preview.
         #[arg(long)]
         expect_plan: String,
-        /// Explicit path to the pinned Windows x64 texconv.exe (resize rows only).
+        /// Override the packaged Windows x64 texconv.exe (resize rows only).
         #[arg(long)]
         texconv: Option<PathBuf>,
     },
@@ -120,9 +121,16 @@ fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Res
                     target, mip_count, ..
                 } => {
                     changed += 1;
+                    let build_hint = if cfg!(not(windows)) {
+                        "building this resize requires Windows"
+                    } else if cfg!(feature = "bundled-texconv") {
+                        "build uses bundled texconv"
+                    } else {
+                        "pass --texconv PATH to build"
+                    };
                     write!(
                         out,
-                        "change {path}: resize to {}x{}, {mip_count} mip(s); build requires --texconv",
+                        "change {path}: resize to {}x{}, {mip_count} mip(s); {build_hint}",
                         target.width, target.height
                     )?;
                 }
@@ -273,13 +281,9 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) if cancelled() => {
-            eprintln!("Cancelled.");
-            ExitCode::from(130)
-        }
         Err(Failure(code, detail)) => {
             eprintln!("{detail}");
-            ExitCode::from(code)
+            ExitCode::from(if cancelled() { 130 } else { code })
         }
     }
 }

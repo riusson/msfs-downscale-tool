@@ -61,6 +61,9 @@ jobs:
 
   windows-conversion:
     runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,11 +74,29 @@ jobs:
             /Cargo.lock
             /src/
             /tests/
-      - name: Verify the official DirectXTex binary and exercise synthetic BC surfaces
-        shell: pwsh
+            /scripts/package-windows.ps1
+      - name: Check packaging paths and interrupted downloads
+        run: ./tests/package-windows.ps1
+      - name: Build the packaged Windows executable
         run: |
-          $env:MSFS_TEST_TEXCONV = Join-Path $env:RUNNER_TEMP 'texconv.exe'
-          Invoke-WebRequest 'https://github.com/microsoft/DirectXTex/releases/download/may2026/texconv.exe' -OutFile $env:MSFS_TEST_TEXCONV
-          if ((Get-FileHash $env:MSFS_TEST_TEXCONV -Algorithm SHA256).Hash -ne 'dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06') { throw 'Unexpected texconv SHA-256' }
-          cargo test --locked --test native_conversion -- --ignored
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'checkout [7]'
+          $null = [IO.Directory]::CreateDirectory($buildRoot)
+          Copy-Item -LiteralPath 'Cargo.toml', 'Cargo.lock', 'src', 'tests', 'scripts' -Destination $buildRoot -Recurse
+          Set-Location -LiteralPath $buildRoot
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'alternate cargo output'
+          $cli = ./scripts/package-windows.ps1
+          if ($cli -ne (Join-Path $buildRoot 'target\x86_64-pc-windows-msvc\release\msfs-downscale.exe')) {
+            throw 'Unexpected Windows package path'
+          }
+          $help = & $cli --help
+          if ($LASTEXITCODE -ne 0 -or !($help -match 'Copyright \(c\) Microsoft Corporation')) {
+            throw 'Packaged executable did not print the bundled DirectXTex notice'
+          }
+          $standalone = Join-Path $env:RUNNER_TEMP 'standalone msfs-downscale.exe'
+          Copy-Item -LiteralPath $cli -Destination $standalone
+          "MSFS_TEST_PACKAGED_CLI=$standalone" >> $env:GITHUB_ENV
+      - name: Exercise packaged conversion with and without a converter override
+        run: |
+          Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'checkout [7]')
+          cargo test --locked --release --features bundled-texconv --target x86_64-pc-windows-msvc --workspace
           exit $LASTEXITCODE

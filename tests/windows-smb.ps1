@@ -1,3 +1,4 @@
+#Requires -Version 7.0
 # Opt-in native fixture. Run in a separate elevated PowerShell process.
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()

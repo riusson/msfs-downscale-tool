@@ -52,6 +52,6 @@ The returned report describes the current verification. Structural checks and fu
 
 The Windows test suite uses synthetic junction aliases, present and missing roots, incompatible writers and a same-size in-place edit with its original modification time restored. To exercise additional host capabilities:
 
-- Run `powershell.exe -NoProfile -File tests/windows-smb.ps1` in an elevated Windows process. It creates two temporary read-only shares of a synthetic package and its parent and a nonpersistent drive mapping. It checks source-only inventory via UNC, extended UNC and the drive mapping, and rejects multi-root selections involving those shares. Exit 77 means the test was skipped.
+- Run `pwsh -NoProfile -File tests/windows-smb.ps1` in an elevated PowerShell 7 process on Windows. It creates two temporary read-only shares of a synthetic package and its parent and a nonpersistent drive mapping. It checks source-only inventory via UNC, extended UNC and the drive mapping, and rejects multi-root selections involving those shares. Exit 77 means the test was skipped.
 - Set `MSFS_TEST_SECOND_VOLUME_DIR` to an existing directory on another local volume, then run `cargo test --lib distinct_local_volumes_allow_missing_work_directory -- --ignored`. The test checks for different volume serial numbers and creates nothing on the second disk.
 - File/directory symlinks, short names where enabled, existing paths longer than 260 characters, and the behavior of other SMB servers still require native checks.

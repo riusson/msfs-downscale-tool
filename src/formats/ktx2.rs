@@ -114,6 +114,17 @@ fn mip_size(base: Dimensions, level: u32) -> Dimensions {
     }
 }
 
+pub(crate) fn mip_payload_bytes(texture: &Texture, level: u32) -> io::Result<u64> {
+    if level >= texture.mip_count || level >= u32::BITS {
+        return Err(invalid("BC mip index out of range"));
+    }
+    let size = mip_size(texture.dimensions, level);
+    let blocks = u64::from(size.width.div_ceil(4)) * u64::from(size.height.div_ceil(4));
+    blocks
+        .checked_mul(u64::from(format(texture.vk_format)?.block_bytes))
+        .ok_or_else(|| invalid("BC mip payload exceeds file size limit"))
+}
+
 /// Plan from a raw header. Level zero means keep the original dimensions;
 /// `None` means even the last stored mip exceeds the cap. This does not
 /// validate the underlying container; use [`Ktx2::read`] before building.
@@ -398,9 +409,7 @@ impl<R: Read + Seek> Ktx2<R> {
         }
         let block = u64::from(format.block_bytes);
         for (index, level) in levels.iter().enumerate() {
-            let size = mip_size(texture.dimensions, index as u32);
-            let blocks = u64::from(size.width.div_ceil(4)) * u64::from(size.height.div_ceil(4));
-            if blocks.checked_mul(block) != Some(level.length) {
+            if mip_payload_bytes(&texture, index as u32).ok() != Some(level.length) {
                 return Err(Ktx2ReadError::Malformed(format!(
                     "incorrect BC payload length at mip {index}"
                 )));

@@ -46,7 +46,7 @@ The image digest pins the tested Bookworm image. Components and locked dependenc
 
 1. Start WinBoat, choose the **Podman** backend, allocate the guest disk and complete Windows setup. Open the Windows desktop.
 2. In the guest, install Git for Windows and Microsoft's **Visual Studio Build Tools**. Select **Desktop development with C++**, including the x64/x86 MSVC build tools and a Windows SDK.
-3. Install [rustup for Windows](https://rustup.rs/) in the guest. Open a fresh PowerShell, select `rustup default stable-x86_64-pc-windows-msvc` and run `rustup component add rustfmt clippy`. To match the recorded Linux compiler exactly, select `rustup default 1.100.0-x86_64-pc-windows-msvc` before adding the components.
+3. Install [rustup for Windows](https://rustup.rs/) and PowerShell 7 in the guest. Open `pwsh`, select `rustup default stable-x86_64-pc-windows-msvc` and run `rustup component add rustfmt clippy`. To match the recorded Linux compiler exactly, select `rustup default 1.100.0-x86_64-pc-windows-msvc` before adding the components.
 4. Clone onto the guest's own disk. For the private repository, use Git Credential Manager (included with Git for Windows). In guest PowerShell:
 
    ```powershell

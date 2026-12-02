@@ -46,7 +46,7 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
             (8, &plan_id(&plan).unwrap()),
             &dest,
             &work,
-            || Ok(Converter::Fake(fake)),
+            || Ok(ConverterInput::Fake(fake)),
             |_| false,
             platform::available,
         )
@@ -95,6 +95,166 @@ fn package_dir(bundle: &Path) -> PathBuf {
         .map(|e| e.unwrap().path())
         .find(|p| p.is_dir())
         .unwrap()
+}
+
+#[test]
+fn resize_preflight_charges_only_the_simultaneous_dds_and_one_extraction() {
+    let f = Fixture::new();
+    let sources = [f.package(
+        "partial",
+        &[
+            (TEXTURE, &ktx2::texture(142, 65, 33, 2, &[])),
+            ("smaller.ktx2", &ktx2::texture(133, 16, 8, 1, &[])),
+        ],
+    )];
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let (output, scratch) = required_space(&plan, &inventory).unwrap();
+    // BC5: only level 1 (32x16) is exported; the result is 8x4 down to 1x1.
+    let one_level = 8 * 4 * 16;
+    let output_levels = (2 + 1 + 1 + 1) * 16;
+    assert_eq!(
+        plan.packages["partial"][TEXTURE]
+            .payload_estimate
+            .as_ref()
+            .unwrap()
+            .source_payload_bytes,
+        17 * 9 * 16 + one_level,
+        "preview still counts the full source chain"
+    );
+    assert_eq!(scratch, one_level + output_levels + 2 * 148 + 8192);
+    for shared in [false, true] {
+        for exe in [0, 966_480] {
+            let check = |output_free, scratch_free| {
+                check_resize_space(
+                    &Space {
+                        path: Path::new("work"),
+                        required: output,
+                        available: output_free,
+                    },
+                    Space {
+                        path: Path::new("private"),
+                        required: scratch,
+                        available: scratch_free,
+                    },
+                    exe,
+                    shared,
+                )
+            };
+            let floor = exe + if shared { output } else { 0 };
+            let exact = floor + scratch;
+            let output_free = if shared { exact } else { output };
+            check(output_free, exact).unwrap();
+            for free in [floor, exact - 1] {
+                let err = check(output_free, free).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+                assert!(
+                    err.to_string().contains(&format!(
+                        "private requires {exact} bytes; {free} bytes available"
+                    )),
+                    "{err}"
+                );
+            }
+            if !shared {
+                let err = check(output - 1, exact).unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!(
+                        "work requires {output} bytes; {} bytes available",
+                        output - 1
+                    )),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "bundled-texconv"))]
+#[test]
+fn bundled_resize_charges_private_storage_and_cleans_up_on_error_and_cancel() {
+    use crate::inventory::windows::final_path;
+    use std::cell::RefCell;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS;
+    let f = Fixture::new();
+    let sources = [f.package(
+        "synthetic",
+        &[("panel.ktx2", &ktx2::texture(133, 32, 16, 1, &[]))],
+    )];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let work = f.0.join("work");
+    let dest = f.0.join("out");
+    for (low_space, cancel, lock) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (false, true, true),
+    ] {
+        let private = RefCell::new(None::<PathBuf>);
+        let held = RefCell::new(None);
+        let err = build(
+            &sources,
+            (8, &plan_id(&plan).unwrap()),
+            &dest,
+            &work,
+            || ConverterInput::detect(None),
+            |_| {
+                private.borrow().as_ref().is_some_and(|p| {
+                    if lock && held.borrow().is_none() {
+                        held.replace(Some(
+                            File::options()
+                                .write(true)
+                                .create_new(true)
+                                .share_mode(0)
+                                .open(p.join("held-open"))
+                                .unwrap(),
+                        ));
+                    }
+                    cancel
+                        && p.join("texconv.exe").exists()
+                        && fs::read_dir(p)
+                            .unwrap()
+                            .any(|e| e.unwrap().path().join("source.dds").is_file())
+                })
+            },
+            |dir| {
+                let path = final_path(&dir.try_clone()?.into_std_file(), VOLUME_NAME_DOS)?;
+                if path == fs::canonicalize(&work)? {
+                    return Ok(u64::MAX);
+                }
+                assert!(!path.starts_with(fs::canonicalize(&work)?));
+                assert_eq!(
+                    fs::read_dir(&path)?.count(),
+                    0,
+                    "preflight before extraction"
+                );
+                private.replace(Some(path));
+                Ok(if low_space { 900_000 } else { u64::MAX })
+            },
+        )
+        .unwrap_err();
+        let path = private.into_inner().unwrap();
+        if low_space {
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        } else if cancel {
+            assert!(err.to_string().contains("cancelled"), "{err}");
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+        }
+        if lock {
+            assert!(held.borrow().is_some());
+            assert!(
+                err.to_string().contains(&path.display().to_string()),
+                "{err}"
+            );
+            assert!(path.join("held-open").is_file());
+            drop(held);
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            assert!(!path.exists());
+        }
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        assert!(!dest.exists());
+        assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
+    }
 }
 
 #[test]
@@ -179,7 +339,18 @@ fn rejects_blocked_forged_stale_and_low_space_before_staging() {
     let sources = [base(&f)];
     let dest = f.0.join("out");
     let work = f.0.join("work");
-    let run = |plan: &Plan| build_aggressive(&sources, plan, &dest, &work, || false).unwrap_err();
+    let run = |plan: &Plan| {
+        build_with_texconv(
+            &sources,
+            plan.max_dimension,
+            &plan_id(plan).unwrap(),
+            &dest,
+            &work,
+            Some(&f.0.join("missing-texconv.exe")),
+            || false,
+        )
+        .unwrap_err()
+    };
     let mut plan = plan_aggressive(&sources, 1).unwrap();
     assert!(run(&plan).to_string().contains("blocked"));
     plan = plan_aggressive(&sources, 8).unwrap();

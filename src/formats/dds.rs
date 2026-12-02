@@ -2,6 +2,8 @@
 use crate::models::Dimensions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
+pub(crate) const HEADER_BYTES: usize = 148;
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -104,7 +106,7 @@ impl Surface {
         let end = file.seek(SeekFrom::End(0))?;
         file.rewind()?;
         let mut expected = self.header()?;
-        let mut bytes = [0; 148];
+        let mut bytes = [0; HEADER_BYTES];
         file.read_exact(&mut bytes)?;
         let actual = bytes
             .as_chunks::<4>()
@@ -129,7 +131,7 @@ impl Surface {
         let lengths = self.lengths()?;
         if lengths
             .iter()
-            .try_fold(148u64, |sum, n| sum.checked_add(*n))
+            .try_fold(HEADER_BYTES as u64, |sum, n| sum.checked_add(*n))
             != Some(end)
         {
             return Err(invalid("converted DDS mip payload extent differs"));

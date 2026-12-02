@@ -1,21 +1,37 @@
 use crate::formats::{dds::Surface, ktx2::Ktx2};
 use cap_tempfile::{TempDir, cap_std::fs::Dir};
-use std::{fs::File, io, path::Path};
+use std::{
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+};
+
+#[cfg(windows)]
+mod windows;
 
 pub(crate) const PIN: &str = "dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06";
+
+pub(crate) enum ConverterInput {
+    #[cfg(windows)]
+    Installed(windows::Executable),
+    #[cfg(all(windows, feature = "bundled-texconv"))]
+    Bundled,
+    #[cfg(test)]
+    Fake(fn(&Dir, Surface) -> io::Result<()>),
+}
 
 pub(crate) enum Converter {
     #[cfg(windows)]
     DirectXTex {
-        executable: std::path::PathBuf,
-        // Deny writes/deletion for as long as this verified executable is in use.
-        _lock: File,
+        executable: windows::Executable,
+        // Drop the executable lock before cleaning the private directory.
+        workspace: windows::Workspace,
     },
     #[cfg(test)]
     Fake(fn(&Dir, Surface) -> io::Result<()>),
 }
 
-impl Converter {
+impl ConverterInput {
     pub fn detect(path: Option<&Path>) -> io::Result<Self> {
         #[cfg(not(windows))]
         {
@@ -27,28 +43,82 @@ impl Converter {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, VOLUME_NAME_DOS};
-            let path = path.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput,
-                "resizing requires --texconv PATH to the Microsoft DirectXTex may2026 x64 texconv.exe"))?;
-            let mut file = File::options()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(path)
-                .map_err(|e| {
-                    io::Error::new(e.kind(), format!("open texconv {}: {e}", path.display()))
-                })?;
-            if digest(&mut file)? != PIN {
-                return Err(io::Error::new(
+            match path {
+                Some(path) => windows::Executable::open(path)
+                    .map(Self::Installed)
+                    .map_err(|e| {
+                        io::Error::new(e.kind(), format!("open texconv {}: {e}", path.display()))
+                    }),
+                #[cfg(feature = "bundled-texconv")]
+                None if digest(windows::IMAGE)? == PIN => Ok(Self::Bundled),
+                #[cfg(feature = "bundled-texconv")]
+                None => Err(io::Error::other("bundled texconv SHA-256 mismatch")),
+                #[cfg(not(feature = "bundled-texconv"))]
+                None => Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "texconv SHA-256 mismatch; use the official DirectXTex may2026 x64 release",
-                ));
+                    "this development build needs --texconv PATH; the packaged Windows app includes texconv.exe",
+                )),
             }
-            let executable = crate::inventory::windows::final_path(&file, VOLUME_NAME_DOS)?;
-            Ok(Self::DirectXTex {
+        }
+    }
+
+    pub fn prepare(
+        self,
+        _sources: &[PathBuf],
+        _work: &Dir,
+        _space: impl FnOnce(&Dir, u64) -> io::Result<()>,
+    ) -> io::Result<Converter> {
+        match self {
+            #[cfg(test)]
+            Self::Fake(fake) => {
+                _space(_work, 0)?;
+                Ok(Converter::Fake(fake))
+            }
+            #[cfg(windows)]
+            Self::Installed(executable) => Converter::prepare_native(_sources, |workspace| {
+                _space(&workspace.dir, 0)?;
+                Ok(executable)
+            }),
+            #[cfg(all(windows, feature = "bundled-texconv"))]
+            Self::Bundled => Converter::prepare_native(_sources, |workspace| {
+                use std::io::Write;
+                _space(&workspace.dir, windows::IMAGE.len() as u64)?;
+                let path = workspace.path().join("texconv.exe");
+                File::create_new(&path)?.write_all(windows::IMAGE)?;
+                windows::Executable::open(&path)
+            }),
+        }
+    }
+}
+
+impl Converter {
+    #[cfg(windows)]
+    fn prepare_native(
+        sources: &[PathBuf],
+        open: impl FnOnce(&windows::Workspace) -> io::Result<windows::Executable>,
+    ) -> io::Result<Self> {
+        let workspace = windows::Workspace::new(sources)?;
+        match open(&workspace) {
+            Ok(executable) => Ok(Self::DirectXTex {
                 executable,
-                _lock: file,
-            })
+                workspace,
+            }),
+            Err(err) => Err(windows::with_cleanup_error(err, workspace.close())),
+        }
+    }
+
+    pub(crate) fn close(self) -> io::Result<()> {
+        match self {
+            #[cfg(test)]
+            Self::Fake(_) => Ok(()),
+            #[cfg(windows)]
+            Self::DirectXTex {
+                executable,
+                workspace,
+            } => {
+                drop(executable);
+                workspace.close()
+            }
         }
     }
 
@@ -66,11 +136,19 @@ impl Converter {
         mut source: Ktx2<File>,
         level: u32,
         surface: Surface,
-        stage: &Dir,
+        _stage: &Dir,
         out: &mut File,
         check: &impl Fn() -> io::Result<()>,
     ) -> io::Result<String> {
-        let scratch = TempDir::new_in(stage)?;
+        #[cfg(not(windows))]
+        let parent = _stage;
+        #[cfg(windows)]
+        let parent: &Dir = match *self {
+            Self::DirectXTex { ref workspace, .. } => &workspace.dir,
+            #[cfg(test)]
+            Self::Fake(_) => _stage,
+        };
+        let scratch = TempDir::new_in(parent)?;
         source.write_dds_input(
             level,
             scratch.open_with(
@@ -124,9 +202,8 @@ impl Converter {
                     &dir.try_clone()?.into_std_file(),
                     VOLUME_NAME_DOS,
                 )?;
-                let mut cmd = std::process::Command::new(executable);
-                cmd.current_dir(cwd)
-                    .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                let mut cmd = executable.command(&cwd);
+                cmd.creation_flags(0x08000000) // CREATE_NO_WINDOW
                     .args([
                         "-nologo",
                         "--to-lowercase",

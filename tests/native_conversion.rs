@@ -1,4 +1,4 @@
-#![cfg(windows)]
+#![cfg(all(windows, feature = "bundled-texconv"))]
 
 #[path = "support/ktx2.rs"]
 mod ktx2;
@@ -10,7 +10,7 @@ use msfs_downscale::{
     planning::preview_aggressive,
     validation::verify_completed,
 };
-use std::{fs, path::PathBuf};
+use std::{fs, process::Command};
 
 fn level(bytes: &[u8], i: usize) -> usize {
     let at = 80 + 24 * i;
@@ -51,10 +51,19 @@ fn red_bc3(block: &[u8]) -> i32 {
 }
 
 #[test]
-#[ignore = "requires the official pinned texconv.exe; run in the native Windows CI job"]
 fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
-    let exe = PathBuf::from(std::env::var_os("MSFS_TEST_TEXCONV").expect("set MSFS_TEST_TEXCONV"));
     let f = package::Fixture::new();
+    let work = f.0.join("shared-work");
+    fs::create_dir(&work).unwrap();
+    // Deliberately inheritable Everyone:Modify. Never plant or load a test DLL.
+    assert!(
+        Command::new("icacls")
+            .arg(&work)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+            .status()
+            .unwrap()
+            .success()
+    );
     let wrong = f.0.join("wrong-texconv.exe");
     fs::write(&wrong, b"synthetic executable stand-in").unwrap();
     assert!(
@@ -63,10 +72,7 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
             .to_string()
             .contains("SHA-256")
     );
-    assert_eq!(
-        converter_formats(Some(&exe)).unwrap(),
-        [133, 137, 139, 142, 145]
-    );
+    assert_eq!(converter_formats(None).unwrap(), [133, 137, 139, 142, 145]);
     for (name, vk, count, premult) in [
         ("bc1", 133, 1, false),
         ("bc3", 137, 1, false),
@@ -123,11 +129,12 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
             8,
             &plan_id(&plan).unwrap(),
             &dest,
-            &f.0.join("work"),
-            Some(&exe),
+            &work,
+            None,
             || false,
         )
         .unwrap();
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
         verify_completed(&sources, &plan, &inventory, &dest, true).unwrap();
         let package = dest.join(format!(
             "msfs-downscale-8-{}",
