@@ -4,6 +4,7 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -61,6 +62,8 @@ jobs:
 
   windows-conversion:
     runs-on: windows-2022
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
     defaults:
       run:
         shell: pwsh
@@ -75,6 +78,7 @@ jobs:
             /src/
             /tests/
             /scripts/package-windows.ps1
+      - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
       - name: Check packaging paths and interrupted downloads
         run: ./tests/package-windows.ps1
       - name: Build the packaged Windows executable
@@ -86,6 +90,7 @@ jobs:
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'alternate cargo output'
           $gui = ./scripts/package-windows.ps1 -Gui
           if (!(Test-Path -LiteralPath $gui -PathType Leaf)) { throw 'Missing packaged GUI' }
+          "PACKAGED_GUI=$gui" >> $env:GITHUB_ENV
           $cli = ./scripts/package-windows.ps1
           if ($cli -ne (Join-Path $buildRoot 'target\x86_64-pc-windows-msvc\release\msfs-downscale.exe')) {
             throw 'Unexpected Windows package path'
@@ -102,3 +107,28 @@ jobs:
           Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'checkout [7]')
           cargo test --locked --release --features gui,bundled-texconv --target x86_64-pc-windows-msvc --workspace
           exit $LASTEXITCODE
+      - name: Identify and checksum the portable GUI
+        id: package
+        run: |
+          $commit = git rev-parse HEAD
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $name = "msfs-downscale-gui-v$version-windows-x64"
+          $filename = "$name.exe"
+          $dir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'portable-gui')
+          $exe = Join-Path $dir.FullName $filename
+          Copy-Item -LiteralPath $env:PACKAGED_GUI -Destination $exe
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $filename" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+          "filename=$filename" >> $env:GITHUB_OUTPUT
+          "name=$name-$($commit.Substring(0, 12))" >> $env:GITHUB_OUTPUT
+          "Portable Windows x64 GUI **$version** from ``$commit``. Executable SHA-256: ``$hash``." >> $env:GITHUB_STEP_SUMMARY
+          rustc -Vv
+      - name: Retain the portable GUI for testing
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.package.outputs.name }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/portable-gui/${{ steps.package.outputs.filename }}
+            ${{ runner.temp }}/portable-gui/${{ steps.package.outputs.filename }}.sha256
+          if-no-files-found: error
+          retention-days: 7

@@ -51,8 +51,18 @@ Use synthetic packages on a spaced Unicode path. Preview at 2K, build a new bund
 | Environment | Result |
 | --- | --- |
 | Arch Linux / Wayland | Passed in a headless labwc Wayland session with `DISPLAY` unset and a GTK portal picker. Keyboard-only operation covered selecting a spaced Unicode aircraft path, previewing, creating, verifying, rejecting an existing destination, changing cap to invalidate a preview, and cancelling a 512 MiB scan. Inspected light/dark switching, enlarged text, visible focus, and AT-SPI control names and statuses. Spoken output with a screen reader was not tested. |
-| Windows desktop / tester report | Passed. The tester selected an aircraft at a path containing spaces and Unicode, verified an existing pack, and cancelled a running job. After attempting to verify an empty folder, the GUI stayed responsive and successfully verified the valid pack in the same session. |
+| Windows desktop / tester report | The earlier cross-compiled standalone GUI ran on a physical PC without Rust, Cargo or Python installed. The tester selected an aircraft at a path containing spaces and Unicode, verified an existing pack, and cancelled a running job. After attempting to verify an empty folder, the GUI stayed responsive and successfully verified the valid pack in the same session. |
 | Windows 11 / WinBoat | Native MSVC build passed; 70 tests passed, with the two opt-in SMB and second-volume tests ignored. The VM’s desktop smoke test stopped at window creation: `egui_glow requires opengl 2.0+`. |
+
+### Portable Windows build
+
+On the **Actions → Rust CI** page, open a successful `master` run or select **Run workflow** to build the chosen branch. The Windows job also runs on pull requests. Its artifact is available for seven days; the name identifies the Cargo version, Windows x64, source commit and run attempt. These are unsigned test builds, not public releases.
+
+Extract the ZIP. It contains only `msfs-downscale-gui-v<version>-windows-x64.exe` and its matching `.exe.sha256` file. The run summary gives the SHA-256 of the **executable**. To verify version 0.1.0, for example, compare that value with `Get-FileHash .\msfs-downscale-gui-v0.1.0-windows-x64.exe -Algorithm SHA256` in PowerShell.
+
+Double-click the executable on 64-bit Windows with an OpenGL 2.0+ graphics driver and the x64 Microsoft Visual C++ runtime. The executable includes the hash-checked Microsoft DirectXTex converter and MIT notice. No development tools, separate converter installation or runtime download are needed. To remove the app, close it and delete the executable. Generated packs and `%LOCALAPPDATA%\msfs-downscale\logs` remain; disable a pack in your add-on manager before deleting it.
+
+The Windows packaging job pins the Rust compiler, Actions revisions, Cargo lockfile, converter and notice. The hosted `windows-2022` runner, MSVC linker and Windows SDK can change. Identify a tested binary by its run and checksum; rebuilding a commit does not guarantee identical bytes.
 
 ## Resolution cap CLI
 
@@ -120,7 +130,7 @@ Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive vo
 
 ## GitHub Actions coverage
 
-[Rust CI](../.github/workflows/ci.yml) runs the documented Cargo commands on fresh GitHub-hosted Ubuntu and Windows MSVC runners. The checkout includes only the Cargo manifests, Rust sources and synthetic tests. The job fetches the locked crates before running Cargo offline. Tests must generate their own inputs without network access or account credentials. Do not add private installs, `vendor/`, reference scripts or user-supplied paths to the job. The read-only checkout credential is not persisted. There is no cache or artifact upload; keep console diagnostics limited to build output and synthetic cases, never dump environments, private paths or inventories.
+[Rust CI](../.github/workflows/ci.yml) runs the documented Cargo commands on fresh GitHub-hosted Ubuntu and Windows MSVC runners. The portable checkout includes only the Cargo manifests, Rust sources and synthetic tests. The job fetches the locked crates before running Cargo offline. Tests must generate their own inputs without network access or account credentials. Do not add private installs, `vendor/`, reference scripts or user-supplied paths to the job. The read-only checkout credential is not persisted. Only the packaging job uploads the two files listed above; never include private paths or inventories in diagnostics.
 
 On Windows, CI copies the built CLI into a synthetic directory on the runner's temporary volume and launches it through a junction using a spaced Unicode path and different filename case. Linux explicitly skips this check. This demonstrates native path lookup; it does not test source/output containment. Add native containment cases with #2, including roots aliased through junctions. UNC shares, long paths and case-sensitive Windows directories are not exercised by the scaffold.
 

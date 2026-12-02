@@ -28,6 +28,8 @@ Smaller files and estimated texture payload reductions are **not measured reside
 
 ## Status
 
+**Windows x64 test build:** Open [Rust CI](https://github.com/riusson/msfs-downscale-tool/actions/workflows/ci.yml), select a successful `master` run, and download the `msfs-downscale-gui-…-windows-x64-…` artifact. Extract the ZIP and open the versioned executable (for example, `msfs-downscale-gui-v0.1.0-windows-x64.exe`). No installer, terminal or separate converter is needed. See [runtime requirements, checksum and removal](docs/development.md#portable-windows-build).
+
 Run `cargo run --locked --features gui --bin msfs-downscale-gui` on Windows or a Linux Wayland desktop. Choose the aircraft, preview which textures will change and where the pack will go, then create the inactive pack. The [desktop and CLI workflows](docs/development.md#desktop-interface) use existing mips without MSFS installed or a converter. Both automatically discover related Fenix packages. The default cap is 2K; your original aircraft files stay unchanged. The scripts in [reference/](reference/README.md) remain experimental; there is no supported release yet.
 
 The [first milestone](docs/roadmap.md) is a 2K A350 overlay built from existing mip levels. It is complete when MSFS loads a replacement texture and disabling the overlay restores the original.
