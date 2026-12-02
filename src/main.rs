@@ -1,5 +1,5 @@
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use msfs_downscale::build::{build_aggressive_by_id, plan_id, preflight_build};
+use msfs_downscale::build::{build_with_texconv, plan_id, preflight_build};
 use msfs_downscale::inventory::{discover_packages, validate_roots};
 use msfs_downscale::models::{BuildReport, Inventory, Plan, TextureAction};
 use msfs_downscale::planning::{PlanError, preview_aggressive};
@@ -10,10 +10,8 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
-#[command(
-    version,
-    about = "Build inactive Aggressive 2K overlays from existing mip levels"
-)]
+#[command(version, about = "Build inactive Aggressive 2K overlays")]
+#[cfg_attr(all(windows, feature = "bundled-texconv"), command(after_long_help = concat!("Bundled Microsoft DirectXTex (may2026):\n", include_str!("../target/directxtex-may2026/LICENSE"))))]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -30,6 +28,9 @@ enum Command {
         /// Plan ID printed by preview.
         #[arg(long)]
         expect_plan: String,
+        /// Override the packaged Windows x64 texconv.exe (resize rows only).
+        #[arg(long)]
+        texconv: Option<PathBuf>,
     },
     /// Verify a completed bundle against the current source, including full hashes.
     Verify(PackagePaths),
@@ -86,11 +87,7 @@ fn snapshot(paths: &PackagePaths, sources: &[PathBuf]) -> Result<(Plan, Inventor
 }
 
 fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Result<(), Failure> {
-    writeln!(
-        out,
-        "Aggressive | {} px | existing mips only",
-        plan.max_dimension
-    )?;
+    writeln!(out, "Aggressive | {} px", plan.max_dimension)?;
     writeln!(out, "Source fingerprint: {}", plan.source_fingerprint)?;
     let mut changed = 0;
     let mut blocked = 0;
@@ -120,6 +117,23 @@ fn show_preview(out: &mut impl Write, plan: &Plan, inventory: &Inventory) -> Res
                     "keep {path}: {}x{}",
                     dimensions.width, dimensions.height
                 )?,
+                TextureAction::Resize {
+                    target, mip_count, ..
+                } => {
+                    changed += 1;
+                    let build_hint = if cfg!(not(windows)) {
+                        "building this resize requires Windows"
+                    } else if cfg!(feature = "bundled-texconv") {
+                        "build uses bundled texconv"
+                    } else {
+                        "pass --texconv PATH to build"
+                    };
+                    write!(
+                        out,
+                        "change {path}: resize to {}x{}, {mip_count} mip(s); {build_hint}",
+                        target.width, target.height
+                    )?;
+                }
                 TextureAction::Unsupported => write!(out, "exclude {path}")?,
                 TextureAction::Blocked => {
                     blocked += 1;
@@ -194,15 +208,20 @@ fn preview(paths: &BuildPaths) -> Result<(), Failure> {
     Ok(())
 }
 
-fn build(paths: &BuildPaths, expected: &str) -> Result<(), Failure> {
+fn build(
+    paths: &BuildPaths,
+    expected: &str,
+    texconv: Option<&std::path::Path>,
+) -> Result<(), Failure> {
     let package = &paths.package;
     eprintln!("Building and verifying staged bundle…");
-    let report = build_aggressive_by_id(
+    let report = build_with_texconv(
         &package.sources()?,
         2048,
         expected,
         &package.output,
         &paths.work,
+        texconv,
         cancelled,
     )
     .map_err(|e| {
@@ -223,7 +242,11 @@ fn run(command: Command) -> Result<(), Failure> {
         .map_err(|e| Failure(1, format!("cannot install Ctrl+C handler: {e}")))?;
     match command {
         Command::Preview(paths) => preview(&paths),
-        Command::Build { paths, expect_plan } => build(&paths, &expect_plan),
+        Command::Build {
+            paths,
+            expect_plan,
+            texconv,
+        } => build(&paths, &expect_plan, texconv.as_deref()),
         Command::Verify(paths) => {
             let sources = paths.sources()?;
             validate_roots(&sources, std::slice::from_ref(&paths.output))
@@ -258,13 +281,9 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(_) if cancelled() => {
-            eprintln!("Cancelled.");
-            ExitCode::from(130)
-        }
         Err(Failure(code, detail)) => {
             eprintln!("{detail}");
-            ExitCode::from(code)
+            ExitCode::from(if cancelled() { 130 } else { code })
         }
     }
 }

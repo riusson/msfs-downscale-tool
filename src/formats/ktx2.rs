@@ -1,5 +1,6 @@
 //! Plain 2D KTX2 with an explicit mip chain and a Khronos basic BC descriptor.
 
+use crate::formats::dds::Surface;
 use crate::models::{Dimensions, Texture};
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -111,6 +112,17 @@ fn mip_size(base: Dimensions, level: u32) -> Dimensions {
         width: (base.width >> level).max(1),
         height: (base.height >> level).max(1),
     }
+}
+
+pub(crate) fn mip_payload_bytes(texture: &Texture, level: u32) -> io::Result<u64> {
+    if level >= texture.mip_count || level >= u32::BITS {
+        return Err(invalid("BC mip index out of range"));
+    }
+    let size = mip_size(texture.dimensions, level);
+    let blocks = u64::from(size.width.div_ceil(4)) * u64::from(size.height.div_ceil(4));
+    blocks
+        .checked_mul(u64::from(format(texture.vk_format)?.block_bytes))
+        .ok_or_else(|| invalid("BC mip payload exceeds file size limit"))
 }
 
 /// Plan from a raw header. Level zero means keep the original dimensions;
@@ -397,9 +409,7 @@ impl<R: Read + Seek> Ktx2<R> {
         }
         let block = u64::from(format.block_bytes);
         for (index, level) in levels.iter().enumerate() {
-            let size = mip_size(texture.dimensions, index as u32);
-            let blocks = u64::from(size.width.div_ceil(4)) * u64::from(size.height.div_ceil(4));
-            if blocks.checked_mul(block) != Some(level.length) {
+            if mip_payload_bytes(&texture, index as u32).ok() != Some(level.length) {
                 return Err(Ktx2ReadError::Malformed(format!(
                     "incorrect BC payload length at mip {index}"
                 )));
@@ -469,6 +479,67 @@ impl<R: Read + Seek> Ktx2<R> {
 
     pub(crate) fn has_asobo_flags(&self) -> bool {
         self.has_asobo_flags
+    }
+
+    pub(crate) fn surface(&self, size: Dimensions, count: u32) -> io::Result<Surface> {
+        Surface::new(
+            self.texture.vk_format,
+            self.dfd[14],
+            self.dfd[15] == 1,
+            size,
+            count,
+        )
+    }
+
+    pub(crate) fn write_dds_input(&mut self, level: u32, mut out: impl Write) -> io::Result<()> {
+        let length = self.payload_length(level)?;
+        self.surface(mip_size(self.texture.dimensions, level), 1)?
+            .write_header(&mut out)?;
+        self.source
+            .seek(SeekFrom::Start(self.levels[level as usize].offset))?;
+        if io::copy(&mut (&mut self.source).take(length), &mut out)? != length {
+            return Err(invalid("source mip truncated during DDS export"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_resized(
+        &self,
+        surface: Surface,
+        dds: &mut (impl Read + Seek),
+        mut out: impl Write,
+    ) -> io::Result<()> {
+        let lengths = surface.validate(dds)?;
+        // validate leaves the cursor at the first block and checks this total against EOF.
+        let mut end = dds.stream_position()? + lengths.iter().sum::<u64>();
+        self.write_prefix(surface.size, &lengths, &mut out)?;
+        for &length in lengths.iter().rev() {
+            end -= length;
+            dds.seek(SeekFrom::Start(end))?;
+            if io::copy(&mut (&mut *dds).take(length), &mut out)? != length {
+                return Err(invalid("truncated converted DDS"));
+            }
+        }
+        out.flush()
+    }
+
+    pub(crate) fn verify_resize(
+        &self,
+        output: &Ktx2<impl Read + Seek>,
+        target: Dimensions,
+        count: u32,
+    ) -> io::Result<()> {
+        if output.texture.dimensions != target
+            || output.texture.mip_count != count
+            || output.texture.vk_format != self.texture.vk_format
+            || self.dfd != output.dfd
+            || self.kvd != output.kvd
+        {
+            return Err(invalid(
+                "resized dimensions, mip count, format or metadata differ",
+            ));
+        }
+        Ok(())
     }
 
     /// Stored compressed payload byte length at zero-based `level`.
@@ -568,8 +639,28 @@ impl<R: Read + Seek> Ktx2<R> {
             ));
         }
         let levels = &self.levels[first_level as usize..];
-        let count = self.texture.mip_count - first_level;
         let target = mip_size(self.texture.dimensions, first_level);
+        let lengths: Vec<_> = levels.iter().map(|l| l.length).collect();
+        self.write_prefix(target, &lengths, &mut out)?;
+        let source_start = levels[levels.len() - 1].offset;
+        let length = levels[0].offset + levels[0].length - source_start;
+        self.source.seek(SeekFrom::Start(source_start))?;
+        if io::copy(&mut (&mut self.source).take(length), &mut out)? != length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "source mip tail truncated during copy",
+            ));
+        }
+        out.flush()
+    }
+
+    fn write_prefix(
+        &self,
+        target: Dimensions,
+        lengths: &[u64],
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let count = lengths.len() as u32;
         let dfd_offset = HEADER_SIZE + count * ENTRY_SIZE;
         let dfd_end = dfd_offset + self.dfd.len() as u32;
         let kvd_offset = if self.kvd.is_empty() { 0 } else { dfd_end };
@@ -587,25 +678,19 @@ impl<R: Read + Seek> Ktx2<R> {
             header[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         out.write_all(&header)?;
-        let source_start = levels[levels.len() - 1].offset;
-        for level in levels {
-            let offset = first_payload + (level.offset - source_start);
+        let mut offset = lengths
+            .iter()
+            .try_fold(first_payload, |sum, n| sum.checked_add(*n))
+            .ok_or_else(|| invalid("KTX2 output extent overflow"))?;
+        for &length in lengths {
+            offset -= length;
             out.write_all(&offset.to_le_bytes())?;
-            out.write_all(&level.length.to_le_bytes())?;
-            out.write_all(&level.length.to_le_bytes())?;
+            out.write_all(&length.to_le_bytes())?;
+            out.write_all(&length.to_le_bytes())?;
         }
         out.write_all(&self.dfd)?;
         out.write_all(&self.kvd)?;
-        out.write_all(&[0; 15][..(first_payload - metadata_end) as usize])?;
-        let length = levels[0].offset + levels[0].length - source_start;
-        self.source.seek(SeekFrom::Start(source_start))?;
-        if io::copy(&mut (&mut self.source).take(length), &mut out)? != length {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "source mip tail truncated during copy",
-            ));
-        }
-        out.flush()
+        out.write_all(&[0; 15][..(first_payload - metadata_end) as usize])
     }
 }
 

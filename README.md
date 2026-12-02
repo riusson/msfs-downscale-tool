@@ -29,7 +29,7 @@ Smaller files and estimated texture payload reductions are **not measured reside
 
 ## Status
 
-The Rust CLI can preview, build and verify an inactive Aggressive 2K overlay using existing mips. Select one source folder; for the Fenix A320, the CLI also discovers its sibling family packages. Start with the [Linux and PowerShell commands](docs/development.md#aggressive-2k-cli). No catalog entry or converter is needed. The scripts in [reference/](reference/README.md) remain experimental; there is no supported release yet.
+The Rust CLI previews, builds and verifies inactive Aggressive 2K overlays. Linux and Windows can build from existing mips without a converter. The packaged Windows executable includes `texconv` for textures that need resizing; no separate converter download or flag is needed. Select one source folder; for the Fenix A320, the CLI also discovers its sibling family packages. See the [Linux and PowerShell commands](docs/development.md#aggressive-2k-cli). The scripts in [reference/](reference/README.md) remain experimental; there is no supported release yet.
 
 The [first milestone](docs/roadmap.md) is an Aggressive 2K A350 overlay built from existing mip levels. It is complete when MSFS loads a replacement texture and disabling the overlay restores the original.
 

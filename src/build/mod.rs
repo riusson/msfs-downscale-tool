@@ -1,7 +1,8 @@
 //! Build an inactive local bundle from an approved Aggressive preview.
 mod platform;
+use crate::converter::{Converter, ConverterInput};
 
-use crate::formats::ktx2::Ktx2;
+use crate::formats::ktx2::{Ktx2, mip_payload_bytes};
 use crate::inventory::{self, InventoryError, open_source_file, validate_roots};
 use crate::models::{BuildReport, Inventory, Plan, TextureAction};
 use crate::planning::aggressive_snapshot;
@@ -112,10 +113,11 @@ pub(crate) fn game_version(
     Ok(Some((numbers, text.into())))
 }
 
-fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
+fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<(u64, u64)> {
     // Include the saved preview, metadata, layout paths and per-entry slack.
     let mut bytes = 64 * 1024 + serde_json::to_vec_pretty(plan)?.len() as u64;
     let mut changed = false;
+    let mut scratch = 0u64;
     for (id, rows) in &plan.packages {
         let package = &inventory.packages[id];
         bytes = bytes.saturating_add(package.files["manifest.json"].size);
@@ -126,7 +128,7 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
                     row.reason
                 )));
             }
-            if !matches!(row.action, TextureAction::RetainMipTail { .. }) {
+            if !row.action.writes_texture() {
                 continue;
             }
             changed = true;
@@ -135,7 +137,20 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
                 .payload_estimate
                 .as_ref()
                 .ok_or_else(|| invalid("missing mip estimate"))?;
-            // The retained container needs no larger index or metadata than its source.
+            if let TextureAction::Resize {
+                mip_count,
+                source_level,
+                ..
+            } = row.action
+            {
+                bytes = bytes.saturating_add(u64::from(mip_count) * 24 + 16);
+                // One source level and all result levels coexist in two DX10 DDS files.
+                scratch = scratch.max(
+                    mip_payload_bytes(&package.textures[path], source_level)?
+                        .saturating_add(payload.result_payload_bytes)
+                        .saturating_add(2 * crate::formats::dds::HEADER_BYTES as u64 + 8192),
+                );
+            }
             let size = file.size - payload.source_payload_bytes + payload.result_payload_bytes;
             bytes = bytes
                 .saturating_add(size)
@@ -150,7 +165,47 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<u64> {
     if !changed {
         return Err(invalid_input("no textures to replace"));
     }
-    Ok(bytes)
+    Ok((bytes, scratch))
+}
+
+struct Space<'a> {
+    path: &'a Path,
+    required: u64,
+    available: u64,
+}
+
+impl Space<'_> {
+    fn check(&self, purpose: &str) -> io::Result<()> {
+        if self.required > self.available {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "{purpose} at {} requires {} bytes; {} bytes available",
+                    self.path.display(),
+                    self.required,
+                    self.available
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_resize_space(
+    output: &Space,
+    mut scratch: Space,
+    exe: u64,
+    shared: bool,
+) -> io::Result<()> {
+    scratch.required = scratch.required.saturating_add(exe);
+    if shared {
+        scratch.required = scratch.required.saturating_add(output.required);
+        scratch.available = scratch.available.min(output.available);
+        scratch.check("output and converter scratch on shared volume")
+    } else {
+        output.check("staged output")?;
+        scratch.check("converter scratch")
+    }
 }
 
 // Anchor creation to the existing, resolved prefix. If a missing component
@@ -237,12 +292,40 @@ pub fn build_aggressive_by_id(
     work: &Path,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<BuildReport> {
-    build(
+    build_with_texconv(
         sources,
         max_dimension,
         expected_id,
         destination,
         work,
+        None,
+        cancelled,
+    )
+}
+
+/// Query the pinned backend without launching it. Each vkFormat is supported as
+/// both input and output; the planner also checks the texture's transfer/alpha flags.
+pub fn converter_formats(texconv: Option<&Path>) -> io::Result<&'static [u32]> {
+    ConverterInput::detect(texconv)?;
+    Ok(&[133, 137, 139, 142, 145])
+}
+
+/// The explicit converter path is only inspected if the approved plan needs a resize.
+pub fn build_with_texconv(
+    sources: &[PathBuf],
+    max_dimension: u32,
+    expected_id: &str,
+    destination: &Path,
+    work: &Path,
+    texconv: Option<&Path>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<BuildReport> {
+    build(
+        sources,
+        (max_dimension, expected_id),
+        destination,
+        work,
+        || ConverterInput::detect(texconv),
         |_| cancelled(),
         platform::available,
     )
@@ -257,12 +340,12 @@ enum Checkpoint {
 
 fn build(
     sources: &[PathBuf],
-    max_dimension: u32,
-    expected_id: &str,
+    (max_dimension, expected_id): (u32, &str),
     destination: &Path,
     work: &Path,
+    load: impl FnOnce() -> io::Result<ConverterInput>,
     cancelled: impl Fn(Checkpoint) -> bool,
-    available: impl FnOnce(&Dir) -> io::Result<u64>,
+    available: impl Fn(&Dir) -> io::Result<u64>,
 ) -> io::Result<BuildReport> {
     preflight_build(sources, destination, work)?;
     let writable = [destination.to_owned(), work.to_owned()];
@@ -294,11 +377,21 @@ fn build(
             crate::planning::PlanError::Scan(e) => invalid_input(e.local_detail()),
             _ => invalid_input(e.to_string()),
         })?;
-    let required = required_space(&fresh, &inventory)?;
+    let (required, scratch) = required_space(&fresh, &inventory)?;
     if plan_id(&fresh)? != expected_id {
         return Err(invalid_input(
             "plan ID differs; run preview again and review its changes",
         ));
+    }
+    let mut converter = None;
+    if let Some((path, _)) = fresh
+        .packages
+        .values()
+        .flatten()
+        .find(|(_, row)| matches!(row.action, TextureAction::Resize { .. }))
+    {
+        converter =
+            Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
     check(Checkpoint::Building)?;
     validate_roots(sources, &writable).map_err(local)?;
@@ -306,40 +399,79 @@ fn build(
     let parent = materialize(parent_path)?;
     validate_roots(sources, &writable).map_err(local)?;
     check_publish_volume(&work, &parent)?;
-    let available = available(&work)?;
-    if required > available {
-        return Err(io::Error::new(
-            io::ErrorKind::StorageFull,
-            format!("build requires {required} bytes; {available} available"),
-        ));
-    }
+    let output_space = Space {
+        path: &writable[1],
+        required,
+        available: available(&work)?,
+    };
+    let converter = if let Some(input) = converter {
+        Some(input.prepare(sources, &work, |dir, exe| {
+            #[cfg(windows)]
+            let path = crate::inventory::windows::final_path(
+                &dir.try_clone()?.into_std_file(),
+                windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS,
+            )?;
+            #[cfg(not(windows))]
+            let path = &writable[1]; // Only the test converter runs here, under work.
+            check_resize_space(
+                &output_space,
+                Space {
+                    path: path.as_path(),
+                    required: scratch,
+                    available: available(dir)?,
+                },
+                exe,
+                platform::volume_id(dir)? == platform::volume_id(&work)?,
+            )
+        })?)
+    } else {
+        output_space.check("staged output")?;
+        None
+    };
 
+    let converter_id = converter.as_ref().map(|c| c.id().into());
     // A fresh capability-owned directory scopes writes and cleanup. The marker
     // stays in its parent throughout publication, even if the process crashes.
-    let stage = TempDir::new_in(&work)?;
-    #[cfg(unix)]
-    rustix::fs::chmodat(
-        &*stage,
-        ".",
-        rustix::fs::Mode::RWXU,
-        rustix::fs::AtFlags::empty(),
-    )?;
-    write_bytes(&stage, "INCOMPLETE", b"Staging only. Do not install.\n")?;
-    stage.create_dir("bundle")?;
-    let bundle = stage.open_dir("bundle")?;
-    let package_name = validation::package_name(&fresh)?;
-    if inventory
-        .packages
-        .keys()
-        .any(|id| id.eq_ignore_ascii_case(&package_name))
-    {
-        return Err(invalid("generated package identifier matches a source"));
-    }
-    bundle.create_dir(&package_name)?;
-    let output = bundle.open_dir(&package_name)?;
-    write_package(sources, &fresh, &inventory, &output, || {
-        check(Checkpoint::Building)
-    })?;
+    let staged = (|| {
+        let stage = TempDir::new_in(&work)?;
+        #[cfg(unix)]
+        rustix::fs::chmodat(
+            &*stage,
+            ".",
+            rustix::fs::Mode::RWXU,
+            rustix::fs::AtFlags::empty(),
+        )?;
+        write_bytes(&stage, "INCOMPLETE", b"Staging only. Do not install.\n")?;
+        stage.create_dir("bundle")?;
+        let bundle = stage.open_dir("bundle")?;
+        let package_name = validation::package_name(&fresh)?;
+        if inventory
+            .packages
+            .keys()
+            .any(|id| id.eq_ignore_ascii_case(&package_name))
+        {
+            return Err(invalid("generated package identifier matches a source"));
+        }
+        bundle.create_dir(&package_name)?;
+        let output = bundle.open_dir(&package_name)?;
+        let resized = write_package(
+            sources,
+            &fresh,
+            &inventory,
+            &output,
+            &stage,
+            converter.as_ref(),
+            || check(Checkpoint::Building),
+        )?;
+        Ok((stage, bundle, package_name, output, resized))
+    })();
+    let cleanup = converter.map_or(Ok(()), Converter::close);
+    let (stage, bundle, package_name, output, resized) =
+        staged.map_err(|build| match &cleanup {
+            Err(cleanup) => io::Error::new(build.kind(), format!("{build}; {cleanup}")),
+            Ok(()) => build,
+        })?;
+    cleanup?;
     write_json(&bundle, "plan.json", &fresh)?;
     write_bytes(
         &bundle,
@@ -353,10 +485,17 @@ fn build(
         .as_bytes(),
     )?;
 
-    let (report, verified_sources) =
+    let (mut report, verified_sources) =
         validation::verify_stage(sources, &fresh, &inventory, &bundle, &output, || {
             check(Checkpoint::Building)
         })?;
+    if report.resized_sha256 != resized {
+        return Err(invalid("resized output changed during staging"));
+    }
+    report.converter = converter_id;
+    if report.converter.as_deref() == Some(crate::converter::PIN) {
+        report.validation.native_converter = crate::models::ValidationStatus::Passed;
+    }
     write_json(&bundle, "build-report.json", &report)?;
     check(Checkpoint::Building)?;
     verified_sources
@@ -407,8 +546,11 @@ fn write_package(
     fresh: &Plan,
     inventory: &Inventory,
     output: &Dir,
+    stage: &Dir,
+    converter: Option<&Converter>,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<BTreeMap<String, String>> {
+    let mut resized = BTreeMap::new();
     let mut layout = Vec::new();
     let mut dependencies = BTreeMap::new();
     let mut minimum = None;
@@ -424,12 +566,30 @@ fn write_package(
             .ok_or_else(|| invalid("selected package changed"))?;
         let previous_count = layout.len();
         for (path, row) in &fresh.packages[id] {
-            let TextureAction::RetainMipTail { first_level, .. } = row.action else {
+            if !row.action.writes_texture() {
                 continue;
-            };
+            }
             check()?;
             let item = stage_file(source, output, path, |input, file| {
-                Ktx2::read(input)?.write_mip_tail(first_level, file)
+                let mut src = Ktx2::read(input)?;
+                match row.action {
+                    TextureAction::RetainMipTail { first_level, .. } => {
+                        src.write_mip_tail(first_level, file)
+                    }
+                    TextureAction::Resize {
+                        source_level,
+                        target,
+                        mip_count,
+                    } => {
+                        let surface = src.surface(target, mip_count)?;
+                        let hash = converter
+                            .ok_or_else(|| invalid("missing resize backend"))?
+                            .resize(src, source_level, surface, stage, file, &check)?;
+                        resized.insert(path.clone(), hash);
+                        Ok(())
+                    }
+                    _ => Err(invalid("unexpected replacement method")),
+                }
             })?;
             layout.push(item);
             if let Some(sidecar) = &package.files[path].sidecar {
@@ -463,7 +623,8 @@ fn write_package(
     if let Some((_, version)) = minimum {
         manifest["minimum_game_version"] = version.into();
     }
-    write_json(output, "manifest.json", &manifest)
+    write_json(output, "manifest.json", &manifest)?;
+    Ok(resized)
 }
 
 #[cfg(test)]

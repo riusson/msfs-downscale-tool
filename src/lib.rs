@@ -1,6 +1,7 @@
 //! Portable data contracts for the MSFS downscaler.
 
 pub mod build;
+mod converter;
 pub mod formats;
 pub mod models;
 

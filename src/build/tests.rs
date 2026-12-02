@@ -25,12 +25,236 @@ fn json_file(path: PathBuf) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+#[test]
+fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication() {
+    use crate::formats::dds::Surface;
+    let f = Fixture::new();
+    let sources = [f.package(
+        "mixed",
+        &[
+            (TEXTURE, &ktx2::texture(142, 65, 33, 2, b"\x04\0\0\0k\0v\0")),
+            (SIDECAR, br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
+            ("tail.ktx2", &ktx2::texture(137, 32, 16, 3, &[])),
+        ],
+    )];
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let work = f.0.join("work");
+    let dest = f.0.join("out");
+    let run = |fake| {
+        build(
+            &sources,
+            (8, &plan_id(&plan).unwrap()),
+            &dest,
+            &work,
+            || Ok(ConverterInput::Fake(fake)),
+            |_| false,
+            platform::available,
+        )
+    };
+    fn fake(dir: &Dir, surface: Surface) -> io::Result<()> {
+        let input = dir.read("source.dds")?;
+        assert_eq!(u32::from_le_bytes(input[16..20].try_into().unwrap()), 32);
+        assert_eq!(u32::from_le_bytes(input[128..132].try_into().unwrap()), 84);
+        let mut out = dir.create("source_resized.dds")?;
+        surface.write_header(&mut out)?;
+        for (i, len) in surface.lengths()?.into_iter().enumerate() {
+            out.write_all(&vec![i as u8; len as usize])?;
+        }
+        Ok(())
+    }
+    assert!(run(|d, _| d.write("source_resized.dds", b"bad DDS")).is_err());
+    assert!(!dest.exists() && fs::read_dir(&work).unwrap().count() == 0);
+    let report = run(fake).unwrap();
+    assert_eq!(report.written_textures, 2);
+    assert_eq!(report.resized_sha256.len(), 1);
+    for full in [false, true] {
+        validation::verify_completed(&sources, &plan, &inventory, &dest, full).unwrap();
+    }
+    let path = package_dir(&dest).join(TEXTURE);
+    let stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&path, bytes).unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    assert!(
+        validation::verify_completed(&sources, &plan, &inventory, &dest, true)
+            .unwrap_err()
+            .to_string()
+            .contains("build-report")
+    );
+}
+
 fn package_dir(bundle: &Path) -> PathBuf {
     fs::read_dir(bundle)
         .unwrap()
         .map(|e| e.unwrap().path())
         .find(|p| p.is_dir())
         .unwrap()
+}
+
+#[test]
+fn resize_preflight_charges_only_the_simultaneous_dds_and_one_extraction() {
+    let f = Fixture::new();
+    let sources = [f.package(
+        "partial",
+        &[
+            (TEXTURE, &ktx2::texture(142, 65, 33, 2, &[])),
+            ("smaller.ktx2", &ktx2::texture(133, 16, 8, 1, &[])),
+        ],
+    )];
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let (output, scratch) = required_space(&plan, &inventory).unwrap();
+    // BC5: only level 1 (32x16) is exported; the result is 8x4 down to 1x1.
+    let one_level = 8 * 4 * 16;
+    let output_levels = (2 + 1 + 1 + 1) * 16;
+    assert_eq!(
+        plan.packages["partial"][TEXTURE]
+            .payload_estimate
+            .as_ref()
+            .unwrap()
+            .source_payload_bytes,
+        17 * 9 * 16 + one_level,
+        "preview still counts the full source chain"
+    );
+    assert_eq!(scratch, one_level + output_levels + 2 * 148 + 8192);
+    for shared in [false, true] {
+        for exe in [0, 966_480] {
+            let check = |output_free, scratch_free| {
+                check_resize_space(
+                    &Space {
+                        path: Path::new("work"),
+                        required: output,
+                        available: output_free,
+                    },
+                    Space {
+                        path: Path::new("private"),
+                        required: scratch,
+                        available: scratch_free,
+                    },
+                    exe,
+                    shared,
+                )
+            };
+            let floor = exe + if shared { output } else { 0 };
+            let exact = floor + scratch;
+            let output_free = if shared { exact } else { output };
+            check(output_free, exact).unwrap();
+            for free in [floor, exact - 1] {
+                let err = check(output_free, free).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+                assert!(
+                    err.to_string().contains(&format!(
+                        "private requires {exact} bytes; {free} bytes available"
+                    )),
+                    "{err}"
+                );
+            }
+            if !shared {
+                let err = check(output - 1, exact).unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!(
+                        "work requires {output} bytes; {} bytes available",
+                        output - 1
+                    )),
+                    "{err}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "bundled-texconv"))]
+#[test]
+fn bundled_resize_charges_private_storage_and_cleans_up_on_error_and_cancel() {
+    use crate::inventory::windows::final_path;
+    use std::cell::RefCell;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS;
+    let f = Fixture::new();
+    let sources = [f.package(
+        "synthetic",
+        &[("panel.ktx2", &ktx2::texture(133, 32, 16, 1, &[]))],
+    )];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let work = f.0.join("work");
+    let dest = f.0.join("out");
+    for (low_space, cancel, lock) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (false, true, true),
+    ] {
+        let private = RefCell::new(None::<PathBuf>);
+        let held = RefCell::new(None);
+        let err = build(
+            &sources,
+            (8, &plan_id(&plan).unwrap()),
+            &dest,
+            &work,
+            || ConverterInput::detect(None),
+            |_| {
+                private.borrow().as_ref().is_some_and(|p| {
+                    if lock && held.borrow().is_none() {
+                        held.replace(Some(
+                            File::options()
+                                .write(true)
+                                .create_new(true)
+                                .share_mode(0)
+                                .open(p.join("held-open"))
+                                .unwrap(),
+                        ));
+                    }
+                    cancel
+                        && p.join("texconv.exe").exists()
+                        && fs::read_dir(p)
+                            .unwrap()
+                            .any(|e| e.unwrap().path().join("source.dds").is_file())
+                })
+            },
+            |dir| {
+                let path = final_path(&dir.try_clone()?.into_std_file(), VOLUME_NAME_DOS)?;
+                if path == fs::canonicalize(&work)? {
+                    return Ok(u64::MAX);
+                }
+                assert!(!path.starts_with(fs::canonicalize(&work)?));
+                assert_eq!(
+                    fs::read_dir(&path)?.count(),
+                    0,
+                    "preflight before extraction"
+                );
+                private.replace(Some(path));
+                Ok(if low_space { 900_000 } else { u64::MAX })
+            },
+        )
+        .unwrap_err();
+        let path = private.into_inner().unwrap();
+        if low_space {
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        } else if cancel {
+            assert!(err.to_string().contains("cancelled"), "{err}");
+            assert_eq!(err.kind(), io::ErrorKind::Other);
+        }
+        if lock {
+            assert!(held.borrow().is_some());
+            assert!(
+                err.to_string().contains(&path.display().to_string()),
+                "{err}"
+            );
+            assert!(path.join("held-open").is_file());
+            drop(held);
+            fs::remove_dir_all(path).unwrap();
+        } else {
+            assert!(!path.exists());
+        }
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        assert!(!dest.exists());
+        assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
+    }
 }
 
 #[test]
@@ -115,16 +339,27 @@ fn rejects_blocked_forged_stale_and_low_space_before_staging() {
     let sources = [base(&f)];
     let dest = f.0.join("out");
     let work = f.0.join("work");
-    let run = |plan: &Plan| build_aggressive(&sources, plan, &dest, &work, || false).unwrap_err();
+    let run = |plan: &Plan| {
+        build_with_texconv(
+            &sources,
+            plan.max_dimension,
+            &plan_id(plan).unwrap(),
+            &dest,
+            &work,
+            Some(&f.0.join("missing-texconv.exe")),
+            || false,
+        )
+        .unwrap_err()
+    };
     let mut plan = plan_aggressive(&sources, 1).unwrap();
     assert!(run(&plan).to_string().contains("blocked"));
     plan = plan_aggressive(&sources, 8).unwrap();
     let err = build(
         &sources,
-        plan.max_dimension,
-        &plan_id(&plan).unwrap(),
+        (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |_| false,
         |_| Ok(0),
     )
@@ -183,10 +418,10 @@ fn cross_volume_build_stops_before_space_check_or_staging() {
         .join("missing/overlay");
     let error = build(
         &sources,
-        8,
-        "unapproved",
+        (8, "unapproved"),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |_| false,
         |_| panic!("space check must not run for cross-volume paths"),
     )
@@ -252,10 +487,10 @@ fn writable_directory_handles_do_not_authorize_retargeted_output() {
     let moved = sources[0].join("moved-parent");
     let err = build(
         &sources,
-        plan.max_dimension,
-        &plan_id(&plan).unwrap(),
+        (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |checkpoint| {
             if checkpoint == Checkpoint::BeforePublish {
                 fs::rename(&parent, &moved).unwrap();
@@ -311,10 +546,10 @@ fn sources_are_guarded_during_the_final_stamp_walk() {
     let dest = f.0.join("second");
     let result = build(
         &sources,
-        plan.max_dimension,
-        &plan_id(&plan).unwrap(),
+        (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |checkpoint| {
             if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
                 #[cfg(unix)]
@@ -358,10 +593,10 @@ fn package_swap_during_final_stamps_never_publishes_a_substitute() {
     let tried = Cell::new(false);
     let result = build(
         &sources,
-        plan.max_dimension,
-        &plan_id(&plan).unwrap(),
+        (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
+        || panic!("mip-only build queried converter"),
         |checkpoint| {
             if checkpoint == Checkpoint::CheckingSourceStamp && !tried.replace(true) {
                 let stage = fs::read_dir(&work).unwrap().next().unwrap().unwrap().path();
@@ -406,10 +641,10 @@ fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() 
         let started_walk = Cell::new(false);
         let error = build(
             &sources,
-            plan.max_dimension,
-            &plan_id(&plan).unwrap(),
+            (plan.max_dimension, &plan_id(&plan).unwrap()),
             &dest,
             &work,
+            || panic!("mip-only build queried converter"),
             |checkpoint| match checkpoint {
                 Checkpoint::CheckingSourceStamp => started_walk.replace(true) && stop == checkpoint,
                 Checkpoint::BeforePublish => stop == checkpoint,

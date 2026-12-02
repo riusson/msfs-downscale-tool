@@ -57,4 +57,46 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             echo "SKIP: native Windows junction and case lookup require a Windows filesystem."
           fi
-          echo "SKIP: real conversion is deferred to the separately gated Windows lane in issue #7."
+          echo "Native texconv is tested separately on Windows."
+
+  windows-conversion:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /Cargo.toml
+            /Cargo.lock
+            /src/
+            /tests/
+            /scripts/package-windows.ps1
+      - name: Check packaging paths and interrupted downloads
+        run: ./tests/package-windows.ps1
+      - name: Build the packaged Windows executable
+        run: |
+          $buildRoot = Join-Path $env:RUNNER_TEMP 'checkout [7]'
+          $null = [IO.Directory]::CreateDirectory($buildRoot)
+          Copy-Item -LiteralPath 'Cargo.toml', 'Cargo.lock', 'src', 'tests', 'scripts' -Destination $buildRoot -Recurse
+          Set-Location -LiteralPath $buildRoot
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'alternate cargo output'
+          $cli = ./scripts/package-windows.ps1
+          if ($cli -ne (Join-Path $buildRoot 'target\x86_64-pc-windows-msvc\release\msfs-downscale.exe')) {
+            throw 'Unexpected Windows package path'
+          }
+          $help = & $cli --help
+          if ($LASTEXITCODE -ne 0 -or !($help -match 'Copyright \(c\) Microsoft Corporation')) {
+            throw 'Packaged executable did not print the bundled DirectXTex notice'
+          }
+          $standalone = Join-Path $env:RUNNER_TEMP 'standalone msfs-downscale.exe'
+          Copy-Item -LiteralPath $cli -Destination $standalone
+          "MSFS_TEST_PACKAGED_CLI=$standalone" >> $env:GITHUB_ENV
+      - name: Exercise packaged conversion with and without a converter override
+        run: |
+          Set-Location -LiteralPath (Join-Path $env:RUNNER_TEMP 'checkout [7]')
+          cargo test --locked --release --features bundled-texconv --target x86_64-pc-windows-msvc --workspace
+          exit $LASTEXITCODE

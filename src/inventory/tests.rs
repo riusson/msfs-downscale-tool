@@ -371,7 +371,7 @@ fn resolves_links_and_rejects_escape_case_only_siblings_and_dangling_roots() {
 
 #[cfg(windows)]
 fn junction(alias: &Path, target: &Path) {
-    let status = std::process::Command::new("powershell.exe")
+    let status = std::process::Command::new("pwsh.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command",
             "New-Item -ErrorAction Stop -ItemType Junction -Path $env:TEST_ALIAS -Target $env:TEST_TARGET | Out-Null"])
         .env("TEST_ALIAS", alias)

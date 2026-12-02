@@ -4,7 +4,9 @@
 
 Use stable Rust (2024 edition) with Cargo, rustfmt and Clippy. With rustup, select `rustup default stable` and run `rustup component add rustfmt clippy`. Linux needs a C linker (for example GCC); the Windows MSVC toolchain needs Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK.
 
-From the repository root, run the same commands in a Linux terminal or Windows PowerShell:
+Windows packaging and tests require [PowerShell 7 (`pwsh`)](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows) on PATH. The packaged CLI does not need PowerShell to run.
+
+From the repository root, run the same commands in a Linux terminal or PowerShell 7 on Windows:
 
 ```sh
 cargo build --locked
@@ -15,19 +17,20 @@ cargo clippy --locked --workspace --all-targets
 cargo test --locked --workspace
 ```
 
-The CLI runs without MSFS, a converter or package inputs. The first build needs access to the crates in `Cargo.lock` unless they are already cached. Tests use synthetic data.
+These plain Cargo builds omit the bundled converter. Help, preview and mip-only builds need no converter; a Windows development build can use `build --texconv PATH` with the pinned version for resizing. The first build needs access to the crates in `Cargo.lock` unless they are already cached. Tests use synthetic data.
 
 To run both platforms from Arch without installing Rust on the host, see [Local checks with Podman and WinBoat](arch-winboat.md).
 
 ## Aggressive 2K CLI
 
-Run `cargo build --locked` from the repository root. Set `source` below to the **package directory containing `manifest.json` and `layout.json`**. Use a new output bundle and a separate work directory on the same local filesystem, outside the source and simulator-managed folders. Keep the aircraft installation unchanged while running these commands.
+Set `source` below to the **package directory containing `manifest.json` and `layout.json`**. Use a new output bundle and a separate work directory on the same local filesystem, outside the source and simulator-managed folders. Keep the aircraft installation unchanged while running these commands.
 
 For Fenix, set `source` to `fnx-aircraft-320`. The CLI looks beside that folder for the required `fnx-aircraft-a32x-common` and optional `fnx-aircraft-319-321`. Preview lists their declared versions. A present but invalid member blocks the build; if you install or remove the expansion, run preview again. All detected family members are overlay dependencies, even when their textures are already within the cap.
 
-Linux (Bash):
+Linux (Bash, plain development build from the repository root):
 
 ```bash
+cargo build --locked --target-dir target
 cli=./target/debug/msfs-downscale
 source="$HOME/Aircraft/Test package"
 output="$HOME/Overlays/Test 2K"
@@ -39,10 +42,11 @@ read -r -p 'Reviewed Plan ID: ' plan
   "$cli" verify --source "$source" --output "$output"
 ```
 
-Windows (PowerShell):
+x64 Windows (PowerShell 7, from the repository root with the MSVC tools above): run the packaging script first. It downloads the pinned converter and licence if not already cached, verifies both hashes and prints the absolute path to the packaged executable. Capture that path so every command uses the same file, even if `CARGO_TARGET_DIR` points elsewhere.
 
 ```powershell
-$cli = '.\target\debug\msfs-downscale.exe'
+$cli = .\scripts\package-windows.ps1
+& $cli --help
 $source = 'D:\Aircraft\Test package'
 $output = 'D:\Overlays\Test 2K'
 $work = 'D:\Overlay staging'
@@ -54,6 +58,12 @@ if ($LASTEXITCODE -eq 0) { & $cli verify --source $source --output $output }
 ```
 
 Preview and build check the work and output locations before scanning the aircraft. Put the work directory on the output volume (on Linux, use the same mount, even for bind mounts of the same filesystem). Neither directory needs to exist yet.
+
+The packaged `target\x86_64-pc-windows-msvc\release\msfs-downscale.exe` embeds Microsoft's [DirectXTex may2026 x64 texconv](https://github.com/microsoft/DirectXTex/releases/tag/may2026) and its MIT notice (see `--help`). When resizing, the CLI extracts the pinned converter to a private per-user directory, not the selected work directory, and checks its SHA-256 before launch. Users need only the packaged executable and the x64 Microsoft Visual C++ runtime: no `--texconv` flag or runtime converter download.
+
+Both launch modes create a fresh, protected converter workspace under Windows' LocalAppData known folder. Only if LocalAppData is on a network volume does the CLI try the user-profile known folder instead. It checks the resolved volume, directory owner, permissions and separation from the source before creating anything. An unsafe local directory stops resizing; the CLI never substitutes shared staging. An explicit `--texconv` runs the verified executable in place; only its scratch files go in the private workspace. A cleanup error names the remaining workspace and blocks publication.
+
+Resizing uses the smallest stored mip, scales the longest side to the cap, and rounds the other side to the nearest pixel (at least one). A single-mip texture stays single-mip; a partial chain gets a complete chain below the resized top. DFD/KVD and sidecars are copied unchanged. Unsupported transfer/alpha combinations block the plan. Linux can preview resize rows and verify converted bundles, but cannot build a plan requiring texconv. Verification compares the result with the approved dimensions, mip count, source metadata and recorded KTX2 SHA-256; it does not rerun lossy compression.
 
 Preview writes nothing. It lists changes, kept textures, exclusions, blockers, and estimated compressed mip bytes. That estimate excludes sidecars, headers, padding and package metadata. Build checks the reviewed plan ID during its own source scan, then stages and independently verifies the files before publishing a new bundle.
 
@@ -77,7 +87,7 @@ Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive vo
 
 On Windows, CI copies the built CLI into a synthetic directory on the runner's temporary volume and launches it through a junction using a spaced Unicode path and different filename case. Linux explicitly skips this check. This demonstrates native path lookup; it does not test source/output containment. Add native containment cases with #2, including roots aliased through junctions. UNC shares, long paths and case-sensitive Windows directories are not exercised by the scaffold.
 
-Both jobs explicitly skip real conversion. With #7, add a separate **Windows-only** DirectXTex integration job using generated BC textures. Before any download or execution, review the upstream source, pin the release and expected checksum, and review dependency licences and redistribution terms. Verify the checksum before use; never accept an arbitrary executable URL. Until those prerequisites are met, leave the lane disabled and report the skip. It must not gate the mip-only A350 build. Portable fake-backend results are not evidence of native conversion.
+A separate Windows job runs the packaging script, then the native conversion and CLI tests with `bundled-texconv` enabled. The tests build without a converter path, verify the output and check decoded channels and alpha using synthetic BC textures. Portable fake-backend tests and Windows cross-compilation do not establish native conversion or simulator compatibility.
 
 ## Windows verification
 
