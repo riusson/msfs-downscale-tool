@@ -46,7 +46,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         assert!(!dest.exists() && !work.exists());
 
         build_aggressive(sources, &plan, &dest, &root.join("disjoint/work"), || false).unwrap();
-        assert!(dest.join("build-report.json").is_file());
+        assert!(dest.join("manifest.json").is_file());
         return;
     }
 

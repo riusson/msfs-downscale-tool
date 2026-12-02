@@ -1,0 +1,175 @@
+use super::{Desktop, Task, accent, cap_label};
+use eframe::egui::{self, Color32, RichText, Ui};
+use msfs_downscale::workflow::CAPS;
+use std::sync::atomic::Ordering;
+
+fn section(ui: &mut Ui, heading: &str, content: impl FnOnce(&mut Ui)) {
+    ui.add_space(12.0);
+    ui.heading(heading);
+    let fill = if ui.visuals().dark_mode {
+        Color32::from_gray(44)
+    } else {
+        Color32::WHITE
+    };
+    egui::Frame::group(ui.style())
+        .fill(fill)
+        .corner_radius(6)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            content(ui);
+        });
+}
+
+fn primary(ui: &mut Ui, enabled: bool, label: &str) -> bool {
+    let dark = ui.visuals().dark_mode;
+    let text = RichText::new(label).color(if dark { Color32::BLACK } else { Color32::WHITE });
+    ui.add_enabled(enabled, egui::Button::new(text).fill(accent(dark)))
+        .clicked()
+}
+
+fn file_rows(ui: &mut Ui, rows: &[String], page: &mut usize) {
+    const PER_PAGE: usize = 12;
+    let start = *page * PER_PAGE;
+    for row in rows.iter().skip(start).take(PER_PAGE) {
+        ui.label(row);
+    }
+    if rows.len() > PER_PAGE {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "Page {} of {}",
+                *page + 1,
+                rows.len().div_ceil(PER_PAGE)
+            ));
+            if ui
+                .add_enabled(*page > 0, egui::Button::new("Previous"))
+                .clicked()
+            {
+                *page -= 1;
+            }
+            if ui
+                .add_enabled(start + PER_PAGE < rows.len(), egui::Button::new("Next"))
+                .clicked()
+            {
+                *page += 1;
+            }
+        });
+    }
+}
+
+impl Desktop {
+    pub(super) fn page(&mut self, ui: &mut Ui) {
+        egui::Frame::NONE.inner_margin(14).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading(RichText::new("Aircraft texture pack").size(28.0).strong());
+            ui.label("Create a separate pack for use in MSFS 2024. Nothing is enabled automatically.");
+            #[cfg(all(windows, feature = "bundled-texconv"))]
+            ui.collapsing("Microsoft DirectXTex licence", |ui| {
+                ui.label(include_str!("../../target/directxtex-may2026/LICENSE"));
+            });
+            let busy = self.worker.is_some();
+            section(ui, "Aircraft", |ui| {
+                ui.strong("Which aircraft?");
+                ui.label("Choose the installed aircraft folder containing manifest.json and layout.json.");
+                if ui.add_enabled(!busy, egui::Button::new("Choose aircraft folder…")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().set_title("Choose aircraft folder").pick_folder() {
+                    self.source = path;
+                    self.aircraft = None;
+                    self.output_parent = None;
+                    self.output.clear();
+                    self.start(ui.ctx(), Task::Aircraft);
+                }
+                if let Some(aircraft) = &self.aircraft {
+                    ui.heading(&aircraft.selected);
+                }
+                if !self.source.as_os_str().is_empty() { ui.label(self.source.display().to_string()); }
+                if let Some(aircraft) = &self.aircraft {
+                    ui.label(format!("Automatically included: {}", aircraft.packages.values().cloned().collect::<Vec<_>>().join(", ")));
+                }
+            });
+            section(ui, "Texture size", |ui| {
+                ui.strong("How much detail?");
+                ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
+                    for cap in CAPS {
+                        if ui.radio_value(&mut self.cap, cap, cap_label(cap)).changed() { self.update_destination(); }
+                    }
+                }));
+                let name = cap_label(self.cap);
+                let pixels = match self.cap {
+                    4096 => "4,096", 2048 => "2,048", 1024 => "1,024", _ => "512",
+                };
+                ui.label(format!("At {name}, textures are limited to {pixels} pixels on their longest side. Smaller textures stay as they are."));
+                ui.label("Lower settings can make cockpit labels harder to read.");
+            });
+            section(ui, "Preview", |ui| {
+                ui.strong("What will change?");
+                if !self.output.as_os_str().is_empty() {
+                    ui.label(format!("Pack location: {}", self.output.display()));
+                }
+                if ui.add_enabled(!busy && self.aircraft.is_some(), egui::Button::new("Change save location…")).clicked()
+                    && let Some(dir) = rfd::FileDialog::new().set_title("Choose a folder for texture packs outside MSFS").pick_folder() {
+                    self.output_parent = Some(dir);
+                    self.update_destination();
+                }
+                if !self.status.is_empty() {
+                    ui.add_space(4.0);
+                    let status = ui.strong(&self.status);
+                    ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                }
+                if let Some(review) = &self.review {
+                    ui.label(&review.summary);
+                    let names: Vec<_> = review.packages.iter().map(|id| self.aircraft.as_ref()
+                        .and_then(|a| a.packages.get(id)).unwrap_or(id).as_str()).collect();
+                    ui.label(format!("Included in this preview: {}", names.join(", ")));
+                    if !review.blockers.is_empty() {
+                        ui.strong("Build blockers");
+                        file_rows(ui, &review.blockers, &mut self.blockers_page);
+                    }
+                    if !review.rows.is_empty() {
+                        ui.collapsing("Show file details", |ui| file_rows(ui, &review.rows, &mut self.details_page));
+                    }
+                }
+                if let Some(worker) = &self.worker {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        let requested = worker.cancel.load(Ordering::Relaxed);
+                        if primary(ui, !requested, if requested { "Cancelling…" } else { "Cancel" }) {
+                            worker.cancel.store(true, Ordering::Relaxed);
+                        }
+                    });
+                } else if self.verified {
+                    ui.strong("Enable this pack");
+                    ui.label("Close MSFS. Keep the aircraft enabled and disable competing texture packs. Enable the overlay folder containing manifest.json, then restart MSFS.");
+                    ui.strong("Return to original textures");
+                    ui.label("Close MSFS, disable this texture pack and restart. Verification checks the files on disk; it does not check what MSFS loaded.");
+                    if primary(ui, true, "Verify this pack again") { self.start(ui.ctx(), Task::Verify); }
+                } else if let Some(review) = self.review.as_ref().filter(|r| r.blocker.is_none()) {
+                    let create = ui.horizontal_wrapped(|ui| {
+                        let clicked = primary(ui, true, "Create texture pack");
+                        ui.vertical(|ui| {
+                            ui.label("Your original aircraft files stay unchanged.");
+                            ui.label("The pack stays inactive until you enable it.");
+                        });
+                        clicked
+                    }).inner;
+                    if create { self.start(ui.ctx(), Task::Build(review.id.clone())); }
+                } else if primary(ui, self.aircraft.is_some() && !self.output.as_os_str().is_empty(), "Preview changes") {
+                    self.start(ui.ctx(), Task::Preview);
+                }
+                ui.separator();
+                ui.label("Already have a pack? Choose its original aircraft and texture size, then select the pack to check.");
+                if ui.add_enabled(!busy && self.aircraft.is_some(), egui::Button::new("Verify an existing pack…")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().set_title("Choose existing pack to verify").pick_folder() {
+                    self.output = path;
+                    self.start(ui.ctx(), Task::Verify);
+                }
+            });
+            // Keyboard focus must stay in view when text zoom makes the page taller.
+            if let Some(widget) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
+                && widget.has_focus() {
+                if widget.gained_focus() { widget.scroll_to_me(None); }
+                ui.painter().rect_stroke(widget.rect.expand(2.0), 5, (2.0, accent(ui.visuals().dark_mode)), egui::StrokeKind::Outside);
+            }
+        });
+    }
+}

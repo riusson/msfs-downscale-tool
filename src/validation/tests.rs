@@ -33,7 +33,7 @@ impl Overlay {
         let (plan, inventory) = aggressive_snapshot(&roots, 8, |_, _| Ok(())).unwrap();
         let bundle = temp.0.join("out");
         build_aggressive(&roots, &plan, &bundle, &temp.0.join("work"), || false).unwrap();
-        let package = bundle.join(package_name(&plan).unwrap());
+        let package = bundle.clone();
         Self {
             _temp: temp,
             roots,
@@ -47,6 +47,31 @@ impl Overlay {
     fn verify(&self, full: bool) -> io::Result<BuildReport> {
         verify_completed(&self.roots, &self.plan, &self.inventory, &self.bundle, full)
     }
+
+    fn legacy() -> Self {
+        let mut overlay = Self::new();
+        let report = overlay.verify(true).unwrap();
+        let outer = overlay.bundle.with_file_name("legacy");
+        fs::create_dir(&outer).unwrap();
+        overlay.package = outer.join(package_name(&overlay.plan).unwrap());
+        fs::rename(&overlay.bundle, &overlay.package).unwrap();
+        edit(overlay.package.join("manifest.json"), |doc| {
+            doc.as_object_mut().unwrap().remove("description");
+        });
+        fs::write(outer.join("README.txt"), "Legacy pack").unwrap();
+        fs::write(
+            outer.join("plan.json"),
+            serde_json::to_vec(&overlay.plan).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            outer.join("build-report.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        overlay.bundle = outer;
+        overlay
+    }
 }
 
 fn edit(path: PathBuf, change: impl FnOnce(&mut Value)) {
@@ -57,7 +82,7 @@ fn edit(path: PathBuf, change: impl FnOnce(&mut Value)) {
 
 #[test]
 fn v2_mip_only_bundle_still_verifies_against_current_preview() {
-    let overlay = Overlay::new();
+    let overlay = Overlay::legacy();
     edit(overlay.bundle.join("plan.json"), |doc| {
         doc["rule_revision"] = "aggressive-v2".into()
     });
@@ -65,8 +90,21 @@ fn v2_mip_only_bundle_still_verifies_against_current_preview() {
 }
 
 #[test]
-fn early_report_read_requires_a_regular_file_in_the_bundle() {
+fn earlier_flat_mip_only_pack_verifies_with_its_original_plan_id() {
     let overlay = Overlay::new();
+    let mut previous = overlay.plan.clone();
+    previous.rule_revision = "aggressive-v2".into();
+    edit(overlay.package.join("manifest.json"), |doc| {
+        doc["description"] = crate::build::manifest_description(&previous)
+            .unwrap()
+            .into();
+    });
+    overlay.verify(true).unwrap();
+}
+
+#[test]
+fn early_report_read_requires_a_regular_file_in_the_bundle() {
+    let overlay = Overlay::legacy();
     let report = overlay.bundle.join("build-report.json");
     fs::remove_file(&report).unwrap();
     let rejected = |detail: &str| {
@@ -272,7 +310,7 @@ fn metadata_tampering_is_rejected_against_the_approved_plan() {
 
 #[test]
 fn reports_distinguish_structural_checks_from_full_source_hashes_and_external_evidence() {
-    let overlay = Overlay::new();
+    let overlay = Overlay::legacy();
     let saved = overlay.bundle.join("build-report.json");
     let report: BuildReport = serde_json::from_slice(&fs::read(&saved).unwrap()).unwrap();
     assert_eq!(

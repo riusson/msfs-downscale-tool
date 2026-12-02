@@ -12,6 +12,8 @@ fn command(action: &str, source: &Path, output: &Path) -> Command {
     let exe = std::env::var_os("MSFS_TEST_PACKAGED_CLI")
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_msfs-downscale").into());
     let mut cmd = Command::new(exe);
+    let state = output.with_file_name("app-state");
+    cmd.env("XDG_STATE_HOME", &state).env("LOCALAPPDATA", state);
     cmd.arg(action)
         .arg("--source")
         .arg(source)
@@ -125,12 +127,7 @@ fn fenix_selection_builds_and_verifies_exact_family_dependencies() {
             0,
         );
         stdout(command("verify", &base, &bundle).output().unwrap(), 0);
-        let package = fs::read_dir(&bundle)
-            .unwrap()
-            .map(Result::unwrap)
-            .find(|e| e.file_type().unwrap().is_dir())
-            .unwrap();
-        let manifest_path = package.path().join("manifest.json");
+        let manifest_path = bundle.join("manifest.json");
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         let mut expected = vec![
@@ -216,6 +213,56 @@ fn fenix_discovery_reports_missing_invalid_and_ambiguous_members() {
 }
 
 #[test]
+fn missing_layout_entries_are_excluded_through_build_and_verify() {
+    let f = Fixture::new();
+    let texture = ktx2::texture(142, 4096, 8, 3, &[]);
+    let source = f.package(
+        "base",
+        &[
+            ("wing.ktx2", &texture),
+            ("livery/paint.ktx2", &texture),
+            ("model.cfg", b"cfg"),
+            ("panel.ktx2", &texture),
+            ("panel.ktx2.json", b"{}"),
+        ],
+    );
+    let output = f.0.join("bundle");
+    let before = stdout(command("preview", &source, &output).output().unwrap(), 0);
+    fs::remove_file(source.join("livery/paint.ktx2")).unwrap();
+    fs::remove_file(source.join("model.cfg")).unwrap();
+    fs::remove_file(source.join("panel.ktx2.json")).unwrap();
+
+    let preview = stdout(command("preview", &source, &output).output().unwrap(), 0);
+    assert!(preview.contains("change wing.ktx2"));
+    for path in ["livery/paint.ktx2", "model.cfg", "panel.ktx2.json"] {
+        assert!(preview.contains(&format!(
+            "exclude {path} — listed in layout.json but not found on disk"
+        )));
+    }
+    assert!(preview.contains("exclude panel.ktx2 — declared texture sidecar is missing"));
+    assert!(preview.contains("Replacements: 1;"));
+    let build = command("build", &source, &output)
+        .args(["--expect-plan", plan_id(&before)])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&build.stderr).contains("plan ID differs"));
+    stdout(build, 3);
+    assert!(!output.exists() && !f.0.join("staging").exists());
+    stdout(
+        command("build", &source, &output)
+            .args(["--expect-plan", plan_id(&preview)])
+            .output()
+            .unwrap(),
+        0,
+    );
+    stdout(command("verify", &source, &output).output().unwrap(), 0);
+    fs::write(source.join("model.cfg"), b"cfg").unwrap();
+    let verify = command("verify", &source, &output).output().unwrap();
+    assert!(String::from_utf8_lossy(&verify.stderr).contains("source fingerprint differs"));
+    stdout(verify, 4);
+}
+
+#[test]
 fn manifest_version_stays_on_one_preview_line() {
     let f = Fixture::new();
     let source = f.package(
@@ -249,13 +296,8 @@ fn manifest_version_stays_on_one_preview_line() {
             .unwrap(),
         0,
     );
-    let package = fs::read_dir(&bundle)
-        .unwrap()
-        .map(Result::unwrap)
-        .find(|e| e.file_type().unwrap().is_dir())
-        .unwrap();
     let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(package.path().join("manifest.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(bundle.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["dependencies"][0]["package_version"], version);
 }
 
@@ -282,13 +324,13 @@ fn verify_distinguishes_source_mismatch_from_unexpected_bundle_entries() {
         assert_eq!(result.status.code(), Some(4));
         String::from_utf8(result.stderr).unwrap()
     };
-    let saved = fs::read(bundle.join("build-report.json")).unwrap();
+    let saved = fs::read(bundle.join("manifest.json")).unwrap();
     fs::write(&manifest, br#"{"package_version":"1.1"}"#).unwrap();
     let mismatch = verify();
     for detail in ["source fingerprint", "rerun preview", "build a new bundle"] {
         assert!(mismatch.contains(detail), "{mismatch}");
     }
-    assert_eq!(fs::read(bundle.join("build-report.json")).unwrap(), saved);
+    assert_eq!(fs::read(bundle.join("manifest.json")).unwrap(), saved);
     fs::write(&manifest, br#"{"package_version":"1.0"}"#).unwrap();
     fs::write(bundle.join("extra.txt"), b"extra").unwrap();
     let unexpected = verify();
@@ -311,6 +353,32 @@ fn help_and_version_run_without_a_package() {
     }
     let invalid = Command::new(cli).arg("--build").output().unwrap();
     assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
+fn selected_cap_applies_to_cockpit_textures_through_verification() {
+    let f = Fixture::new();
+    let source = f.package(
+        "unlisted",
+        &[("cockpit-label.ktx2", &ktx2::texture(142, 2048, 8, 2, &[]))],
+    );
+    let bundle = f.0.join("bundle");
+    let with_cap = |action: &str, cap: &str| {
+        let mut cmd = command(action, &source, &bundle);
+        cmd.args(["--cap", cap]);
+        cmd
+    };
+    stdout(with_cap("preview", "1000").output().unwrap(), 2);
+    let preview = stdout(with_cap("preview", "1024").output().unwrap(), 0);
+    assert!(preview.contains("change cockpit-label.ktx2: retain mip 1 and smaller, 1024x4"));
+    stdout(
+        with_cap("build", "1024")
+            .args(["--expect-plan", plan_id(&preview)])
+            .output()
+            .unwrap(),
+        0,
+    );
+    stdout(with_cap("verify", "1024").output().unwrap(), 0);
 }
 
 #[test]
@@ -358,12 +426,19 @@ fn preview_build_verify_and_detect_tampering() {
     let report = stdout(verify(), 0);
     assert!(report.contains("Structural: Passed; full source hashes: Passed"));
     assert!(report.contains("simulator: NotRun"));
-    let saved = fs::read(bundle.join("plan.json")).unwrap();
+    let logs = f.0.join("app-state/msfs-downscale/logs");
+    let record = fs::read_dir(&logs).unwrap().next().unwrap().unwrap().path();
+    for file in ["plan.json", "build-report.json"] {
+        assert!(record.join(file).is_file() && !bundle.join(file).exists());
+    }
+    fs::rename(&logs, f.0.join("archived-logs")).unwrap();
+    stdout(verify(), 0);
+    let saved = fs::read(bundle.join("manifest.json")).unwrap();
     stdout(build(), 3); // Never replace a completed bundle.
-    assert_eq!(fs::read(bundle.join("plan.json")).unwrap(), saved);
-    fs::write(bundle.join("plan.json"), b"{}").unwrap();
+    assert_eq!(fs::read(bundle.join("manifest.json")).unwrap(), saved);
+    fs::write(bundle.join("manifest.json"), b"{}").unwrap();
     let mismatch = verify();
-    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("plan.json"));
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("manifest.json"));
     stdout(mismatch, 4);
     assert_eq!(fs::read(source.join("livrée/wing.ktx2")).unwrap(), texture);
 }
@@ -402,6 +477,39 @@ fn cross_mount_paths_fail_before_preview_or_build_scans_the_package() {
         assert!(detail.contains("same filesystem"), "{detail}");
         assert!(!stdout(result, 3).contains("Plan ID:"));
         assert!(!output_parent.exists() && !work_parent.exists());
+    }
+}
+
+#[test]
+fn clean_packages_and_logs_cannot_be_written_into_managed_or_source_folders() {
+    let f = Fixture::new();
+    let source = f.package(
+        "Community/base",
+        &[("panel.ktx2", &ktx2::texture(133, 4096, 8, 2, &[]))],
+    );
+    let output = f.0.join("inactive-pack");
+    for (state, destination, reason) in [
+        (
+            f.0.join("state"),
+            source.with_file_name("new-pack"),
+            "simulator-managed",
+        ),
+        (source.join("local-state"), output.clone(), "overlap"),
+        (output.clone(), output.clone(), "overlap"),
+        (
+            f.0.join("state"),
+            f.0.join("exports/BASE"),
+            "different from the source",
+        ),
+    ] {
+        let result = command("preview", &source, &destination)
+            .env("XDG_STATE_HOME", &state)
+            .env("LOCALAPPDATA", &state)
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&result.stderr).contains(reason));
+        stdout(result, 3);
+        assert!(!state.exists() && !destination.exists());
     }
 }
 

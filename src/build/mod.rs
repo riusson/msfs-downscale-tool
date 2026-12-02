@@ -1,7 +1,7 @@
 //! Build an inactive local bundle from an approved Aggressive preview.
 mod platform;
-use crate::converter::{Converter, ConverterInput};
 
+use crate::converter::{Converter, ConverterInput};
 use crate::formats::ktx2::{Ktx2, mip_payload_bytes};
 use crate::inventory::{self, InventoryError, open_source_file, validate_roots};
 use crate::models::{BuildReport, Inventory, Plan, TextureAction};
@@ -55,6 +55,18 @@ fn write_json(dir: &Dir, path: &str, value: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut file, value)?;
     file.flush()?;
     file.get_ref().sync_all()
+}
+
+fn private_temp_dir(parent: &Dir) -> io::Result<TempDir> {
+    let dir = TempDir::new_in(parent)?;
+    #[cfg(unix)]
+    rustix::fs::chmodat(
+        &*dir,
+        ".",
+        rustix::fs::Mode::RWXU,
+        rustix::fs::AtFlags::empty(),
+    )?;
+    Ok(dir)
 }
 
 #[derive(Serialize)]
@@ -114,8 +126,7 @@ pub(crate) fn game_version(
 }
 
 fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<(u64, u64)> {
-    // Include the saved preview, metadata, layout paths and per-entry slack.
-    let mut bytes = 64 * 1024 + serde_json::to_vec_pretty(plan)?.len() as u64;
+    let mut bytes = 64 * 1024u64;
     let mut changed = false;
     let mut scratch = 0u64;
     for (id, rows) in &plan.packages {
@@ -231,10 +242,62 @@ fn check_publish_volume(work: &Dir, parent: &Dir) -> io::Result<()> {
     Ok(())
 }
 
+pub fn log_directory() -> io::Result<PathBuf> {
+    let absolute_env = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    #[cfg(windows)]
+    let state = absolute_env("LOCALAPPDATA");
+    #[cfg(not(windows))]
+    let state = absolute_env("XDG_STATE_HOME")
+        .or_else(|| absolute_env("HOME").map(|p| p.join(".local/state")));
+    state
+        .map(|p| p.join("msfs-downscale/logs"))
+        .ok_or_else(|| invalid_input("cannot locate the per-user msfs-downscale log directory"))
+}
+
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
-    validate_roots(sources, &[destination.to_owned(), work.to_owned()])
-        .map_err(|e| invalid_input(e.local_detail()))?;
+    validate_roots(
+        sources,
+        &[destination.to_owned(), work.to_owned(), log_directory()?],
+    )
+    .map_err(|e| invalid_input(e.local_detail()))?;
+    let absolute = std::path::absolute(destination)?;
+    if sources.iter().filter_map(|s| s.file_name()).any(|source| {
+        absolute
+            .file_name()
+            .is_some_and(|name| source.eq_ignore_ascii_case(name))
+    }) {
+        return Err(invalid_input(
+            "choose an output package name different from the source packages",
+        ));
+    }
+    let (existing, suffix) = inventory::resolved_root(&absolute, true).map_err(local)?;
+    for path in [&absolute, &existing.join(suffix)] {
+        if path
+            .ancestors()
+            .skip(1)
+            .filter_map(Path::file_name)
+            .any(|s| {
+                [
+                    "Community",
+                    "Community2024",
+                    "Official",
+                    "Official2020",
+                    "Official2024",
+                ]
+                .iter()
+                .any(|name| s.eq_ignore_ascii_case(name))
+            })
+        {
+            return Err(invalid_input(
+                "choose a save location outside simulator-managed folders so the pack stays inactive",
+            ));
+        }
+    }
     match fs::symlink_metadata(destination) {
         Ok(_) => {
             return Err(io::Error::new(
@@ -261,6 +324,16 @@ pub fn plan_id(plan: &Plan) -> io::Result<String> {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, plan)?;
     Ok(format!("{:x}", hash.finalize()))
+}
+
+pub(crate) fn resized_digest(hashes: &BTreeMap<String, String>) -> io::Result<String> {
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, hashes)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+pub(crate) fn manifest_description(plan: &Plan) -> io::Result<String> {
+    Ok(format!("MSFS Downscale Tool plan: {}", plan_id(plan)?))
 }
 
 /// The destination is a new bundle directory. Its parent and `work` must
@@ -292,14 +365,14 @@ pub fn build_aggressive_by_id(
     work: &Path,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<BuildReport> {
-    build_with_texconv(
+    build_with_progress(
         sources,
         max_dimension,
         expected_id,
         destination,
         work,
         None,
-        cancelled,
+        |_| cancelled(),
     )
 }
 
@@ -320,20 +393,42 @@ pub fn build_with_texconv(
     texconv: Option<&Path>,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<BuildReport> {
+    build_with_progress(
+        sources,
+        max_dimension,
+        expected_id,
+        destination,
+        work,
+        texconv,
+        |_| cancelled(),
+    )
+}
+
+pub(crate) fn build_with_progress(
+    sources: &[PathBuf],
+    max_dimension: u32,
+    expected_id: &str,
+    destination: &Path,
+    work: &Path,
+    texconv: Option<&Path>,
+    checkpoint: impl Fn(BuildPhase) -> bool,
+) -> io::Result<BuildReport> {
     build(
         sources,
         (max_dimension, expected_id),
         destination,
         work,
         || ConverterInput::detect(texconv),
-        |_| cancelled(),
+        checkpoint,
         platform::available,
     )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Checkpoint {
-    Building,
+pub enum BuildPhase {
+    CheckingPlan,
+    Staging,
+    Verifying,
     CheckingSourceStamp,
     BeforePublish,
 }
@@ -344,11 +439,12 @@ fn build(
     destination: &Path,
     work: &Path,
     load: impl FnOnce() -> io::Result<ConverterInput>,
-    cancelled: impl Fn(Checkpoint) -> bool,
+    cancelled: impl Fn(BuildPhase) -> bool,
     available: impl Fn(&Dir) -> io::Result<u64>,
 ) -> io::Result<BuildReport> {
     preflight_build(sources, destination, work)?;
-    let writable = [destination.to_owned(), work.to_owned()];
+    let log_path = log_directory()?;
+    let writable = [destination.to_owned(), work.to_owned(), log_path.clone()];
     let destination = std::path::absolute(destination)?;
     let name = destination
         .file_name()
@@ -364,14 +460,14 @@ fn build(
         }
     };
     let on_chunk = |path: &str, _: usize| {
-        if cancelled(Checkpoint::Building) {
+        if cancelled(BuildPhase::CheckingPlan) {
             Err(InventoryError::at("build cancelled", path))
         } else {
             Ok(())
         }
     };
 
-    check(Checkpoint::Building)?;
+    check(BuildPhase::CheckingPlan)?;
     let (fresh, inventory) =
         aggressive_snapshot(sources, max_dimension, on_chunk).map_err(|e| match e {
             crate::planning::PlanError::Scan(e) => invalid_input(e.local_detail()),
@@ -393,7 +489,7 @@ fn build(
         converter =
             Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
-    check(Checkpoint::Building)?;
+    check(BuildPhase::Staging)?;
     validate_roots(sources, &writable).map_err(local)?;
     let work = materialize(&std::path::absolute(work)?)?;
     let parent = materialize(parent_path)?;
@@ -432,28 +528,11 @@ fn build(
     let converter_id = converter.as_ref().map(|c| c.id().into());
     // A fresh capability-owned directory scopes writes and cleanup. The marker
     // stays in its parent throughout publication, even if the process crashes.
-    let staged = (|| {
-        let stage = TempDir::new_in(&work)?;
-        #[cfg(unix)]
-        rustix::fs::chmodat(
-            &*stage,
-            ".",
-            rustix::fs::Mode::RWXU,
-            rustix::fs::AtFlags::empty(),
-        )?;
+    let staged: io::Result<_> = (|| {
+        let stage = private_temp_dir(&work)?;
         write_bytes(&stage, "INCOMPLETE", b"Staging only. Do not install.\n")?;
-        stage.create_dir("bundle")?;
-        let bundle = stage.open_dir("bundle")?;
-        let package_name = validation::package_name(&fresh)?;
-        if inventory
-            .packages
-            .keys()
-            .any(|id| id.eq_ignore_ascii_case(&package_name))
-        {
-            return Err(invalid("generated package identifier matches a source"));
-        }
-        bundle.create_dir(&package_name)?;
-        let output = bundle.open_dir(&package_name)?;
+        stage.create_dir("package")?;
+        let output = stage.open_dir("package")?;
         let resized = write_package(
             sources,
             &fresh,
@@ -461,33 +540,19 @@ fn build(
             &output,
             &stage,
             converter.as_ref(),
-            || check(Checkpoint::Building),
+            || check(BuildPhase::Staging),
         )?;
-        Ok((stage, bundle, package_name, output, resized))
+        Ok((stage, output, resized))
     })();
     let cleanup = converter.map_or(Ok(()), Converter::close);
-    let (stage, bundle, package_name, output, resized) =
-        staged.map_err(|build| match &cleanup {
-            Err(cleanup) => io::Error::new(build.kind(), format!("{build}; {cleanup}")),
-            Ok(()) => build,
-        })?;
+    let (stage, output, resized) = staged.map_err(|build| match &cleanup {
+        Err(cleanup) => io::Error::new(build.kind(), format!("{build}; {cleanup}")),
+        Ok(()) => build,
+    })?;
     cleanup?;
-    write_json(&bundle, "plan.json", &fresh)?;
-    write_bytes(
-        &bundle,
-        "README.txt",
-        format!(
-            "Close MSFS. Keep the base packages enabled. Disable competing texture overlays.\n\
-        Use your add-on manager to enable the {package_name} folder, then restart MSFS.\n\
-        To roll back, close MSFS, disable this overlay and restart. Rebuild after source updates.\n\
-        See plan.json for changes and exclusions. Simulator loading has not been verified.\n"
-        )
-        .as_bytes(),
-    )?;
-
     let (mut report, verified_sources) =
-        validation::verify_stage(sources, &fresh, &inventory, &bundle, &output, || {
-            check(Checkpoint::Building)
+        validation::verify_stage(sources, &fresh, &inventory, &output, || {
+            check(BuildPhase::Verifying)
         })?;
     if report.resized_sha256 != resized {
         return Err(invalid("resized output changed during staging"));
@@ -496,24 +561,41 @@ fn build(
     if report.converter.as_deref() == Some(crate::converter::PIN) {
         report.validation.native_converter = crate::models::ValidationStatus::Passed;
     }
-    write_json(&bundle, "build-report.json", &report)?;
-    check(Checkpoint::Building)?;
+    let save_records = || -> io::Result<_> {
+        validate_roots(sources, &writable).map_err(local)?;
+        let logs = materialize(&log_path)?;
+        validate_roots(sources, &writable).map_err(local)?;
+        let records = private_temp_dir(&logs)?;
+        write_json(&records, "plan.json", &fresh)?;
+        write_json(&records, "build-report.json", &report)?;
+        Ok((logs, records))
+    };
+    let (logs, records) = save_records()
+        .or_else(|error| {
+            // Another build may have just created the shared log root.
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                save_records()
+            } else {
+                Err(error)
+            }
+        })
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("save build records in {}: {e}", log_path.display()),
+            )
+        })?;
+    check(BuildPhase::Verifying)?;
     verified_sources
-        .check_stamps(|| cancelled(Checkpoint::CheckingSourceStamp))
+        .check_stamps(|| cancelled(BuildPhase::CheckingSourceStamp))
         .map_err(local)?;
-    platform::publish(
-        &stage,
-        bundle,
-        (&package_name, output),
-        &parent,
-        name,
-        || {
-            check(Checkpoint::BeforePublish)?;
-            validate_roots(sources, &writable).map_err(local)?;
-            platform::check_directory(&work, &writable[1])?;
-            platform::check_directory(&parent, parent_path)
-        },
-    )
+    platform::publish(&stage, output, &parent, name, || {
+        check(BuildPhase::BeforePublish)?;
+        validate_roots(sources, &writable).map_err(local)?;
+        platform::check_directory(&work, &writable[1])?;
+        platform::check_directory(&logs, &log_path)?;
+        platform::check_directory(&parent, parent_path)
+    })
     .map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -521,6 +603,7 @@ fn build(
         )
     })?;
     drop(verified_sources);
+    records.into_dir()?;
     Ok(report)
 }
 
@@ -616,12 +699,16 @@ fn write_package(
         .collect();
     let mut manifest = json!({
         "dependencies": deps, "content_type": "MISC", "package_version": validation::OVERLAY_PACKAGE_VERSION,
-        "title": format!("Local Aggressive {} texture overlay", fresh.max_dimension),
+        "title": format!("Local texture overlay ({} px resolution cap)", fresh.max_dimension),
+        "description": manifest_description(fresh)?,
         "creator": "MSFS Downscale Tool", "package_order_hint": "CUSTOM_SIMOBJECTS_PATCH",
         "total_package_size": total.to_string()
     });
     if let Some((_, version)) = minimum {
         manifest["minimum_game_version"] = version.into();
+    }
+    if !resized.is_empty() {
+        manifest["msfs_downscale_resized_sha256"] = resized_digest(&resized)?.into();
     }
     write_json(output, "manifest.json", &manifest)?;
     Ok(resized)

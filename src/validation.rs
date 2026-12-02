@@ -193,6 +193,8 @@ struct Row {
 
 #[derive(Deserialize)]
 struct Manifest {
+    description: Option<String>,
+    msfs_downscale_resized_sha256: Option<String>,
     package_version: String,
     dependencies: Vec<Dependency>,
     package_order_hint: String,
@@ -211,6 +213,7 @@ fn verify_manifest(
     mut dependencies: BTreeMap<String, String>,
     minimum: Option<String>,
     total: u64,
+    approved_plan: Option<(&Plan, &BTreeMap<String, String>)>,
 ) -> io::Result<()> {
     let limit = metadata_byte_limit(
         dependencies
@@ -221,6 +224,31 @@ fn verify_manifest(
     let manifest: Manifest = bounded_json(output, "manifest.json", limit, |r| {
         serde_json::from_reader(r)
     })?;
+    if let Some((plan, resized)) = approved_plan {
+        let expected = if resized.is_empty() {
+            None
+        } else {
+            Some(crate::build::resized_digest(resized)?)
+        };
+        if manifest.msfs_downscale_resized_sha256 != expected {
+            return Err(invalid(
+                "manifest.json: resized SHA-256 differs from verified output",
+            ));
+        }
+        if manifest.description != Some(crate::build::manifest_description(plan)?) {
+            // Flat mip-only packs built before resize support recorded the v2 plan ID.
+            let mut older = plan.clone();
+            older.rule_revision = "aggressive-v2".into();
+            if !resized.is_empty()
+                || plan.rule_revision != crate::planning::RULE_REVISION
+                || manifest.description != Some(crate::build::manifest_description(&older)?)
+            {
+                return Err(invalid(
+                    "manifest.json: plan or source fingerprint differs; rerun preview and build a new bundle",
+                ));
+            }
+        }
+    }
     if manifest.package_version != OVERLAY_PACKAGE_VERSION {
         return Err(invalid("manifest.json: incorrect package_version"));
     }
@@ -386,18 +414,24 @@ fn verify_bundle<T>(
     plan: &Plan,
     inventory: &Inventory,
     bundle: &Dir,
-    staged_output: Option<&Dir>,
+    legacy: bool,
     verify_payloads: impl FnOnce(&Dir) -> io::Result<T>,
 ) -> io::Result<(BuildReport, T)> {
-    let name = package_name(plan)?;
+    let prefix = if legacy {
+        format!("{}/", package_name(plan)?)
+    } else {
+        String::new()
+    };
     let mut tree = BTreeSet::from([
-        "plan.json".into(),
-        "README.txt".into(),
-        format!("{name}/layout.json"),
-        format!("{name}/manifest.json"),
+        format!("{prefix}layout.json"),
+        format!("{prefix}manifest.json"),
     ]);
-    if staged_output.is_none() {
-        tree.insert("build-report.json".into());
+    if legacy {
+        tree.extend([
+            "plan.json".into(),
+            "README.txt".into(),
+            "build-report.json".into(),
+        ]);
     }
     let mut files = BTreeMap::new();
     let mut dependencies = BTreeMap::new();
@@ -436,7 +470,7 @@ fn verify_bundle<T>(
                 if files.insert(path, hash).is_some() {
                     return Err(invalid(format!("multiple outputs at {path}")));
                 }
-                tree.insert(format!("{name}/{path}"));
+                tree.insert(format!("{prefix}{path}"));
                 Ok(())
             };
             add(path, None)?;
@@ -464,28 +498,28 @@ fn verify_bundle<T>(
         ));
     }
     check_tree(bundle, tree)?;
-    let mut saved: Plan = bounded_json(bundle, "plan.json", plan_byte_limit(plan)?, |r| {
-        serde_json::from_reader(r)
-    })?;
-    // V2 completed bundles could contain only byte-exact mip tails. Compare
-    // every decision and source identity, allowing only the revision to differ.
-    if staged_output.is_none()
-        && saved.rule_revision == "aggressive-v2"
-        && plan.rule_revision == crate::planning::RULE_REVISION
-        && !plan
-            .packages
-            .values()
-            .flat_map(|rows| rows.values())
-            .any(|r| matches!(r.action, TextureAction::Resize { .. }))
-    {
-        saved.rule_revision.clone_from(&plan.rule_revision);
-    }
-    if saved != *plan {
-        return Err(invalid("plan.json differs from approved plan"));
-    }
-    let output = match staged_output {
-        Some(held) => held.try_clone()?,
-        None => bundle.open_dir(&name)?,
+    let output = if legacy {
+        let mut saved: Plan = bounded_json(bundle, "plan.json", plan_byte_limit(plan)?, |r| {
+            serde_json::from_reader(r)
+        })?;
+        // V2 completed bundles could contain only byte-exact mip tails. Compare
+        // every decision and source identity, allowing only the revision to differ.
+        if saved.rule_revision == "aggressive-v2"
+            && plan.rule_revision == crate::planning::RULE_REVISION
+            && !plan
+                .packages
+                .values()
+                .flat_map(|rows| rows.values())
+                .any(|r| matches!(r.action, TextureAction::Resize { .. }))
+        {
+            saved.rule_revision.clone_from(&plan.rule_revision);
+        }
+        if saved != *plan {
+            return Err(invalid("plan.json differs from approved plan"));
+        }
+        bundle.open_dir(package_name(plan)?)?
+    } else {
+        bundle.try_clone()?
     };
     let guard = verify_payloads(&output)?;
     let mut report = BuildReport {
@@ -510,6 +544,7 @@ fn verify_bundle<T>(
         dependencies,
         minimum.map(|(_, version)| version),
         total,
+        (!legacy).then_some((plan, &report.resized_sha256)),
     )?;
     report.validation.structural = ValidationStatus::Passed;
     Ok((report, guard))
@@ -585,15 +620,13 @@ pub(crate) fn verify_stage(
     sources: &[PathBuf],
     plan: &Plan,
     inventory: &Inventory,
-    bundle: &Dir,
     output: &Dir,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<(BuildReport, GuardedScan)> {
     check()?;
-    let (mut report, scan) =
-        verify_bundle(sources, plan, inventory, bundle, Some(output), |output| {
-            verify_guarded(sources, plan, output, &check)
-        })?;
+    let (mut report, scan) = verify_bundle(sources, plan, inventory, output, false, |output| {
+        verify_guarded(sources, plan, output, &check)
+    })?;
     report.validation.full_source_hashes = ValidationStatus::Passed;
     Ok((report, scan))
 }
@@ -643,17 +676,26 @@ pub fn verify_completed_with_cancel(
         return Err(invalid("inventory differs from approved snapshot"));
     }
     let bundle = Dir::open_ambient_dir(bundle, ambient_authority())?;
-    let limit = metadata_byte_limit(approved.packages.values().flatten().filter_map(
-        |(path, row)| matches!(row.action, TextureAction::Resize { .. }).then_some(path.as_str()),
-    ));
-    let saved: BuildReport = bounded_json(&bundle, "build-report.json", limit, |r| {
-        serde_json::from_reader(r)
-    })?;
-    if saved.source_fingerprint != approved.source_fingerprint {
-        return Err(invalid(
-            "build-report.json: source fingerprint differs from the selected snapshot; rerun preview and build a new bundle",
-        ));
-    }
+    let saved = match bundle.symlink_metadata("manifest.json") {
+        Ok(_) => None,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let limit = metadata_byte_limit(approved.packages.values().flatten().filter_map(
+                |(path, row)| {
+                    matches!(row.action, TextureAction::Resize { .. }).then_some(path.as_str())
+                },
+            ));
+            let report: BuildReport = bounded_json(&bundle, "build-report.json", limit, |r| {
+                serde_json::from_reader(r)
+            })?;
+            if report.source_fingerprint != approved.source_fingerprint {
+                return Err(invalid(
+                    "build-report.json: source fingerprint differs from the selected snapshot; rerun preview and build a new bundle",
+                ));
+            }
+            Some(report)
+        }
+        Err(e) => return Err(e),
+    };
     let mut replacements = Vec::new();
     for (id, rows) in &approved.packages {
         for (path, row) in rows {
@@ -663,8 +705,13 @@ pub fn verify_completed_with_cancel(
         }
     }
     inventory::validate_overlay_mapping(inventory, &replacements).map_err(local)?;
-    let (mut report, scan) =
-        verify_bundle(sources, approved, inventory, &bundle, None, |output| {
+    let (mut report, scan) = verify_bundle(
+        sources,
+        approved,
+        inventory,
+        &bundle,
+        saved.is_some(),
+        |output| {
             if full_source_hashes {
                 return verify_guarded(sources, approved, output, &check).map(Some);
             }
@@ -693,38 +740,43 @@ pub fn verify_completed_with_cancel(
                 }
             }
             Ok(None)
-        })?;
+        },
+    )?;
     if let Some(scan) = scan {
         scan.check_stamps(&cancelled).map_err(local)?;
         report.validation.full_source_hashes = ValidationStatus::Passed;
     }
-    if !report.resized_sha256.is_empty() {
+    if let Some(saved) = saved {
+        if !report.resized_sha256.is_empty() {
+            report.converter = Some(crate::converter::PIN.into());
+            #[cfg(test)]
+            if saved.converter.as_deref() == Some("synthetic-test-backend") {
+                report.converter.clone_from(&saved.converter);
+            }
+        }
+        for (path, hash) in &report.resized_sha256 {
+            if saved.resized_sha256.get(path) != Some(hash) {
+                return Err(invalid(format!(
+                    "build-report.json: resized SHA-256 differs for {path}"
+                )));
+            }
+        }
+        let native_at_build = if report.converter.as_deref() == Some(crate::converter::PIN) {
+            ValidationStatus::Passed
+        } else {
+            ValidationStatus::NotRun
+        };
+        if saved.resized_sha256.len() != report.resized_sha256.len()
+            || saved.converter != report.converter
+            || saved.written_textures != report.written_textures
+            || saved.written_texture_bytes != report.written_texture_bytes
+            || saved.validation.native_converter != native_at_build
+            || saved.validation.simulator != ValidationStatus::NotRun
+        {
+            return Err(invalid("build-report.json differs from verified output"));
+        }
+    } else if !report.resized_sha256.is_empty() {
         report.converter = Some(crate::converter::PIN.into());
-        #[cfg(test)]
-        if saved.converter.as_deref() == Some("synthetic-test-backend") {
-            report.converter.clone_from(&saved.converter);
-        }
-    }
-    for (path, hash) in &report.resized_sha256 {
-        if saved.resized_sha256.get(path) != Some(hash) {
-            return Err(invalid(format!(
-                "build-report.json: resized SHA-256 differs for {path}"
-            )));
-        }
-    }
-    let native_at_build = if report.converter.as_deref() == Some(crate::converter::PIN) {
-        ValidationStatus::Passed
-    } else {
-        ValidationStatus::NotRun
-    };
-    if saved.resized_sha256.len() != report.resized_sha256.len()
-        || saved.converter != report.converter
-        || saved.written_textures != report.written_textures
-        || saved.written_texture_bytes != report.written_texture_bytes
-        || saved.validation.native_converter != native_at_build
-        || saved.validation.simulator != ValidationStatus::NotRun
-    {
-        return Err(invalid("build-report.json differs from verified output"));
     }
     check()?;
     Ok(report)

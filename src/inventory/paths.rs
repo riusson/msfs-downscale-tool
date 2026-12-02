@@ -166,8 +166,26 @@ pub(super) fn checked_sources(
 
 pub(super) fn resolve_file(canonical_root: &Path, path: &str) -> Result<PathBuf> {
     validate_virtual_path(path)?;
-    let resolved = fs::canonicalize(canonical_root.join(path))
-        .map_err(|_| InventoryError::at("cannot resolve source file", path))?;
+    let candidate = canonical_root.join(path);
+    let resolved = match fs::canonicalize(&candidate) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // Only a missing suffix below an in-package directory is optional.
+            let (ancestor, suffix) =
+                resolved_root(&candidate, true).map_err(|e| InventoryError::at(e.reason, path))?;
+            if !ancestor.starts_with(canonical_root) {
+                return Err(InventoryError::at(
+                    "source file resolves outside package",
+                    path,
+                ));
+            }
+            if suffix.as_os_str().is_empty() {
+                return Err(super::changed(path));
+            }
+            return Err(InventoryError::at(super::SOURCE_NOT_FOUND, path));
+        }
+        Err(_) => return Err(InventoryError::at("cannot resolve source file", path)),
+    };
     // A case-insensitive comparison here would authorize a distinct sibling on Linux.
     if !resolved.starts_with(canonical_root) {
         return Err(InventoryError::at(

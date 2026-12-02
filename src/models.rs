@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::{fmt, marker::PhantomData};
 
 use serde::de::{Error, MapAccess, Visitor};
@@ -37,7 +37,7 @@ pub struct PackageInventory {
     /// Keyed by slash-separated virtual path within this package.
     #[serde(deserialize_with = "read_unique_map")]
     pub textures: BTreeMap<String, Texture>,
-    /// Manifest, layout and all files named by the layout. Older V1 inventories
+    /// Manifest, layout and present files named by the layout. Older V1 inventories
     /// contain header summaries only.
     #[serde(
         default,
@@ -45,6 +45,8 @@ pub struct PackageInventory {
         deserialize_with = "read_unique_map"
     )]
     pub files: BTreeMap<String, SourceFile>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing: BTreeSet<String>,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -84,7 +86,7 @@ pub enum Mode {
     Conservative,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Plan {
     pub schema_version: SchemaVersion,
     pub source_fingerprint: String,
@@ -96,7 +98,7 @@ pub struct Plan {
     pub packages: BTreeMap<String, BTreeMap<String, Decision>>,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Decision {
     pub reason: String,
     pub action: TextureAction,
@@ -106,7 +108,7 @@ pub struct Decision {
 
 /// Compressed byte counts from validated input levels and planned BC block extents.
 /// These are neither file sizes nor estimates or measurements of resident VRAM.
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PayloadEstimate {
     /// All stored source levels.
     pub source_payload_bytes: u64,
@@ -116,7 +118,7 @@ pub struct PayloadEstimate {
     pub overlay_payload_bytes: u64,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum TextureAction {
     /// Leave the texture and its complete mip chain in the source package.

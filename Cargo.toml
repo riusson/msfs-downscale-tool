@@ -3,20 +3,33 @@ name = "msfs-downscale"
 version = "0.1.0"
 edition = "2024"
 publish = false
+default-run = "msfs-downscale"
 
 [features]
 bundled-texconv = []
+gui = ["dep:eframe", "dep:rfd", "dep:ashpd", "dep:futures-lite"]
+
+[[bin]]
+name = "msfs-downscale-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
 
 [dependencies]
 cap-tempfile = "4"
 clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 ctrlc = "3"
+eframe = { version = "0.33", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland"] }
+rfd = { version = "0.15", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.11", optional = true, default-features = false, features = ["async-std"] }
+futures-lite = { version = "2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 uuid = { version = "1", features = ["v4"] }

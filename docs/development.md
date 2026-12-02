@@ -21,7 +21,42 @@ These plain Cargo builds omit the bundled converter. Help, preview and mip-only 
 
 To run both platforms from Arch without installing Rust on the host, see [Local checks with Podman and WinBoat](arch-winboat.md).
 
-## Aggressive 2K CLI
+## Desktop interface
+
+On a Windows or Linux desktop, run:
+
+```sh
+cargo run --locked --features gui --bin msfs-downscale-gui
+```
+
+For a Windows GUI that can also resize textures, run `./scripts/package-windows.ps1 -Gui` in PowerShell 7 with the x64 MSVC toolchain. The script verifies the pinned DirectXTex executable and licence, builds the GUI, and prints its path. The resulting GUI needs no separate converter path or runtime download. Windows conversion requires the x64 Microsoft Visual C++ runtime.
+
+1. Select **Choose aircraft folder…** and choose the folder containing `manifest.json` and `layout.json`. The page shows the aircraft name, its path and the packages included automatically.
+2. Choose a texture size. At **2K**, the longest side is limited to 2,048 pixels. Smaller textures stay as they are; lower settings can make cockpit labels harder to read.
+3. Select **Preview changes**. The GUI shows a new folder beside the selected aircraft, for example `inibuilds-aircraft-a350-downscaled-textures-2K`. Changing the aircraft or size updates the destination. If the parent folder is read-only or the pack already exists, use **Change save location…** to choose another parent. Review the counts, compressed payload estimate, blockers and destination. Expand **Show file details** to inspect individual decisions.
+4. Select **Create texture pack**. The builder checks that the source still matches the preview, verifies the files in staging, then publishes a new, inactive pack. It never writes to the original aircraft. The separate `.msfs-downscale-staging` folder beside the destination is not installable.
+
+To check a saved pack, choose the original aircraft and size, then **Verify an existing pack…** and select its folder. No MSFS installation or converter is needed for existing mips. See [manual activation and rollback](#resolution-cap-cli) below.
+
+If no stored mip fits, **Show file details** identifies the texture and its resize dimensions. A single-level texture stays single-level. When building the pack, the Windows GUI runs the converter in a private local workspace and verifies the result before publication. Verification of a saved pack compares resized texture hashes against the digest in its manifest; it does not rerun the converter or require the original build logs.
+
+The selected output folder is the MSFS package: it contains the textures, their sidecars, `manifest.json` and `layout.json`. Both the GUI and CLI save `plan.json` and `build-report.json` in a separate directory for each build under `%LOCALAPPDATA%\msfs-downscale\logs` on Windows or `$XDG_STATE_HOME/msfs-downscale/logs` on Linux (default: `~/.local/state/msfs-downscale/logs`). You can move the pack or remove the logs without losing the ability to verify it.
+
+The GUI uses `eframe` for the OpenGL window and `rfd` for native folder selection. On Linux, run in a Wayland session with a desktop portal and file-chooser backend. The GUI reuses the portal stack (`ashpd` and `futures-lite`) to follow desktop light/dark changes. On Windows, the window system supplies the preference. Use Tab and Shift+Tab to move focus, Enter or Space to activate, and Ctrl+plus/minus to zoom. Plain `cargo run --locked -- --help` runs the CLI without GUI dependencies.
+
+### Desktop smoke checks
+
+Use synthetic packages on a spaced Unicode path. Preview at 2K, build a new bundle, and verify it again. Try previewing to the same output: the window should explain that a new directory is required. With a larger source, cancel an active job and confirm that the controls become available again and no new bundle was published.
+
+| Environment | Result |
+| --- | --- |
+| Arch Linux / Wayland | Passed in a headless labwc Wayland session with `DISPLAY` unset and a GTK portal picker. Keyboard-only operation covered selecting a spaced Unicode aircraft path, previewing, creating, verifying, rejecting an existing destination, changing cap to invalidate a preview, and cancelling a 512 MiB scan. Inspected light/dark switching, enlarged text, visible focus, and AT-SPI control names and statuses. Spoken output with a screen reader was not tested. |
+| Windows desktop / tester report | Passed. The tester selected an aircraft at a path containing spaces and Unicode, verified an existing pack, and cancelled a running job. After attempting to verify an empty folder, the GUI stayed responsive and successfully verified the valid pack in the same session. |
+| Windows 11 / WinBoat | Native MSVC build passed; 70 tests passed, with the two opt-in SMB and second-volume tests ignored. The VM’s desktop smoke test stopped at window creation: `egui_glow requires opengl 2.0+`. |
+
+## Resolution cap CLI
+
+The default cap is 2048 px. To choose another, pass the same `--cap` to `preview`, `build` and `verify`: `512`, `1024`, `2048` or `4096`.
 
 Set `source` below to the **package directory containing `manifest.json` and `layout.json`**. Use a new output bundle and a separate work directory on the same local filesystem, outside the source and simulator-managed folders. Keep the aircraft installation unchanged while running these commands.
 
@@ -67,11 +102,13 @@ Resizing uses the smallest stored mip, scales the longest side to the cap, and r
 
 Preview writes nothing. It lists changes, kept textures, exclusions, blockers, and estimated compressed mip bytes. That estimate excludes sidecars, headers, padding and package metadata. Build checks the reviewed plan ID during its own source scan, then stages and independently verifies the files before publishing a new bundle.
 
-Verify compares the current source snapshot with the one recorded in the bundle. If they differ, review a fresh preview and build to a new output directory. With matching snapshots, verify checks the saved plan, retained mip bytes, package files and full source hashes. It does not modify either directory.
+If files listed in `layout.json` are missing locally, preview lists them as exclusions under **Show file details**. You can still build from the available textures. A texture whose declared sidecar is missing stays in the base package. If you install the missing content later, preview again before building.
+
+Verify checks the current plan against the plan ID in the manifest, then checks retained mip bytes, package files and full source hashes. If the sources have changed, review a fresh preview and build to a new output directory. To verify an older nested bundle, select its outer folder. Verification does not modify either directory.
 
 Progress and diagnostics go to stderr; reports and the `Plan ID:` line go to stdout. Press Ctrl+C to request cancellation. Exit codes: `0` success, `1` operational error (for example insufficient disk space), `2` argument error, `3` invalid paths, source, blocked or stale plan, `4` verification mismatch, `130` cancelled. A cancelled build before publication leaves no installable bundle. Never install from the work directory.
 
-**Manual activation:** Close MSFS. Leave the base package enabled and disable competing texture overlays. Using your add-on manager, enable only the generated `msfs-downscale-…` package folder inside the output bundle (the exact folder name is in `README.txt`), then start MSFS. To roll back, close MSFS, disable that overlay and restart. The CLI never enables anything. Verification proves package integrity on disk. Evidence of simulator loading and rollback requires checking the same texture's effective virtual path in MSFS: base → overlay → base.
+**Manual activation:** Close MSFS. Leave the base package enabled and disable competing texture overlays. In your add-on manager, enable the output folder containing `manifest.json`, then start MSFS. For an older nested bundle, enable its inner package folder. To roll back, close MSFS, disable that overlay and restart. The CLI never enables anything. Verification proves package integrity on disk. Evidence of simulator loading and rollback requires checking the same texture's effective virtual path in MSFS: base → overlay → base.
 
 ## Linux agents
 
@@ -87,7 +124,7 @@ Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive vo
 
 On Windows, CI copies the built CLI into a synthetic directory on the runner's temporary volume and launches it through a junction using a spaced Unicode path and different filename case. Linux explicitly skips this check. This demonstrates native path lookup; it does not test source/output containment. Add native containment cases with #2, including roots aliased through junctions. UNC shares, long paths and case-sensitive Windows directories are not exercised by the scaffold.
 
-A separate Windows job runs the packaging script, then the native conversion and CLI tests with `bundled-texconv` enabled. The tests build without a converter path, verify the output and check decoded channels and alpha using synthetic BC textures. Portable fake-backend tests and Windows cross-compilation do not establish native conversion or simulator compatibility.
+A separate Windows job builds the packaged CLI and GUI with the pinned converter, checks decoded channels and alpha using synthetic textures, and runs preview, build and verification through the GUI worker. Portable fake-backend tests do not establish native conversion or simulator compatibility.
 
 ## Windows verification
 
@@ -96,6 +133,8 @@ A packaged Windows smoke test must launch in a clean environment without a devel
 ## Manual simulator checks
 
 For the first milestone, use the [A350 Aggressive 2K load and rollback run sheet](a350-validation.md).
+
+**A350 2K load and rollback ([#14](https://github.com/riusson/msfs-downscale-tool/issues/14)): user-confirmed pass.** On Windows with MSFS 2024 **1.9.24.0** and the iniBuilds A350 **1.2.8**, the tester observed the same texture resolve to the original A350 package, then to the enabled 2K overlay, then back to the original after disabling the overlay. The exact `.ktx2` virtual path was not recorded.
 
 On the owner's Windows machine, use a livery shipped with the aircraft to check effective VFS paths, aircraft/engine/wing variants, standard/HD cabins, text readability, glass, lighting, normals, markings, distant mips, package loading and rollback. Third-party livery compatibility checks belong to the later livery milestone.
 

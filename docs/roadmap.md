@@ -1,6 +1,6 @@
 # MSFS aircraft downscaler: delivery plan
 
-**First milestone: an Aggressive 2K overlay for the iniBuilds A350, with no catalog entry or converter.** The supplied A350 has suitable compressed mip levels in every above-cap static aircraft texture inspected. Use this to test the generic Rust engine from a thin CLI. The milestone passes only when MSFS 2024 loads a replacement texture and disabling the overlay restores the original. This is a private validation milestone, not a release.
+**First milestone: a 2K resolution cap for the iniBuilds A350, with no catalog entry or converter.** The supplied A350 has suitable compressed mip levels in every above-cap static aircraft texture inspected. Use this to test the generic Rust engine from a thin CLI. The milestone passes only when MSFS 2024 loads a replacement texture and disabling the overlay restores the original. This is a private validation milestone, not a release.
 
 ## Order of work
 
@@ -9,15 +9,15 @@
 | 1. Preview the A350 at 2K | Read the selected package's manifest, layout and texture headers. Plan changes from dimensions and mip levels without looking up the aircraft name. | Repeated previews on the same source agree. Synthetic tests cover unknown texture names, below-cap textures and ambiguous overlay paths. |
 | 2. Build from existing mips | Write a separate staged overlay, preserve compressed mip data and metadata, and validate it before marking it complete. If any supported above-cap texture needs re-encoding, report it and block the build. | Tests verify the retained bytes, reject overlapping paths and source changes, and show cancellation leaves the originals and previous overlays intact. |
 | 3. Verify A350 loading and rollback | On Windows, use a bundled livery and identify one changed texture used by the loaded aircraft. Check its effective source in MSFS with the overlay disabled, enabled and disabled again. | Record the aircraft and sim versions and confirm the same virtual path resolves to the base package, then the overlay, then the base package again. A valid file on disk is insufficient. |
-| 4. Exercise the same engine on Fenix | Discover the A320, shared package and installed expansions. Add the Windows converter for textures that lack a suitable mip. | Base-only and expanded installations yield the correct package dependencies. A complete Aggressive build accounts for every supported above-cap texture, including those requiring conversion. Verify overlay loading and rollback on Windows. |
-| 5. Deliver the desktop workflow | Put the tested engine behind the Windows GUI: choose aircraft and cap, preview, build or cancel. Offer 4K, 2K, 1K and 512 caps. | A pilot can build and roll back an overlay without a terminal or development tools. |
-| 6. Add Conservative profiles and expand coverage | Add tested cockpit protection rules for the initial families. Inspect a specific PMDG or BlueBird model and version before choosing the next target; add DDS source processing only if needed. | Each Conservative preview explains what is protected. Verify cockpit readability, package loading and rollback for each supported version. |
+| 4. Exercise the same engine on Fenix | Discover the A320, shared package and installed expansions. Add the Windows converter for textures that lack a suitable mip. | Base-only and expanded installations yield the correct package dependencies. A complete build accounts for every supported above-cap texture, including those requiring conversion. Verify overlay loading and rollback on Windows. |
+| 5. Deliver the desktop workflow | Use the same engine on Windows and Linux: choose aircraft and cap, preview, build, cancel or verify. Offer 4K, 2K, 1K and 512 caps. | Both desktops can build and verify an inactive overlay; activation and rollback in MSFS are manual Windows checks. |
+| 6. Expand aircraft coverage | Inspect a specific PMDG or BlueBird model and version before choosing the next target; add DDS source processing only if needed. | Verify cockpit readability, package loading and rollback for each supported version. |
 
 **Fenix discovery check:** test two synthetic installations. Selecting the A320 in a base-only installation must include the A320 and common packages and produce no A319/A321 dependency. With the expansion installed, the same selection must automatically include it in the preview and build. Neither case needs a separate package checkbox.
 
-**Livery scope:** include liveries shipped inside the selected aircraft packages. In both modes, leave separately installed repaint packages out of discovery and builds. Third-party livery support is a later milestone.
+**Livery scope:** include liveries shipped inside the selected aircraft packages. Leave separately installed repaint packages out of discovery and builds. Third-party livery support is a later milestone.
 
-**Aggressive mode: no catalog entry required.** Within the selected aircraft packages, downscale every supported static texture above the cap regardless of its purpose. Test with an aircraft absent from the catalog: given a valid layout and a 2K cap, an unnamed 4K texture and a 4K cockpit label must both be reduced, while a 1K texture stays untouched. If package metadata leaves the overlay destination ambiguous, explain the mapping problem instead of guessing.
+**Resolution cap: the only v1 policy.** Within the selected aircraft packages, downscale every supported static texture above the cap regardless of its purpose. Test with an unlisted aircraft: given a valid layout and a 2K cap, an unnamed 4K texture and a 4K cockpit label must both be reduced, while a 1K texture stays untouched. If package metadata leaves the overlay destination ambiguous, explain the mapping problem instead of guessing.
 
 For the Fenix conversion step, use a pinned Windows converter that preserves channel semantics and metadata. Test failures with a fake converter on Linux and validate actual conversion on Windows.
 
@@ -31,11 +31,11 @@ See the [live milestones](https://github.com/riusson/msfs-downscale-tool/milesto
 | --- | --- |
 | A350 Aggressive 2K | Start with [#1 Rust bootstrap](https://github.com/riusson/msfs-downscale-tool/issues/1). Inventory (#2), KTX2 (#3) and CI (#11) can follow in parallel. Inventory and KTX2 feed planning (#6), staged build (#8), verification (#9) and CLI (#10). The CLI and CI lead to [#14 A350 simulator load and rollback](https://github.com/riusson/msfs-downscale-tool/issues/14). |
 | Fenix | After #14, installed-family discovery (#4) and conversion (#7) can proceed independently. Both feed [#16 Fenix simulator validation](https://github.com/riusson/msfs-downscale-tool/issues/16). |
-| Windows desktop | After #16, deliver the GUI (#12), then package and smoke-test it on clean Windows (#13). |
-| Conservative profiles and aircraft coverage | After #13, add versioned Conservative profiles for both initial families (#5). Evaluate a specific PMDG or BlueBird aircraft next (#17). |
-| Release readiness | Run controlled visual and VRAM comparisons (#18) after profiles exist. Review the tested candidate, licensing and notices (#15); publication remains an owner decision. |
+| Desktop | Develop and test the cross-platform GUI (#12) alongside Windows simulator validation (#16); Windows installer and clean-machine packaging checks belong to #13. |
+| Aircraft coverage | After #13, evaluate a specific PMDG or BlueBird aircraft (#17) using the same resolution cap. |
+| Release readiness | Run controlled visual and VRAM comparisons (#18) on the resolution-cap builds. Review the tested candidate, licensing and notices (#15); publication remains an owner decision. |
 
-Separately installed third-party liveries are tracked in [#19](https://github.com/riusson/msfs-downscale-tool/issues/19), deferred without a milestone.
+Aircraft-specific Conservative profiles ([#5](https://github.com/riusson/msfs-downscale-tool/issues/5)) are deferred beyond v1. Revisit them if visual testing identifies a specific need. Separately installed third-party liveries are tracked in [#19](https://github.com/riusson/msfs-downscale-tool/issues/19), deferred without a milestone.
 
 ## Suggested agent prompt
 

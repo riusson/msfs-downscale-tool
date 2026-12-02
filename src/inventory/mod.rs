@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub type Result<T> = std::result::Result<T, InventoryError>;
+const SOURCE_NOT_FOUND: &str = "source file not found";
 
 /// Display and Debug are safe for public diagnostics. Only the local UI
 /// should display the optional package identifier and relative path.
@@ -182,6 +183,33 @@ fn has_file_ancestor<T>(key: &str, files: &BTreeMap<String, T>) -> bool {
 
 const CHUNK: usize = 64 * 1024;
 const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Read a display label without authorizing any texture or overlay path.
+pub fn package_title(root: &Path) -> Result<Option<String>> {
+    let path = "manifest.json";
+    let mut bytes = Vec::new();
+    open_source_file(root, path)?
+        .take(METADATA_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| InventoryError::at("cannot read source file", path))?;
+    if bytes.len() as u64 > METADATA_LIMIT {
+        return Err(InventoryError::at(
+            "package metadata exceeds 64 MiB limit",
+            path,
+        ));
+    }
+    #[derive(Deserialize)]
+    struct Label {
+        #[serde(default)]
+        title: serde_json::Value,
+    }
+    let label: Label = parse_metadata(&bytes, path)?;
+    Ok(label
+        .title
+        .as_str()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty()))
+}
 
 /// Hash everything; retain only the metadata bytes that the scan consumes.
 fn read_file(
@@ -355,8 +383,18 @@ impl Package {
                 ));
             }
         }
+        let mut missing = BTreeSet::new();
         for entry in layout.content {
-            let stamp = Stamp::read(&root, &entry.path)?;
+            let stamp = match Stamp::read(&root, &entry.path) {
+                Err(error) if error.reason == SOURCE_NOT_FOUND => {
+                    if stamps.contains_key(&entry.path) {
+                        return Err(changed(&entry.path));
+                    }
+                    missing.insert(entry.path);
+                    continue;
+                }
+                result => result?,
+            };
             if stamp.signature.size != entry.size {
                 return Err(InventoryError::at(
                     "file size differs from layout",
@@ -377,6 +415,7 @@ impl Package {
                 package_version: manifest.package_version,
                 textures: BTreeMap::new(),
                 files,
+                missing,
             },
         })
     }
@@ -426,6 +465,16 @@ impl Package {
                 .map_err(|_| InventoryError::new("cannot reopen selected package root"))?;
             if id(&current)? != id(&self.directory)? {
                 return Err(InventoryError::new("selected package root changed"));
+            }
+        }
+        for path in &self.inventory.missing {
+            if cancelled() {
+                return Err(InventoryError::at("build cancelled", path));
+            }
+            match paths::resolve_file(&self.root, path) {
+                Err(error) if error.reason == SOURCE_NOT_FOUND => (),
+                Err(error) => return Err(error),
+                Ok(_) => return Err(changed(path)),
             }
         }
         for (path, stamp) in &self.stamps {
