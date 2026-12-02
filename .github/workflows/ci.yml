@@ -28,6 +28,7 @@ jobs:
           sparse-checkout: |
             /Cargo.toml
             /Cargo.lock
+            /LICENSE
             /src/
             /tests/
 
@@ -75,6 +76,7 @@ jobs:
           sparse-checkout: |
             /Cargo.toml
             /Cargo.lock
+            /LICENSE
             /src/
             /tests/
             /scripts/package-windows.ps1
@@ -85,7 +87,7 @@ jobs:
         run: |
           $buildRoot = Join-Path $env:RUNNER_TEMP 'checkout [7]'
           $null = [IO.Directory]::CreateDirectory($buildRoot)
-          Copy-Item -LiteralPath 'Cargo.toml', 'Cargo.lock', 'src', 'tests', 'scripts' -Destination $buildRoot -Recurse
+          Copy-Item -LiteralPath 'Cargo.toml', 'Cargo.lock', 'LICENSE', 'src', 'tests', 'scripts' -Destination $buildRoot -Recurse
           Set-Location -LiteralPath $buildRoot
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'alternate cargo output'
           $gui = ./scripts/package-windows.ps1 -Gui
