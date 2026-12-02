@@ -39,7 +39,7 @@ pub fn validate_virtual_path(path: &str) -> Result<()> {
     }
 }
 
-fn root_spelling(path: &Path) -> Result<PathBuf> {
+pub(super) fn root_spelling(path: &Path) -> Result<PathBuf> {
     #[cfg(windows)]
     if path.has_root() != path.is_absolute()
         || matches!(path.components().next(), Some(Component::Prefix(_))) && !path.is_absolute()

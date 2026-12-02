@@ -1,0 +1,124 @@
+use super::{InventoryError, Result, parse_metadata, paths::root_spelling};
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const A320: &str = "fnx-aircraft-320";
+const COMMON: &str = "fnx-aircraft-a32x-common";
+const EXPANSION: &str = "fnx-aircraft-319-321";
+
+fn member_id(name: &str) -> Option<&'static str> {
+    [A320, COMMON, EXPANSION]
+        .into_iter()
+        .find(|id| id.eq_ignore_ascii_case(name))
+}
+
+/// Return source roots in the selected installation (including linked package
+/// folders). Inventory validates the manifests and layouts of these candidates.
+pub fn discover_packages(selected: &Path) -> Result<Vec<PathBuf>> {
+    let selected = root_spelling(selected)?;
+    if !selected
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case(A320))
+    {
+        return Ok(vec![selected]);
+    }
+    let parent = selected
+        .parent()
+        .ok_or(InventoryError::new("missing package parent"))?;
+    let read_error = |_| InventoryError::new("cannot list sibling packages").in_package(A320);
+    let mut members = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(parent).map_err(read_error)? {
+        let entry = entry.map_err(read_error)?;
+        let Some(id) = entry.file_name().to_str().and_then(member_id) else {
+            continue;
+        };
+        if members.insert(id, entry.path()).is_some() {
+            return Err(InventoryError::new("ambiguous package identifier").in_package(id));
+        }
+        if !fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()) {
+            return Err(InventoryError::new("cannot open family package directory").in_package(id));
+        }
+    }
+    for id in [A320, COMMON] {
+        if !members.contains_key(id) {
+            return Err(InventoryError::new("required Fenix package is missing").in_package(id));
+        }
+    }
+    Ok(members.into_values().collect())
+}
+
+pub(super) fn is_family(roots: &[(PathBuf, PathBuf)]) -> bool {
+    let Some((first, _)) = roots.first() else {
+        return false;
+    };
+    let mut base = false;
+    let mut common = false;
+    for (path, _) in roots {
+        if path.parent() != first.parent() {
+            return false;
+        }
+        match path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(member_id)
+        {
+            Some(A320) => base = true,
+            Some(COMMON) => common = true,
+            Some(EXPANSION) => (),
+            _ => return false,
+        }
+    }
+    base && common
+}
+
+pub(super) fn validate_manifest(id: &str, bytes: &[u8], version: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Identity {
+        creator: String,
+        content_type: String,
+        title: String,
+    }
+    let manifest: Identity = parse_metadata(bytes, "manifest.json")?;
+    let title_has = |word: &str| {
+        manifest
+            .title
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token.eq_ignore_ascii_case(word))
+    };
+    let declared_member = match (
+        title_has("A320"),
+        title_has("A32X") && title_has("Common"),
+        title_has("A319") && title_has("A321"),
+    ) {
+        (true, false, false) => Some(A320),
+        (false, true, false) => Some(COMMON),
+        (false, false, true) => Some(EXPANSION),
+        _ => None,
+    };
+    if declared_member != member_id(id)
+        || !manifest
+            .creator
+            .trim()
+            .eq_ignore_ascii_case("Fenix Simulations")
+        || !manifest
+            .content_type
+            .trim()
+            .eq_ignore_ascii_case("AIRCRAFT")
+    {
+        return Err(InventoryError::at(
+            "manifest does not identify the expected Fenix family member",
+            "manifest.json",
+        ));
+    }
+    if !version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return Err(InventoryError::at(
+            "invalid Fenix package version",
+            "manifest.json",
+        ));
+    }
+    Ok(())
+}

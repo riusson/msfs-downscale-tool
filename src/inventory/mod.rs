@@ -1,4 +1,6 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
+mod discovery;
+pub use discovery::discover_packages;
 #[cfg(target_os = "linux")]
 mod linux;
 mod mapping;
@@ -296,6 +298,7 @@ struct Package {
 impl Package {
     fn prepare(
         root: PathBuf,
+        family_member: Option<&str>,
         on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
     ) -> Result<Self> {
         #[cfg(windows)]
@@ -310,15 +313,25 @@ impl Package {
             stamps.insert(path.to_owned(), stamp);
             Ok(bytes)
         };
-        let manifest: Manifest = parse_metadata(
-            &metadata("manifest.json", FileKind::Manifest)?,
-            "manifest.json",
-        )?;
+        let manifest: Manifest = {
+            let bytes = metadata("manifest.json", FileKind::Manifest)?;
+            let manifest: Manifest = parse_metadata(&bytes, "manifest.json")?;
+            if let Some(id) = family_member {
+                discovery::validate_manifest(id, &bytes, &manifest.package_version)?;
+            }
+            manifest
+        };
         if manifest.package_version.trim().is_empty() {
             return Err(InventoryError::at("empty package version", "manifest.json"));
         }
         let layout: Layout =
             parse_metadata(&metadata("layout.json", FileKind::Layout)?, "layout.json")?;
+        if family_member.is_some() && layout.content.is_empty() {
+            return Err(InventoryError::at(
+                "empty Fenix package layout",
+                "layout.json",
+            ));
+        }
         let mut paths = BTreeMap::new();
         for entry in &layout.content {
             validate_virtual_path(&entry.path)?;
@@ -360,6 +373,7 @@ impl Package {
             stamps,
             paths,
             inventory: PackageInventory {
+                required_dependency: family_member.is_some(),
                 package_version: manifest.package_version,
                 textures: BTreeMap::new(),
                 files,
@@ -492,6 +506,7 @@ pub(crate) fn scan_guarded(
     mut inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
 ) -> Result<GuardedScan> {
     let roots = paths::checked_sources(sources, &[])?;
+    let family = discovery::is_family(&roots);
     let mut identifiers = BTreeSet::new();
     let mut selected = Vec::new();
     for (spelling, root) in roots {
@@ -503,7 +518,8 @@ pub(crate) fn scan_guarded(
         if !identifiers.insert(paths::folded(id)) {
             return Err(InventoryError::new("ambiguous package identifier").in_package(id));
         }
-        let package = Package::prepare(root, &mut on_chunk).map_err(|e| e.in_package(id))?;
+        let package = Package::prepare(root, family.then_some(id), &mut on_chunk)
+            .map_err(|e| e.in_package(id))?;
         selected.push((id.to_owned(), spelling, package));
     }
     for (id, _, package) in &mut selected {
