@@ -80,6 +80,8 @@ jobs:
             /src/
             /tests/
             /scripts/package-windows.ps1
+            /scripts/windows-notices.py
+            /scripts/windows-notices.tsv
       - run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
       - name: Check packaging paths and interrupted downloads
         run: ./tests/package-windows.ps1
@@ -92,6 +94,8 @@ jobs:
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'alternate cargo output'
           $gui = ./scripts/package-windows.ps1 -Gui
           if (!(Test-Path -LiteralPath $gui -PathType Leaf)) { throw 'Missing packaged GUI' }
+          python -c "from pathlib import Path; import sys; doc = Path('target/windows-notices/THIRD-PARTY-NOTICES.txt').read_bytes(); sys.exit(0 if doc and doc in Path(sys.argv[1]).read_bytes() else 'GUI is missing the generated notices')" $gui
+          if ($LASTEXITCODE -ne 0) { throw 'Embedded GUI notice check failed' }
           "PACKAGED_GUI=$gui" >> $env:GITHUB_ENV
           $cli = ./scripts/package-windows.ps1
           if ($cli -ne (Join-Path $buildRoot 'target\x86_64-pc-windows-msvc\release\msfs-downscale.exe')) {

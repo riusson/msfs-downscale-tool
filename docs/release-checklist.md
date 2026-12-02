@@ -1,6 +1,6 @@
 # Code-only Windows release checklist
 
-**Decision: hold public release.** The owner selected MIT for the project's own code. The Windows test build below predates that choice, third-party notices are incomplete, and the comparative simulator checks in [#18](https://github.com/riusson/msfs-downscale-tool/issues/18) are open. A passing build is not permission to publish.
+**Decision: hold public release.** The owner selected MIT for the project's own code. The Windows test build below predates that choice and the embedded third-party notices. The standalone notices check and the comparative simulator checks in [#18](https://github.com/riusson/msfs-downscale-tool/issues/18) are open. A passing build is not permission to publish.
 
 ## What was in the tested download?
 
@@ -31,9 +31,9 @@ unzip -p candidate.zip msfs-downscale-gui-v0.1.0-windows-x64.exe.sha256
 | Component | Review result | Release action |
 | --- | --- | --- |
 | Original project code | Owner chose [MIT](../LICENSE). The audited executable predates the project notice. | Build a new candidate and verify the full copyright, permission and warranty text in the GUI. |
-| Microsoft DirectXTex `may2026` | Found byte-identical copies of the [official x64 texconv](https://github.com/microsoft/DirectXTex/releases/tag/may2026) and [MIT notice](https://github.com/microsoft/DirectXTex/blob/may2026/LICENSE) inside the EXE. Both SHA-256 values match the [packaging pins](../scripts/package-windows.ps1). | Retain Microsoft's full notice, accessible under **Microsoft DirectXTex licence**. The x64 Visual C++ runtime is a system prerequisite; the audited ZIP ships no installer or runtime DLL. |
-| Linked Rust code and data | The Windows GUI dependency tree includes Apache-2.0-only crates, `dpi` (Apache-2.0 **and** MIT), and Unicode-3.0 data. The project's MIT notice does not cover them. | **Open:** reconcile the shipped components with their actual licence files, copyrights and applicable `NOTICE` files; select permitted alternatives where offered. Include the required texts in the distribution. Review the Rust standard library as well as Cargo dependencies. |
-| Embedded fonts | All four `epaint_default_fonts` 0.33.3 font files were found byte-for-byte in the executable. | **Open:** carry the Hack/Bitstream notices (`Hack-Regular.txt`), Noto Emoji OFL, Ubuntu Font Licence and emoji-icon MIT notice, with the respective copyright credits. These are in the crate's `fonts/` directory and font metadata. |
+| Microsoft DirectXTex `may2026` | Found byte-identical copies of the [official x64 texconv](https://github.com/microsoft/DirectXTex/releases/tag/may2026) and [MIT notice](https://github.com/microsoft/DirectXTex/blob/may2026/LICENSE) inside the audited EXE. Both SHA-256 values match the [packaging pins](../scripts/package-windows.ps1). | Check Microsoft's full notice in **Third-party notices** in the new candidate. The x64 Visual C++ runtime is a system prerequisite; the audited ZIP ships no installer or runtime DLL. |
+| Rust code and data | The [reviewed list](../scripts/windows-notices.tsv) names the notice files for the locked Windows GUI dependencies, including build dependencies that generate code. Examples include `dpi`'s Apache and libm MIT texts, AccessKit's Chromium attribution and Unicode data notices. | Check these entries and the pinned compiler's standard-library copyright report in the delivered EXE. The report includes upstream components for multiple platforms. |
+| Embedded fonts | All four `epaint_default_fonts` 0.33.3 font files were found byte-for-byte in the audited executable. | Check the Hack/Bitstream notices, Noto Emoji OFL, Ubuntu Font Licence and emoji-icon MIT notice, with their credits, in the new candidate. |
 
 To reproduce the dependency review at the candidate commit:
 
@@ -42,7 +42,7 @@ cargo tree --locked --target x86_64-pc-windows-msvc \
   --features gui,bundled-texconv -e normal --prefix none -f '{p} {l}' | sort -u
 ```
 
-Use the tree to find the locked sources. Cargo metadata alone does not list every embedded asset or upstream notice; build tools and proc macros are not necessarily shipped. The audited ZIP has no standalone notices file, and the GUI's licence panel covers only DirectXTex.
+When updating dependencies, compare the tree (also run with `-e normal,build -f '{p}|{f}'`) to `scripts/windows-notices.tsv`, review changed source archives for copied code, notices and assets, and update the list and packaging pins. The generator rejects a changed crate/version set, feature digest, compiler version or missing selected file. Update `REVIEWED_FEATURES` only after reviewing the changed graph.
 
 ## Developer terms and communications
 
@@ -67,5 +67,6 @@ Before publication, the owner records whether the available terms suffice for th
 - [ ] Download the **actual ZIP**, compare its SHA-256 to the Actions digest, list **every** entry before extraction, then hash the EXE and compare it to the checksum file and native test record. Allow only the intended executable, checksum and reviewed notices.
 - [ ] Review the build inputs, embed sites and packaged bytes against the exclusions above. Scan for credentials without printing matches. Resolve any unexpected file, asset, path or secret before distributing.
 - [ ] Verify all project, converter, Rust dependency and font notices in the delivered artifact. Recheck the pinned converter and notice bytes; account for any new bundled runtime.
+- [ ] **Standalone Windows notices check (pending):** copy only the EXE into an empty folder, disconnect the network and preview a synthetic aircraft. Tab to **Third-party notices**, press Enter, search for `Source Foundry` and `DirectXTex` and read each notice. Return with **Back to aircraft texture pack** and confirm the preview is still present. Record the tested EXE hash and result.
 - [ ] Link native validation for those bytes, record the exact aircraft/simulator versions tested and review #18 results before making visual or performance claims. Keep untested combinations pending.
 - [ ] Owner records the terms decision and reviews the proposed release text against the evidence. Only the owner authorizes publication of the identified bytes.

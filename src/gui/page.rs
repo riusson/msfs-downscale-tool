@@ -67,9 +67,9 @@ impl Desktop {
                 ui.label(include_str!("../../LICENSE"));
             });
             #[cfg(all(windows, feature = "bundled-texconv"))]
-            ui.collapsing("Microsoft DirectXTex licence", |ui| {
-                ui.label(include_str!("../../target/directxtex-may2026/LICENSE"));
-            });
+            if ui.link("Third-party notices").clicked() {
+                self.notices = Some(super::notices::Notices::new(super::THIRD_PARTY_NOTICES));
+            }
             let busy = self.worker.is_some();
             section(ui, "Aircraft", |ui| {
                 ui.strong("Which aircraft?");

@@ -29,7 +29,7 @@ On a Windows or Linux desktop, run:
 cargo run --locked --features gui --bin msfs-downscale-gui
 ```
 
-For a Windows GUI that can also resize textures, run `./scripts/package-windows.ps1 -Gui` in PowerShell 7 with the x64 MSVC toolchain. The script verifies the pinned DirectXTex executable and licence, builds the GUI, and prints its path. The resulting GUI needs no separate converter path or runtime download. Windows conversion requires the x64 Microsoft Visual C++ runtime.
+For a Windows GUI that can also resize textures, run `./scripts/package-windows.ps1 -Gui` in PowerShell 7 with the x64 MSVC toolchain. GUI packaging needs Rust 1.100.1 and Python 3.9+ (`python` on PATH) to generate embedded notices. The script checksums the pinned DirectXTex executable and upstream notice files, builds the GUI, and prints its path. The resulting GUI needs no Python, separate converter path or runtime download. Windows conversion requires the x64 Microsoft Visual C++ runtime.
 
 1. Select **Choose aircraft folder…** and choose the folder containing `manifest.json` and `layout.json`. The page shows the aircraft name, its path and the packages included automatically.
 2. Choose a texture size. At **2K**, the longest side is limited to 2,048 pixels. Smaller textures stay as they are; lower settings can make cockpit labels harder to read.
@@ -61,6 +61,8 @@ On the **Actions → Rust CI** page, open a successful `master` run or select **
 Extract the ZIP. It contains only `msfs-downscale-gui-v<version>-windows-x64.exe` and its matching `.exe.sha256` file. The run summary gives the SHA-256 of the **executable**. To verify version 0.1.0, for example, compare that value with `Get-FileHash .\msfs-downscale-gui-v0.1.0-windows-x64.exe -Algorithm SHA256` in PowerShell.
 
 Double-click the executable on 64-bit Windows with an OpenGL 2.0+ graphics driver and the x64 Microsoft Visual C++ runtime. The executable includes the hash-checked Microsoft DirectXTex converter and MIT notice. No development tools, separate converter installation or runtime download are needed. To remove the app, close it and delete the executable. Generated packs and `%LOCALAPPDATA%\msfs-downscale\logs` remain; disable a pack in your add-on manager before deleting it.
+
+Select **Third-party notices** in the packaged GUI. Search for a component (for example `DirectXTex`) or credit (`Source Foundry`), then expand the matching entry. **Back to aircraft texture pack** returns to the current workflow. The notices are part of the EXE; the link opens no website or external file.
 
 The Windows packaging job pins the Rust compiler, Actions revisions, Cargo lockfile, converter and notice. The hosted `windows-2022` runner, MSVC linker and Windows SDK can change. Identify a tested binary by its run and checksum; rebuilding a commit does not guarantee identical bytes.
 

@@ -3,6 +3,25 @@ use std::cell::Cell;
 use std::fs;
 use std::time::Duration;
 
+#[cfg(all(windows, feature = "bundled-texconv"))]
+#[test]
+fn packaged_notices_include_the_converter_library_and_font_credits() {
+    for credit in [
+        "Copyright (c) Microsoft Corporation",
+        "Copyright notices for The Rust Standard Library",
+        "Copyright 2013 Google Inc.",
+        "Copyright 2011 Canonical Ltd.",
+        "Copyright (c) 2014 John Slegers",
+        "Source Foundry Authors",
+        "Bitstream Vera License",
+        "Copyright 2015 The Chromium Authors",
+        "LICENSE-LIBM-MIT",
+        "LICENSE-UNICODE",
+    ] {
+        assert!(THIRD_PARTY_NOTICES.contains(credit), "missing {credit}");
+    }
+}
+
 #[test]
 fn desktop_job_states_follow_the_reviewed_files() {
     let f = package::Fixture::new();
