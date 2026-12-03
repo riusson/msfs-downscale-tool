@@ -188,6 +188,7 @@ struct Row {
 
 #[derive(Deserialize)]
 struct Manifest {
+    content_type: String,
     description: Option<String>,
     msfs_downscale_resized_sha256: Option<String>,
     package_version: String,
@@ -203,6 +204,20 @@ struct Dependency {
     package_version: String,
 }
 
+struct ManifestObject;
+
+impl<'de> Visitor<'de> for ManifestObject {
+    type Value = Manifest;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a manifest object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Manifest, A::Error> {
+        Manifest::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+    }
+}
+
 fn verify_manifest(
     output: &Dir,
     mut dependencies: BTreeMap<String, String>,
@@ -216,8 +231,11 @@ fn verify_manifest(
             .flat_map(|(id, version)| [id.as_str(), version.as_str()])
             .chain(minimum.as_deref()),
     );
-    let manifest: Manifest = bounded_json(output, "manifest.json", limit, |r| {
-        serde_json::from_reader(r)
+    let manifest = bounded_json(output, "manifest.json", limit, |r| {
+        let mut de = serde_json::Deserializer::from_reader(r);
+        let manifest = (&mut de).deserialize_map(ManifestObject)?;
+        de.end()?;
+        Ok(manifest)
     })?;
     if let Some((plan, resized)) = approved_plan {
         let expected = if resized.is_empty() {
@@ -243,6 +261,9 @@ fn verify_manifest(
                 ));
             }
         }
+    }
+    if manifest.content_type != "MISC" {
+        return Err(invalid("manifest.json: expected content_type MISC"));
     }
     if manifest.package_version != OVERLAY_PACKAGE_VERSION {
         return Err(invalid("manifest.json: incorrect package_version"));
@@ -750,13 +771,6 @@ pub fn verify_completed_with_cancel(
         report.validation.full_source_hashes = ValidationStatus::Passed;
     }
     if let Some(saved) = saved {
-        if !report.resized_sha256.is_empty() {
-            report.converter = Some(crate::converter::PIN.into());
-            #[cfg(test)]
-            if saved.converter.as_deref() == Some("synthetic-test-backend") {
-                report.converter.clone_from(&saved.converter);
-            }
-        }
         for (path, hash) in &report.resized_sha256 {
             if saved.resized_sha256.get(path) != Some(hash) {
                 return Err(invalid(format!(
@@ -764,13 +778,14 @@ pub fn verify_completed_with_cancel(
                 )));
             }
         }
-        let native_at_build = if report.converter.as_deref() == Some(crate::converter::PIN) {
-            ValidationStatus::Passed
+        // Check the legacy builder's recorded fields without treating them as provenance.
+        let (recorded_converter, native_at_build) = if report.resized_sha256.is_empty() {
+            (None, ValidationStatus::NotRun)
         } else {
-            ValidationStatus::NotRun
+            (Some(crate::converter::PIN), ValidationStatus::Passed)
         };
         if saved.resized_sha256.len() != report.resized_sha256.len()
-            || saved.converter != report.converter
+            || saved.converter.as_deref() != recorded_converter
             || saved.written_textures != report.written_textures
             || saved.written_texture_bytes != report.written_texture_bytes
             || saved.validation.native_converter != native_at_build
@@ -778,8 +793,6 @@ pub fn verify_completed_with_cancel(
         {
             return Err(invalid("build-report.json differs from verified output"));
         }
-    } else if !report.resized_sha256.is_empty() {
-        report.converter = Some(crate::converter::PIN.into());
     }
     check()?;
     inventory::check_disjoint(&sources, std::slice::from_ref(&bundle_root)).map_err(local)?;

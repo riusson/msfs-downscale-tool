@@ -30,6 +30,7 @@ fn json_file(path: PathBuf) -> Value {
 #[test]
 fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication() {
     use crate::formats::dds::Surface;
+    use crate::models::ValidationStatus;
     let f = Fixture::new();
     let sources = [f.package(
         "mixed",
@@ -66,11 +67,21 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
     }
     assert!(run(|d, _| d.write("source_resized.dds", b"bad DDS")).is_err());
     assert!(!dest.exists() && fs::read_dir(&work).unwrap().count() == 0);
-    let report = run(fake).unwrap();
+    let mut report = run(fake).unwrap();
     assert_eq!(report.written_textures, 2);
     assert_eq!(report.resized_sha256.len(), 1);
+    assert_eq!(report.converter.as_deref(), Some("synthetic-test-backend"));
+    let verify_saved = |bundle: &Path, full| {
+        validation::verify_completed(&sources, &plan, &inventory, bundle, full)
+    };
     for full in [false, true] {
-        validation::verify_completed(&sources, &plan, &inventory, &dest, full).unwrap();
+        let verified = verify_saved(&dest, full).unwrap();
+        assert_eq!(verified.resized_sha256, report.resized_sha256);
+        assert_eq!(verified.converter, None);
+        assert_eq!(
+            verified.validation.native_converter,
+            ValidationStatus::NotRun
+        );
     }
     let path = dest.join(TEXTURE);
     let stamp = fs::metadata(&path).unwrap().modified().unwrap();
@@ -84,10 +95,37 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
         .set_modified(stamp)
         .unwrap();
     assert!(
-        validation::verify_completed(&sources, &plan, &inventory, &dest, true)
+        verify_saved(&dest, true)
             .unwrap_err()
             .to_string()
             .contains("resized SHA-256")
+    );
+
+    // A legacy report can claim the pinned converter even for our fake output.
+    let legacy = f.0.join("legacy");
+    fs::create_dir(&legacy).unwrap();
+    let package = legacy.join(validation::package_name(&plan).unwrap());
+    fs::rename(dest, &package).unwrap();
+    fs::write(legacy.join("plan.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(legacy.join("README.txt"), "").unwrap();
+    report.converter = Some(crate::converter::PIN.into());
+    report.validation.native_converter = ValidationStatus::Passed;
+    let saved = legacy.join("build-report.json");
+    fs::write(&saved, serde_json::to_vec(&report).unwrap()).unwrap();
+    let err = verify_saved(&legacy, true).unwrap_err().to_string();
+    assert!(
+        err.contains("build-report.json: resized SHA-256 differs"),
+        "{err}"
+    );
+    let digest = crate::converter::digest(File::open(package.join(TEXTURE)).unwrap()).unwrap();
+    report.resized_sha256.insert(TEXTURE.into(), digest);
+    fs::write(saved, serde_json::to_vec(&report).unwrap()).unwrap();
+    let verified = verify_saved(&legacy, true).unwrap();
+    assert_eq!(verified.resized_sha256, report.resized_sha256);
+    assert_eq!(verified.converter, None);
+    assert_eq!(
+        verified.validation.native_converter,
+        ValidationStatus::NotRun
     );
 }
 

@@ -185,6 +185,9 @@ fn show_report(report: &BuildReport, paths: &PackagePaths) -> io::Result<()> {
         report.validation.native_converter,
         report.validation.simulator
     )?;
+    if let Some(summary) = report.resize_summary() {
+        writeln!(out, "{summary}")?;
+    }
     writeln!(
         out,
         "With MSFS closed, enable only the overlay folder containing manifest.json. Disable the overlay to roll back."
