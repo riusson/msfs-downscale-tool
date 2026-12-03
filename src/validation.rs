@@ -678,7 +678,7 @@ pub fn verify_completed_with_cancel(
     {
         return Err(invalid("inventory differs from approved snapshot"));
     }
-    let bundle = bundle_root.dir;
+    let bundle = &bundle_root.dir;
     let saved = match bundle.symlink_metadata("manifest.json") {
         Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -687,7 +687,7 @@ pub fn verify_completed_with_cancel(
                     matches!(row.action, TextureAction::Resize { .. }).then_some(path.as_str())
                 },
             ));
-            let report: BuildReport = bounded_json(&bundle, "build-report.json", limit, |r| {
+            let report: BuildReport = bounded_json(bundle, "build-report.json", limit, |r| {
                 serde_json::from_reader(r)
             })?;
             if report.source_fingerprint != approved.source_fingerprint {
@@ -712,7 +712,7 @@ pub fn verify_completed_with_cancel(
         &sources,
         approved,
         inventory,
-        &bundle,
+        bundle,
         saved.is_some(),
         |output| {
             if full_source_hashes {
@@ -785,5 +785,6 @@ pub fn verify_completed_with_cancel(
     for root in &sources {
         root.check_location().map_err(local)?;
     }
+    bundle_root.check_location().map_err(local)?;
     Ok(report)
 }
