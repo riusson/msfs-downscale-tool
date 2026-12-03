@@ -348,7 +348,9 @@ pub fn log_directory() -> io::Result<PathBuf> {
 
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
-    prepare_roots(sources, destination, work, &log_directory()?).map(|_| ())
+    let logs = log_directory()?;
+    prepare_roots(sources, destination, work, &logs)?;
+    replacement::guard_overlay(sources, &[destination.into(), work.into(), logs], false).map(|_| ())
 }
 
 fn prepare_roots(
@@ -591,6 +593,7 @@ fn build(
     }
     check(BuildPhase::Staging)?;
     recheck_roots().map_err(local)?;
+    let _backup_guard = replacement::guard_overlay(sources, &writable, true)?;
     let work = materialize(&work_root)?;
     let parent = materialize(&parent_root)?;
     recheck_roots().map_err(local)?;

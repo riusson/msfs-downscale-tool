@@ -59,6 +59,8 @@ The desktop also offers confirmed replacement of installed textures. Plan writes
 
 Before any installed write, verify and publish the complete backup and persist the transaction in the user's `msfs-downscale/replacements` state directory. A per-user operating-system lock serializes apply/restore. Install each file by atomic replacement, textures before metadata. Restore uses the recorded package identities and hashes, validates the entire backup and preflights every target before the first write. Files already original are skipped; a third hash is a conflict. The same restore operation recovers an interrupted apply or restore. Keep the backup after restoration.
 
+Overlay builders hold the shared operation lock while writing; replacement and restore hold it exclusively. Compare proposed writable paths against all active backups. Each installed swap has a separate `.swap` intent naming the operation, target and private same-volume recovery directory. Linux exchanges names; Windows uses `ReplaceFileW` with a backup name. Check the displaced file’s identity and contents before cleanup. Restore reconciles an unfinished intent first; older transactions without an intent remain readable.
+
 ## Scope of claims
 
 File size, estimated compressed texture payload and measured resident GPU memory are distinct. Reports must label them separately. No FPS guarantee. Third-party liveries, cabin/HD options and dynamic displays can affect results; do not infer full coverage solely from matching filenames.

@@ -255,6 +255,10 @@ pub(crate) fn check_disjoint(sources: &[Root], writable: &[Root]) -> Result<()> 
     if sources.is_empty() {
         return Err(InventoryError::new("no source package selected"));
     }
+    check_root_pairs(sources, writable)
+}
+
+pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()> {
     let mut seen: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "linux")]
     let mounts = (sources.len() > 1 || !writable.is_empty())

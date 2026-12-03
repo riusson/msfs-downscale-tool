@@ -258,3 +258,188 @@ fn unlisted_links_and_aliased_backup_roots_block_preview() {
     symlink(&f.0, s.source.join("unlisted/loop")).unwrap();
     assert!(preview(&s, || false).is_err());
 }
+
+#[test]
+fn active_backup_is_not_an_installation_or_output_workspace() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let copy = s.output.join("originals/aircraft");
+    let bad = Selection {
+        source: copy.clone(),
+        output: f.0.join("another-backup"),
+        cap: 2048,
+    };
+    assert!(
+        matches!(paths(&bad, &state), Err(e) if e.to_string().contains("protect active backup"))
+    );
+    let dir = Root::open(&state, false).unwrap();
+    #[cfg(unix)]
+    let alias = {
+        let alias = f.0.join("alias");
+        std::os::unix::fs::symlink(&copy, &alias).unwrap();
+        alias
+    };
+    #[cfg(not(unix))]
+    let alias = copy;
+    for leaf in ["output", ".msfs-downscale-staging"] {
+        assert!(protect_backups(&dir.dir, &[alias.join(leaf)]).is_err());
+        assert!(!alias.join(leaf).exists());
+    }
+    restore_with_state(&s.source, || false, &state).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn published_backup_is_private_under_normal_umask() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    const CHILD: &str = "MSFS_TEST_BACKUP_UMASK";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "build::replacement::tests::published_backup_is_private_under_normal_umask",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return;
+    }
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    let f = Fixture::new();
+    let s = selection(&f);
+    fs::set_permissions(&f.0, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        s.source.join("unlisted/note"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(
+        &s,
+        &p.id,
+        || false,
+        |_| {},
+        &f.0.join("state"),
+        platform::available,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(&s.output).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn named_data_streams_block_backup_and_restore() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    for name in ["panel.ktx2", "unlisted/note", "unlisted/empty"] {
+        let stream = s.source.join(format!("{name}:private"));
+        fs::write(&stream, b"preserve").unwrap();
+        assert!(matches!(preview(&s, ||false), Err(e) if e.to_string().contains(name)));
+        assert!(
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).is_err()
+        );
+        assert!(!s.output.exists());
+        fs::remove_file(stream).unwrap();
+    }
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let stream = s.source.join("panel.ktx2:private");
+    fs::write(&stream, b"later").unwrap();
+    let earlier = fs::read(s.source.join("other.ktx2")).unwrap();
+    assert!(restore_with_state(&s.source, || false, &state).is_err());
+    assert_eq!(fs::read(stream).unwrap(), b"later");
+    assert_eq!(fs::read(s.source.join("other.ktx2")).unwrap(), earlier);
+}
+
+fn pending_swap(state: &Path) -> Option<serde_json::Value> {
+    let mut entries = fs::read_dir(state).ok()?;
+    let entry = entries.find_map(|e| {
+        e.ok()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "swap"))
+    })?;
+    Some(serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap())
+}
+
+#[test]
+fn updater_winning_the_final_lookup_is_retained_in_both_directions() {
+    for restoring in [false, true] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let p = preview(&s, || false).unwrap();
+        if restoring {
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+        }
+        let panel = s.source.join("panel.ktx2");
+        let untouched = fs::read(&panel).unwrap();
+        let fired = Cell::new(false);
+        let race = || {
+            if !fired.get()
+                && let Some(intent) = pending_swap(&state)
+            {
+                let update = s.source.join("vendor-update");
+                fs::write(&update, b"updater contents").unwrap();
+                fs::rename(
+                    update,
+                    s.source.join(intent["installed_path"].as_str().unwrap()),
+                )
+                .unwrap();
+                fired.set(true);
+            }
+            false
+        };
+        let err = if restoring {
+            restore_with_state(&s.source, race, &state).unwrap_err()
+        } else {
+            apply_with_state(&s, &p.id, race, |_| {}, &state, platform::available).unwrap_err()
+        };
+        assert!(fired.get() && err.to_string().contains("conflict"), "{err}");
+        let intent = pending_swap(&state).unwrap();
+        let retained = s.source.join(intent["scratch"].as_str().unwrap());
+        let saved = fs::read_dir(&retained)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&saved).unwrap(), b"updater contents");
+        assert!(restore_with_state(&s.source, || false, &state).is_err());
+        assert_eq!(fs::read(saved).unwrap(), b"updater contents");
+        assert_eq!(fs::read(panel).unwrap(), untouched);
+    }
+}
+
+#[test]
+fn restore_reconciles_intent_before_exchange_and_before_cleanup() {
+    for after_exchange in [false, true] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let p = preview(&s, || false).unwrap();
+        let target = s.source.join("other.ktx2");
+        let original = fs::read(&target).unwrap();
+        let interrupt = || {
+            pending_swap(&state).is_some()
+                && (fs::read(&target).unwrap() != original) == after_exchange
+        };
+        assert!(
+            apply_with_state(&s, &p.id, interrupt, |_| {}, &state, platform::available).is_err()
+        );
+        assert!(pending_swap(&state).is_some());
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(fs::read(target).unwrap(), original);
+        assert!(pending_swap(&state).is_none());
+    }
+}

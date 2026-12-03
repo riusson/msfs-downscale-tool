@@ -12,14 +12,18 @@ pub(super) struct Content {
 pub(super) type Tree = BTreeMap<String, Option<Content>>;
 
 pub(super) fn identity(dir: &Dir) -> io::Result<String> {
+    file_identity(&dir.try_clone()?.into_std_file())
+}
+
+pub(super) fn file_identity(file: &File) -> io::Result<String> {
     #[cfg(unix)]
     {
-        let s = rustix::fs::fstat(dir)?;
+        let s = rustix::fs::fstat(file)?;
         Ok(format!("{}:{}", s.st_dev, s.st_ino))
     }
     #[cfg(windows)]
     {
-        let (volume, id) = inventory::windows::identity(&dir.try_clone()?.into_std_file())?;
+        let (volume, id) = inventory::windows::identity(file)?;
         Ok(format!("{volume}:{id:x?}"))
     }
 }
@@ -79,9 +83,54 @@ pub(super) fn regular(dir: &Dir, name: &str) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(invalid(format!("not a regular file: {name}")));
     }
+    #[cfg(windows)]
+    check_streams(&file)?;
     Ok(file)
 }
 
+#[cfg(windows)]
+fn check_streams(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_HANDLE_EOF;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_STREAM_INFO, FileStreamInfo, GetFileInformationByHandleEx,
+    };
+    // Just one unnamed data stream fits. Larger results cannot establish a safe copy.
+    let mut buffer = [0u64; 64];
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileStreamInfo,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
+        )
+    } == 0
+    {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) {
+            return Ok(());
+        }
+        return Err(invalid(format!("cannot verify NTFS data streams: {e}")));
+    }
+    let offset = std::mem::offset_of!(FILE_STREAM_INFO, StreamName);
+    // The aligned buffer contains the fixed header and trailing UTF-16 stream name.
+    let info = unsafe { &*buffer.as_ptr().cast::<FILE_STREAM_INFO>() };
+    let expected: Vec<_> = "::$DATA".encode_utf16().collect();
+    if info.NextEntryOffset == 0 && info.StreamNameLength as usize == expected.len() * 2 {
+        let name = unsafe {
+            std::slice::from_raw_parts(
+                buffer.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                expected.len(),
+            )
+        };
+        if name == expected {
+            return Ok(());
+        }
+    }
+    Err(invalid(
+        "named NTFS data streams cannot be backed up or replaced",
+    ))
+}
 pub(super) fn copy_hash(
     mut file: File,
     mut out: impl Write,
@@ -113,6 +162,15 @@ pub(super) fn tree(root: &Dir, dest: Option<&Dir>, check: &Check<'_>) -> io::Res
     let mut pending = vec![String::new()];
     while let Some(parent) = pending.pop() {
         let dir = directory(root, &parent)?;
+        #[cfg(windows)]
+        context(
+            check_streams(&dir.try_clone()?.into_std_file()),
+            if parent.is_empty() {
+                "package root"
+            } else {
+                &parent
+            },
+        )?;
         let mut names = BTreeSet::new();
         for entry in dir.entries()? {
             check()?;

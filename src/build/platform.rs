@@ -185,7 +185,7 @@ pub(super) fn publish(
 }
 
 #[cfg(windows)]
-fn wide_path(dir: &Dir, child: &OsStr) -> io::Result<Vec<u16>> {
+pub(super) fn wide_path(dir: &Dir, child: &OsStr) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS;
     let path =

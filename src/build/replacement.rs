@@ -1,5 +1,6 @@
 //! Confirmed, recoverable installed-file replacement. Overlay builds never enter here.
 mod files;
+mod swap;
 #[cfg(test)]
 mod tests;
 use super::*;
@@ -213,9 +214,22 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
 
 fn paths(selection: &Selection, state: &Path) -> io::Result<(Vec<Root>, [Root; 3])> {
     let work = selection.output.with_file_name(".msfs-downscale-staging");
-    prepare_roots(&selection.sources()?, &selection.output, &work, state)
+    let sources = selection.sources()?;
+    let result = prepare_roots(&sources, &selection.output, &work, state)?;
+    if result.1[2].missing.as_os_str().is_empty() {
+        protect_backups(&result.1[2].dir, &replacement_paths(&sources, selection))?;
+    }
+    Ok(result)
 }
 
+fn replacement_paths(sources: &[PathBuf], selection: &Selection) -> Vec<PathBuf> {
+    let mut paths = sources.to_vec();
+    paths.extend([
+        selection.output.clone(),
+        selection.output.with_file_name(".msfs-downscale-staging"),
+    ]);
+    paths
+}
 pub fn preview(
     selection: &Selection,
     cancelled: impl Fn() -> bool,
@@ -232,18 +246,70 @@ pub fn preview(
 
 // Each user's active records and OS lock live outside the selectable backup.
 // A backup, or a JSON document supplied alongside one, is never write authority.
-fn lock(state: &Dir) -> io::Result<File> {
+fn lock(state: &Dir, shared: bool) -> io::Result<File> {
     let file = state
         .open_with(
             "lock",
             OpenOptions::new().read(true).write(true).create(true),
         )?
         .into_std();
-    file.try_lock()
-        .map_err(|e| invalid(format!("another replacement or restore is running: {e}")))?;
+    (if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    })
+    .map_err(|e| invalid(format!("another replacement or restore is running: {e}")))?;
     Ok(file)
 }
 
+fn protect_backups(state: &Dir, writes: &[PathBuf]) -> io::Result<()> {
+    #[derive(Deserialize)]
+    struct Backup {
+        backup: PathBuf,
+    }
+    for entry in state.entries()? {
+        let name = entry?.file_name();
+        if Path::new(&name).extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let record: Backup = serde_json::from_reader(io::BufReader::new(state.open(name)?))?;
+        let mut paths = writes.to_vec();
+        paths.push(record.backup.clone());
+        inventory::check_root_pairs(&[], &inventory::writable_roots(&paths).map_err(local)?)
+            .map_err(|e| {
+                invalid(format!(
+                    "protect active backup {}: {}",
+                    record.backup.display(),
+                    e.local_detail()
+                ))
+            })?;
+    }
+    Ok(())
+}
+
+pub(super) fn guard_overlay(
+    sources: &[PathBuf],
+    writes: &[PathBuf],
+    building: bool,
+) -> io::Result<Option<File>> {
+    let state = Root::open(&state_path()?, true).map_err(local)?;
+    let mut writable = writes.to_vec();
+    writable.push(state.spelling.clone());
+    inventory::validate_roots(sources, &writable).map_err(local)?;
+    #[cfg(target_os = "linux")]
+    platform::check_writable_ancestry(&state)?;
+    if building {
+        let dir = materialize(&state)?;
+        let guard = lock(&dir, true)?;
+        protect_backups(&dir, writes)?;
+        Ok(Some(guard))
+    } else {
+        if state.missing.as_os_str().is_empty() {
+            protect_backups(&state.dir, writes)?;
+        }
+        Ok(None)
+    }
+}
 fn active(state: &Dir, roots: &[Root]) -> io::Result<Option<(String, Transaction)>> {
     let mut found = None;
     for item in state.entries()? {
@@ -268,7 +334,7 @@ fn active(state: &Dir, roots: &[Root]) -> io::Result<Option<(String, Transaction
     Ok(found)
 }
 
-fn write_record(state: &Dir, name: &str, record: &Transaction) -> io::Result<()> {
+fn write_record(state: &Dir, name: &str, record: &impl Serialize) -> io::Result<()> {
     let mut tmp = cap_tempfile::TempFile::new(state)?;
     serde_json::to_writer(&mut tmp, record)?;
     tmp.as_file().sync_all()?;
@@ -304,7 +370,8 @@ fn apply_with_state(
     let (roots, [parent, work, state]) = paths(selection, state_path)?;
     let state_root = state;
     let state = materialize(&state_root)?;
-    let _lock = lock(&state)?;
+    let _lock = lock(&state, false)?;
+    protect_backups(&state, &replacement_paths(&selection.sources()?, selection))?;
     if active(&state, &roots)?.is_some() {
         return Err(invalid(
             "restore the existing replacement before starting another",
@@ -341,6 +408,9 @@ fn apply_with_state(
     .check("full backups and staging")?;
     progress("Backing up every file in the affected package folders…");
     let pending = private_temp_dir(&work)?;
+    #[cfg(unix)]
+    rustix::fs::mkdirat(&*pending, "package", rustix::fs::Mode::RWXU)?;
+    #[cfg(not(unix))]
     pending.create_dir("package")?;
     let backup = pending.open_dir("package")?;
     backup.create_dir("originals")?;
@@ -465,7 +535,14 @@ fn apply_with_state(
     let record_name = format!("{}.json", preview.id);
     write_record(&state, &record_name, &transaction)?;
     progress("Applying verified files. If interrupted, use Restore originals.");
-    install(&roots, &transaction, Some(&stage), &check)
+    install(
+        &roots,
+        &transaction,
+        Some(&stage),
+        &check,
+        &state,
+        &record_name,
+    )
 }
 
 fn stage_package(
@@ -589,22 +666,33 @@ struct Swap<'a> {
     after: &'a Content,
 }
 
+fn installed_root<'a>(roots: &'a [Root], id: &str, pkg: &Package) -> io::Result<&'a Root> {
+    let root = roots
+        .iter()
+        .find(|r| r.spelling.file_name() == Some(id.as_ref()) && r.existing == pkg.root)
+        .ok_or_else(|| invalid(format!("select the original package set, including {id}")))?;
+    if identity(&root.dir)? != pkg.identity {
+        return Err(invalid(format!("installed folder was replaced: {id}")));
+    }
+    Ok(root)
+}
+
 fn install(
     roots: &[Root],
     record: &Transaction,
     stage: Option<&Dir>,
     check: &Check<'_>,
+    state: &Dir,
+    record_name: &str,
 ) -> io::Result<()> {
     let mut jobs = vec![];
     let backups = Root::open(&record.backup, false).map_err(local)?;
+    let journal = swap::Journal {
+        state,
+        name: format!("{record_name}.swap"),
+    };
     for (id, pkg) in &record.packages {
-        let root = roots
-            .iter()
-            .find(|r| r.spelling.file_name() == Some(id.as_ref()) && r.existing == pkg.root)
-            .ok_or_else(|| invalid(format!("select the original package set, including {id}")))?;
-        if identity(&root.dir)? != pkg.identity {
-            return Err(invalid(format!("installed folder was replaced: {id}")));
-        }
+        installed_root(roots, id, pkg)?;
         if stage.is_none() {
             context(
                 ensure_tree(
@@ -616,6 +704,10 @@ fn install(
                 id,
             )?;
         }
+    }
+    journal.recover(roots, record, check)?;
+    for (id, pkg) in &record.packages {
+        let root = installed_root(roots, id, pkg)?;
         let original_names: BTreeMap<_, _> = pkg
             .originals
             .keys()
@@ -695,56 +787,30 @@ fn install(
         .check("atomic replacement")?;
         *used = used.saturating_add(job.after.size.saturating_sub(job.before.size));
     }
-    for Swap {
-        package: id,
-        staged_path: path,
-        installed_path: original_path,
-        root,
-        modified,
-        before,
-        after,
-    } in jobs
-    {
+    for root in roots {
+        if jobs.iter().any(|j| std::ptr::eq(j.root, root)) {
+            swap::probe(&root.dir)?;
+        }
+    }
+    for job in jobs {
         check()?;
-        let (parent_path, name) = original_path
+        let (parent_path, name) = job
+            .installed_path
             .rsplit_once('/')
-            .unwrap_or(("", original_path));
+            .unwrap_or(("", job.installed_path));
         let input = match stage {
-            Some(stage) => stage.open_dir(id)?.open(path)?.into_std(),
+            Some(stage) => stage
+                .open_dir(job.package)?
+                .open(job.staged_path)?
+                .into_std(),
             None => {
-                let pkg = directory(&backups.dir, &format!("originals/{id}"))?;
+                let pkg = directory(&backups.dir, &format!("originals/{}", job.package))?;
                 regular(&directory(&pkg, parent_path)?, name)?
             }
         };
         context(
-            (|| {
-                root.check_location().map_err(local)?;
-                let parent = directory(&root.dir, parent_path)?;
-                #[cfg(target_os = "linux")]
-                platform::check_writable_ancestry(
-                    &Root::open(&root.existing.join(parent_path), false).map_err(local)?,
-                )?;
-                let mut tmp = cap_tempfile::TempFile::new(&parent)?;
-                if copy_hash(input, &mut tmp, check)? != *after {
-                    return Err(invalid("replacement input has changed"));
-                }
-                let file = regular(&parent, name)?;
-                let permissions = file.metadata()?.permissions();
-                if copy_hash(file, io::sink(), check)? != *before {
-                    return Err(invalid("installed file changed before replacement"));
-                }
-                let fd = tmp.as_file().try_clone()?.into_std();
-                fd.set_modified(modified)?;
-                fd.set_permissions(permissions)?;
-                fd.sync_all()?;
-                drop(fd);
-                if !inventory::same_directory(&parent, &root.existing.join(parent_path))? {
-                    return Err(invalid("installed directory changed during replacement"));
-                }
-                tmp.replace(name)?;
-                sync_dir(&parent)
-            })(),
-            &format!("{id}/{path}"),
+            journal.replace(&job, input, stage.is_none(), check),
+            &format!("{}/{}", job.package, job.installed_path),
         )?;
     }
     Ok(())
@@ -768,13 +834,13 @@ fn restore_with_state(
     }
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state)?;
-    let _lock = lock(&state.dir)?;
+    let _lock = lock(&state.dir, false)?;
     let (name, record) = active(&state.dir, &roots)?
         .ok_or_else(|| invalid("no active replacement for this package"))?;
     inventory::validate_roots(&sources, &[state.spelling.clone(), record.backup.clone()])
         .map_err(local)?;
     let check = checked(&cancelled);
-    install(&roots, &record, None, &check)?;
+    install(&roots, &record, None, &check, &state.dir, &name)?;
     state.dir.remove_file(name)?;
     sync_dir(&state.dir)?;
     Ok(record.backup)
