@@ -168,6 +168,11 @@ impl Root {
     }
 
     pub(crate) fn check_location(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let identity_error =
+            |_| InventoryError::new("cannot verify root directory inode and mount ID");
+        #[cfg(not(target_os = "linux"))]
+        let identity_error = |_| InventoryError::new("cannot verify root directory identity");
         // An inode check alone accepts a link to the original directory after it moves.
         #[cfg(target_os = "linux")]
         let actual = {
@@ -185,7 +190,7 @@ impl Root {
         let unchanged = actual.ok().as_ref() == Some(&self.existing);
         #[cfg(all(unix, not(target_os = "linux")))]
         let unchanged = fs::canonicalize(&self.existing).ok().as_ref() == Some(&self.existing)
-            && same_directory(&self.dir, &self.existing).unwrap_or(false);
+            && same_directory(&self.dir, &self.existing).map_err(identity_error)?;
         // The selected prefix can be a junction/link that no longer names this handle,
         // even when the handle itself has not moved.
         let prefix = self
@@ -195,7 +200,7 @@ impl Root {
             .ok_or(InventoryError::new("invalid root ancestor"))?;
         if !unchanged
             || fs::canonicalize(prefix).ok().as_ref() != Some(&self.existing)
-            || !same_directory(&self.dir, prefix).unwrap_or(false)
+            || !same_directory(&self.dir, prefix).map_err(identity_error)?
         {
             return Err(InventoryError::new(
                 "root directory changed during validation",
