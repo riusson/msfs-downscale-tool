@@ -19,7 +19,7 @@ cargo test --locked --workspace
 
 These plain Cargo builds omit the bundled converter. Help, preview and mip-only builds need no converter; a Windows development build can use `build --texconv PATH` with the pinned version for resizing. The first build needs access to the crates in `Cargo.lock` unless they are already cached. Tests use synthetic data.
 
-To run both platforms from Arch without installing Rust on the host, see [Local checks with Podman and WinBoat](arch-winboat.md).
+Before merging a PR, follow [Local checks with Podman and WinBoat](arch-winboat.md) for GUI-enabled tests on both platforms and the additional native checks for packaging or converter changes.
 
 ## Desktop interface
 
@@ -38,7 +38,7 @@ For a Windows GUI that can also resize textures, run `./scripts/package-windows.
 
 To check a saved pack, choose the original aircraft and size, then **Verify an existing pack…** and select its folder. No MSFS installation or converter is needed for existing mips. See [manual activation and rollback](#resolution-cap-cli) below.
 
-If no stored mip fits, **Show file details** identifies the texture and its resize dimensions. A single-level texture stays single-level. When building the pack, the Windows GUI runs the converter in a private local workspace and verifies the result before publication. Verification of a saved pack compares resized texture hashes against the digest in its manifest; it does not rerun the converter or require the original build logs.
+If no stored mip fits, **Show file details** identifies the texture and its resize dimensions. A single-level texture stays single-level. When building the pack, the Windows GUI runs the converter in a private local workspace and records its identity. When verifying a saved pack, the GUI and CLI compare resized texture checksums with the digest in the manifest (or the hashes in a legacy bundle’s build report). A match confirms that the files agree with that record; the converter identity remains unknown. Verification does not rerun the converter or require separate build logs.
 
 The selected output folder is the MSFS package: it contains the textures, their sidecars, `manifest.json` and `layout.json`. Both the GUI and CLI save `plan.json` and `build-report.json` in a separate directory for each build under `%LOCALAPPDATA%\msfs-downscale\logs` on Windows or `$XDG_STATE_HOME/msfs-downscale/logs` on Linux (default: `~/.local/state/msfs-downscale/logs`). You can move the pack or remove the logs without losing the ability to verify it.
 
@@ -56,7 +56,7 @@ Use synthetic packages on a spaced Unicode path. Preview at 2K, build a new bund
 
 ### Portable Windows build
 
-On the **Actions → Rust CI** page, open a successful `master` run or select **Run workflow** to build the chosen branch. The Windows job also runs on pull requests. Its artifact is available for seven days; the name identifies the Cargo version, Windows x64, source commit and run attempt. These are unsigned test builds, not public releases.
+On the **Actions → Rust CI** page, select **Run workflow** and choose the branch to build. Open the successful run and download its Windows GUI artifact within seven days. The name identifies the Cargo version, Windows x64, source commit and run attempt. These are unsigned test builds, not public releases.
 
 Extract the ZIP. It contains only `msfs-downscale-gui-v<version>-windows-x64.exe` and its matching `.exe.sha256` file. The run summary gives the SHA-256 of the **executable**. To verify version 0.1.0, for example, compare that value with `Get-FileHash .\msfs-downscale-gui-v0.1.0-windows-x64.exe -Algorithm SHA256` in PowerShell.
 
@@ -104,11 +104,11 @@ $plan = Read-Host 'Reviewed Plan ID'
 if ($LASTEXITCODE -eq 0) { & $cli verify --source $source --output $output }
 ```
 
-Preview and build check the work and output locations before scanning the aircraft. Put the work directory on the output volume (on Linux, use the same mount, even for bind mounts of the same filesystem). Neither directory needs to exist yet.
+Preview and build check the work and output locations before scanning the aircraft. Put the work directory on the output volume (on Linux, use the same mount, even for bind mounts of the same filesystem). Neither directory needs to exist yet. On Windows, each build creates its staging and log-record directories with a protected access control list. Only the current user, SYSTEM and Administrators receive access, including to files created inside. A shared work folder's permissions do not pass through to staged textures or metadata.
 
 The packaged `target\x86_64-pc-windows-msvc\release\msfs-downscale.exe` embeds Microsoft's [DirectXTex may2026 x64 texconv](https://github.com/microsoft/DirectXTex/releases/tag/may2026) and its MIT notice (see `--help`). When resizing, the CLI extracts the pinned converter to a private per-user directory, not the selected work directory, and checks its SHA-256 before launch. Users need only the packaged executable and the x64 Microsoft Visual C++ runtime: no `--texconv` flag or runtime converter download.
 
-Both launch modes create a fresh, protected converter workspace under Windows' LocalAppData known folder. Only if LocalAppData is on a network volume does the CLI try the user-profile known folder instead. It checks the resolved volume, directory owner, permissions and separation from the source before creating anything. An unsafe local directory stops resizing; the CLI never substitutes shared staging. An explicit `--texconv` runs the verified executable in place; only its scratch files go in the private workspace. A cleanup error names the remaining workspace and blocks publication.
+Both launch modes create a fresh, protected converter workspace under Windows' LocalAppData known folder. Only if LocalAppData is on a network volume does the CLI try the user-profile known folder instead. It checks the resolved volume, directory owner, permissions and separation from the source before creating anything. An unsafe local directory stops resizing. With `--texconv`, the CLI copies only the verified executable from its locked input handle into the empty workspace. Both modes check space for the executable and scratch files, then recheck the SHA-256 of the private executable and keep it locked while it runs. A cleanup error names the remaining workspace and blocks publication.
 
 Resizing uses the smallest stored mip, scales the longest side to the cap, and rounds the other side to the nearest pixel (at least one). A single-mip texture stays single-mip; a partial chain gets a complete chain below the resized top. DFD/KVD and sidecars are copied unchanged. Unsupported transfer/alpha combinations block the plan. Linux can preview resize rows and verify converted bundles, but cannot build a plan requiring texconv. Verification compares the result with the approved dimensions, mip count, source metadata and recorded KTX2 SHA-256; it does not rerun lossy compression.
 
@@ -116,7 +116,7 @@ Preview writes nothing. It lists changes, kept textures, exclusions, blockers, a
 
 If files listed in `layout.json` are missing locally, preview lists them as exclusions under **Show file details**. You can still build from the available textures. A texture whose declared sidecar is missing stays in the base package. If you install the missing content later, preview again before building.
 
-Verify checks the current plan against the plan ID in the manifest, then checks retained mip bytes, package files and full source hashes. If the sources have changed, review a fresh preview and build to a new output directory. To verify an older nested bundle, select its outer folder. Verification does not modify either directory.
+Verify checks the current plan against the plan ID in the manifest, then checks retained mip bytes, package files and full source hashes. The overlay manifest must declare `"content_type": "MISC"`. If the sources have changed, review a fresh preview and build to a new output directory. To verify an older nested bundle, select its outer folder. Verification does not modify either directory.
 
 Progress and diagnostics go to stderr; reports and the `Plan ID:` line go to stdout. Press Ctrl+C to request cancellation. Exit codes: `0` success, `1` operational error (for example insufficient disk space), `2` argument error, `3` invalid paths, source, blocked or stale plan, `4` verification mismatch, `130` cancelled. A cancelled build before publication leaves no installable bundle. Never install from the work directory.
 
@@ -131,6 +131,8 @@ The scaffold tests cover the serialized models and CLI arguments. Extend the por
 Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive volume, long-path and GUI tests belong on Windows. Keep the shared engine buildable on Linux; check for Windows tools only when requesting the corresponding capability.
 
 ## GitHub Actions coverage
+
+Hosted checks run only on manual dispatch. Pushing a commit, opening a PR or merging to `master` does not start a build.
 
 [Rust CI](../.github/workflows/ci.yml) runs the documented Cargo commands on fresh GitHub-hosted Ubuntu and Windows MSVC runners. The portable checkout includes only the Cargo manifests, Rust sources and synthetic tests. The job fetches the locked crates before running Cargo offline. Tests must generate their own inputs without network access or account credentials. Do not add private installs, `vendor/`, reference scripts or user-supplied paths to the job. The read-only checkout credential is not persisted. Only the packaging job uploads the two files listed above; never include private paths or inventories in diagnostics.
 
