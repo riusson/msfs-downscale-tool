@@ -529,48 +529,80 @@ fn shared_work_permissions_do_not_reach_staged_files() {
     use crate::{build, planning::plan_aggressive, synthetic_ktx2, synthetic_package::Fixture};
     use std::cell::Cell;
 
-    let f = Fixture::new();
-    let work = f.0.join("shared-work");
-    fs::create_dir(&work).unwrap();
-    assert!(
-        Command::new("icacls")
-            .arg(&work)
-            .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
-            .status()
+    const CHILD: &str = "MSFS_TEST_SHARED_STAGE_ROOT";
+    let file = |path: &Path| {
+        File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
             .unwrap()
-            .success()
+    };
+    let user = user_sid().unwrap();
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let f = Fixture::new();
+        f.package(
+            "synthetic",
+            &[
+                (
+                    "Textures/panel.ktx2",
+                    &synthetic_ktx2::texture(133, 32, 16, 4, &[]),
+                ),
+                ("Textures/panel.ktx2.json", b"{}"),
+            ],
+        );
+        let state = f.0.join("LocalAppData");
+        let logs = state.join("msfs-downscale/logs");
+        for parent in [f.0.join("shared-work"), logs.clone()] {
+            fs::create_dir_all(&parent).unwrap();
+            assert!(
+                Command::new("icacls")
+                    .arg(&parent)
+                    .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(check_acl(&file(&parent), &user, AclUse::Installation).is_err());
+        }
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "converter::windows::shared_work_permissions_do_not_reach_staged_files"
+                ])
+                .env(CHILD, &f.0)
+                .env("LOCALAPPDATA", state)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut entries = fs::read_dir(logs).unwrap();
+        let records = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        check_acl(&file(&records), &user, AclUse::PrivateChild).unwrap();
+        for name in ["plan.json", "build-report.json"] {
+            check_acl(&file(&records.join(name)), &user, AclUse::PrivateContents).unwrap();
+        }
+        return;
+    };
+    assert_eq!(
+        build::log_directory().unwrap(),
+        root.join("LocalAppData/msfs-downscale/logs")
     );
-    let sources = [f.package(
-        "synthetic",
-        &[
-            (
-                "Textures/panel.ktx2",
-                &synthetic_ktx2::texture(133, 32, 16, 4, &[]),
-            ),
-            ("Textures/panel.ktx2.json", b"{}"),
-        ],
-    )];
+    let work = root.join("shared-work");
+    let sources = [root.join("synthetic")];
     let plan = plan_aggressive(&sources, 8).unwrap();
     let checked = Cell::new(false);
     build::build_with_progress(
         &sources,
         8,
         &build::plan_id(&plan).unwrap(),
-        &f.0.join("output"),
+        &root.join("output"),
         &work,
         None,
         |phase| {
             if phase == build::BuildPhase::BeforePublish {
                 let stage = fs::read_dir(&work).unwrap().next().unwrap().unwrap().path();
-                let file = |path: &Path| {
-                    File::options()
-                        .read(true)
-                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                        .open(path)
-                        .unwrap()
-                };
-                let user = user_sid().unwrap();
-                assert!(check_acl(&file(&work), &user, AclUse::Installation).is_err());
                 check_acl(&file(&stage), &user, AclUse::PrivateChild).unwrap();
                 for name in [
                     "INCOMPLETE",
@@ -642,7 +674,7 @@ mod tests {
         let copy_id = identity(&File::open(&copy).unwrap()).unwrap();
         assert_ne!(copy_id, identity(&File::open(&exe).unwrap()).unwrap());
         assert_eq!(digest(File::open(&copy).unwrap()).unwrap(), PIN);
-        fs::rename(&exe, install.path().join("now unlocked.exe")).unwrap();
+        drop(File::options().write(true).open(&exe).unwrap());
         assert_eq!(
             File::options()
                 .write(true)
