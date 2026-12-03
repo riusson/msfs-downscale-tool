@@ -139,13 +139,14 @@ impl Mounts {
 /// Only this lookup below the held root authorizes the actual read.
 pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs::File> {
     use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    use std::os::fd::AsRawFd;
     let relative = resolved
         .strip_prefix(&root.existing)
         .map_err(|_| InventoryError::at("source file resolves outside package", path))?;
     let fd = openat2(
         &root.dir,
         relative,
-        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     )
@@ -161,5 +162,7 @@ pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs
             path,
         ));
     }
-    Ok(file)
+    // Reopen the checked object for data, without another lookup in the package.
+    fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .map_err(|_| InventoryError::at("cannot open regular source file for reading", path))
 }

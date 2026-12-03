@@ -172,7 +172,7 @@ fn verified_resize_source_denies_write_and_delete_through_dds_export() {
     )];
     let (_, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
     let path = sources[0].join(TEXTURE);
-    let input = open_source_file(&sources[0], TEXTURE).unwrap();
+    let input = inventory::open_source_file(&sources[0], TEXTURE).unwrap();
     let mut src = read_resize_source(
         input,
         &inventory.packages["synthetic"].files[TEXTURE],
@@ -355,6 +355,7 @@ fn bundled_resize_charges_private_storage_and_cleans_up_on_error_and_cancel() {
 fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declarations() {
     let f = Fixture::new();
     let root = f.package("source", &[]);
+    let held = Root::open(&root, false).unwrap();
     let read = |fields: &str| {
         fs::write(
             root.join("manifest.json"),
@@ -362,7 +363,7 @@ fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declaration
         )
         .unwrap();
         let inventory = inventory::scan_packages(std::slice::from_ref(&root), None).unwrap();
-        game_version(&root, &inventory.packages["source"].files["manifest.json"])
+        game_version(&held, &inventory.packages["source"].files["manifest.json"])
     };
     // Deeper than a serde_json::Value can deserialize with the default recursion limit.
     let unrelated = format!(
@@ -397,6 +398,7 @@ fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declaration
 fn source_minimum_version_requires_utf8_and_named_fields() {
     let f = Fixture::new();
     let root = f.package("source", &[]);
+    let held = Root::open(&root, false).unwrap();
     for (bytes, reason) in [
         (
             &b"\xef\xbb\xbf{\"notes\":\"\xff\",\"minimum_game_version\":\"1.0\"}"[..],
@@ -411,7 +413,7 @@ fn source_minimum_version_requires_utf8_and_named_fields() {
             sha256: format!("{:x}", Sha256::digest(bytes)),
             sidecar: None,
         };
-        let err = game_version(&root, &record).unwrap_err();
+        let err = game_version(&held, &record).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains(reason), "{err}");
         assert!(err.to_string().contains("manifest.json"), "{err}");
@@ -668,6 +670,10 @@ fn root_creation_never_follows_a_redirect_after_disjointness_validation() {
             !source.join(name).exists(),
             "{name} was created inside source"
         );
+        assert!(
+            !safe.join(name).exists(),
+            "{name} was created under the former target"
+        );
     }
 
     #[cfg(unix)]
@@ -679,6 +685,114 @@ fn root_creation_never_follows_a_redirect_after_disjointness_validation() {
         assert!(materialize(&writable[2]).is_err());
         assert!(!moved.join("state").exists());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fresh_scan_uses_the_preflight_source_when_package_selection_changes() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let selected = f.0.join("selected");
+    let original = base(&f);
+    let texture = ktx2::texture(142, 32, 16, 1, &[]);
+    let newer = f.package("updated", &[(TEXTURE, &texture)]);
+    symlink(&newer, &selected).unwrap();
+    let sources = std::slice::from_ref(&selected);
+    let approved = plan_id(&plan_aggressive(sources, 8).unwrap()).unwrap();
+    let select = |package: &Path| {
+        fs::remove_file(&selected).unwrap();
+        symlink(package, &selected).unwrap();
+    };
+    select(&original);
+    let calls = Cell::new(0);
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let error = build(
+        sources,
+        (8, &approved),
+        &dest,
+        &work,
+        || panic!("a different package revision reached conversion"),
+        |phase| {
+            assert!(phase == BuildPhase::CheckingPlan);
+            match calls.get() {
+                0 => select(&newer),
+                1 => select(&original),
+                _ => (),
+            }
+            calls.set(calls.get() + 1);
+            false
+        },
+        platform::available,
+    )
+    .unwrap_err();
+    assert!(calls.get() >= 2);
+    assert!(error.to_string().contains("plan ID differs"), "{error}");
+    assert!(!dest.exists() && !work.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replaced_source_root_aborts_after_stamps_and_before_publication() {
+    for stop in [BuildPhase::CheckingSourceStamp, BuildPhase::BeforePublish] {
+        let f = Fixture::new();
+        let sources = [base(&f)];
+        let plan = plan_aggressive(&sources, 8).unwrap();
+        let dest = f.0.join("out");
+        let work = f.0.join("work");
+        let changed = Cell::new(false);
+        let err = build(
+            &sources,
+            (8, &plan_id(&plan).unwrap()),
+            &dest,
+            &work,
+            || panic!("mip-only build queried converter"),
+            |phase| {
+                assert!(stop == BuildPhase::BeforePublish || phase != BuildPhase::BeforePublish);
+                if phase == stop && !changed.replace(true) {
+                    fs::rename(&sources[0], f.0.join("original")).unwrap();
+                    base(&f); // Same spelling, inventory and plan ID, different directory.
+                }
+                false
+            },
+            platform::available,
+        )
+        .unwrap_err();
+        assert!(changed.get());
+        assert!(err.to_string().contains("directory changed"), "{err}");
+        assert!(!dest.exists() && fs::read_dir(&work).unwrap().count() == 0);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn building_from_readable_files_does_not_require_listing_the_package_directory() {
+    let f = Fixture::new();
+    let source = base(&f);
+    let acl = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(&source)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    // Directory-only deny; file ACLs and traversal rights remain intact.
+    acl(&["/deny", "*S-1-1-0:(RD)"]);
+    let listing = fs::read_dir(&source);
+    let sources = std::slice::from_ref(&source);
+    let result = plan_aggressive(sources, 8)
+        .map_err(io::Error::other)
+        .and_then(|plan| {
+            build_aggressive(sources, &plan, &f.0.join("out"), &f.0.join("work"), || {
+                false
+            })
+        });
+    acl(&["/remove:d", "*S-1-1-0"]);
+    assert_eq!(listing.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(result.unwrap().written_textures, 1);
 }
 
 #[cfg(unix)]

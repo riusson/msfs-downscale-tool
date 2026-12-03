@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::fs;
 
 use crate::synthetic_package::{Fixture, layout};
 
@@ -459,6 +460,17 @@ fn a_fifo_source_entry_is_rejected_without_waiting_for_a_writer() {
         receive.recv_timeout(Duration::from_secs(3)).unwrap(),
         "source entry is not a regular file"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn classifies_a_socket_without_opening_it_for_data() {
+    let f = Fixture::new();
+    let root = f.package("base", &[]);
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("socket")).unwrap();
+    // A data open of a socket would fail with ENXIO before its type could be checked.
+    let err = open_source_file(&root, "socket").unwrap_err();
+    assert_eq!(err.to_string(), "source entry is not a regular file");
 }
 
 #[cfg(windows)]

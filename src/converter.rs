@@ -1,10 +1,6 @@
 use crate::formats::{dds::Surface, ktx2::Ktx2};
 use cap_tempfile::{TempDir, cap_std::fs::Dir};
-use std::{
-    fs::File,
-    io,
-    path::{Path, PathBuf},
-};
+use std::{fs::File, io, path::Path};
 
 #[cfg(windows)]
 mod windows;
@@ -66,7 +62,7 @@ impl ConverterInput {
 
     pub fn prepare(
         self,
-        _sources: &[PathBuf],
+        _sources: &[crate::inventory::Root],
         _work: &Dir,
         _space: impl FnOnce(&Dir, u64) -> io::Result<()>,
     ) -> io::Result<Converter> {
@@ -93,7 +89,7 @@ impl ConverterInput {
 impl Converter {
     #[cfg(windows)]
     fn prepare_native(
-        sources: &[PathBuf],
+        sources: &[crate::inventory::Root],
         open: impl FnOnce(&windows::Workspace) -> io::Result<windows::Executable>,
     ) -> io::Result<Self> {
         let workspace = windows::Workspace::new(sources)?;

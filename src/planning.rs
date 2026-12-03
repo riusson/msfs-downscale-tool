@@ -203,6 +203,18 @@ pub(crate) fn aggressive_snapshot(
     max_dimension: u32,
     on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
 ) -> Result<(Plan, Inventory), PlanError> {
+    snapshot_from_roots(
+        &inventory::checked_sources(sources, &[])?,
+        max_dimension,
+        on_chunk,
+    )
+}
+
+pub(crate) fn snapshot_from_roots(
+    sources: &[inventory::Root],
+    max_dimension: u32,
+    on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
+) -> Result<(Plan, Inventory), PlanError> {
     if max_dimension == 0 {
         return Err(PlanError::InvalidRequest(
             "max_dimension must be positive".into(),

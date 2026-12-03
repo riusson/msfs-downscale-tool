@@ -12,7 +12,7 @@ pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
 #[cfg(windows)]
 pub(crate) use paths::folded;
-pub(crate) use paths::{Root, checked_sources, same_directory};
+pub(crate) use paths::{Root, check_disjoint, checked_sources, same_directory, writable_roots};
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 
 use crate::models::{
@@ -22,8 +22,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::File;
-use std::fs::{self, Metadata};
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -362,25 +361,25 @@ fn raw_texture(header: &[u8], path: &str) -> Result<Texture> {
     })
 }
 
-struct Package {
-    root: Root,
+struct Package<'a> {
+    root: &'a Root,
     stamps: BTreeMap<String, Stamp>,
     // Preserve exact layout spelling when pairing a sidecar on any host.
     paths: BTreeMap<String, String>,
     inventory: PackageInventory,
 }
 
-impl Package {
+impl<'a> Package<'a> {
     fn prepare(
-        root: Root,
+        root: &'a Root,
         family_member: Option<&str>,
         on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
     ) -> Result<Self> {
         let mut files = BTreeMap::new();
         let mut stamps = BTreeMap::new();
         let mut metadata = |path: &str, kind| {
-            let stamp = Stamp::read(&root, path)?;
-            let (record, bytes) = read_file(&root, path, &stamp, kind, on_chunk)?;
+            let stamp = Stamp::read(root, path)?;
+            let (record, bytes) = read_file(root, path, &stamp, kind, on_chunk)?;
             files.insert(path.to_owned(), record);
             stamps.insert(path.to_owned(), stamp);
             Ok(bytes)
@@ -429,7 +428,7 @@ impl Package {
         }
         let mut missing = BTreeSet::new();
         for entry in layout.content {
-            let stamp = match Stamp::read(&root, &entry.path) {
+            let stamp = match Stamp::read(root, &entry.path) {
                 Err(error) if error.reason == SOURCE_NOT_FOUND => {
                     if stamps.contains_key(&entry.path) {
                         return Err(changed(&entry.path));
@@ -473,7 +472,7 @@ impl Package {
             }
             let kind = kind(path);
             let (mut record, bytes) =
-                read_observed(&self.root, path, stamp, kind, on_chunk, |file| {
+                read_observed(self.root, path, stamp, kind, on_chunk, |file| {
                     inspect(path, kind, file)
                 })?;
             if matches!(kind, FileKind::Ktx2 | FileKind::Dds) {
@@ -494,13 +493,6 @@ impl Package {
     }
 
     fn check_stamps(&self, cancelled: &impl Fn() -> bool) -> Result<()> {
-        let selected = &self.root.spelling;
-        if fs::canonicalize(selected).ok().as_ref() != Some(&self.root.existing)
-            || !same_directory(&self.root.dir, selected)
-                .map_err(|_| InventoryError::new("cannot identify selected package root"))?
-        {
-            return Err(InventoryError::new("selected package root changed"));
-        }
         for path in &self.inventory.missing {
             if cancelled() {
                 return Err(InventoryError::at("build cancelled", path));
@@ -515,7 +507,7 @@ impl Package {
             if cancelled() {
                 return Err(InventoryError::at("build cancelled", path));
             }
-            let current = Stamp::read(&self.root, path)?;
+            let current = Stamp::read(self.root, path)?;
             if current.signature != stamp.signature {
                 return Err(changed(path));
             }
@@ -537,7 +529,7 @@ impl Package {
 fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Inventory> {
     let mut on_chunk = on_chunk;
     scan_with_inspection(
-        sources,
+        &checked_sources(sources, &[])?,
         |path, n| {
             on_chunk(path, n);
             Ok(())
@@ -549,7 +541,7 @@ fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Invent
 /// Inspect hashed KTX2 and sidecar handles before their final signature check. Discard
 /// observations unless the complete inventory passes its final stamp checks.
 pub(crate) fn scan_with_inspection(
-    sources: &[PathBuf],
+    sources: &[Root],
     on_chunk: impl FnMut(&str, usize) -> Result<()>,
     inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
 ) -> Result<Inventory> {
@@ -567,16 +559,28 @@ pub(crate) fn scan_with_inspection(
 }
 
 /// Keeps package identities, stamps and Windows read handles alive through publication.
-pub(crate) struct GuardedScan {
-    selected: Vec<(String, Package)>,
+pub(crate) struct GuardedScan<'a> {
+    selected: Vec<(String, Package<'a>)>,
     pub(crate) fingerprint: String,
 }
 
-impl GuardedScan {
+impl GuardedScan<'_> {
     pub(crate) fn check_stamps(&self, cancelled: impl Fn() -> bool) -> Result<()> {
+        self.check_roots()?;
         for (id, package) in &self.selected {
             package
                 .check_stamps(&cancelled)
+                .map_err(|e| e.in_package(id))?;
+        }
+        // A later package's walk can outlast a change to an earlier selection.
+        self.check_roots()
+    }
+
+    pub(crate) fn check_roots(&self) -> Result<()> {
+        for (id, package) in &self.selected {
+            package
+                .root
+                .check_location()
                 .map_err(|e| e.in_package(id))?;
         }
         Ok(())
@@ -584,12 +588,11 @@ impl GuardedScan {
 }
 
 pub(crate) fn scan_guarded(
-    sources: &[PathBuf],
+    roots: &[Root],
     mut on_chunk: impl FnMut(&str, usize) -> Result<()>,
     mut inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
-) -> Result<GuardedScan> {
-    let roots = paths::checked_sources(sources, &[])?;
-    let family = discovery::is_family(&roots);
+) -> Result<GuardedScan<'_>> {
+    let family = discovery::is_family(roots);
     let mut identifiers = BTreeSet::new();
     let mut selected = Vec::new();
     for root in roots {

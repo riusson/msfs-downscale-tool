@@ -3,6 +3,7 @@ use crate::{
     build::build_aggressive, planning::aggressive_snapshot, synthetic_ktx2,
     synthetic_package::Fixture,
 };
+use cap_tempfile::ambient_authority;
 use serde_json::{Value, json};
 use std::fs;
 

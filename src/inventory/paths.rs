@@ -102,11 +102,11 @@ pub(super) fn folded_root(path: &Path) -> Result<PathBuf> {
 /// Check selected packages and all proposed writable roots pairwise (in both
 /// directions). Writable directories need not exist. This creates nothing.
 pub fn validate_roots(sources: &[PathBuf], writable: &[PathBuf]) -> Result<()> {
-    let writable = writable
-        .iter()
-        .map(|p| Root::open(p, true))
-        .collect::<Result<Vec<_>>>()?;
-    checked_sources(sources, &writable).map(|_| ())
+    checked_sources(sources, &writable_roots(writable)?).map(|_| ())
+}
+
+pub(crate) fn writable_roots(writable: &[PathBuf]) -> Result<Vec<Root>> {
+    writable.iter().map(|p| Root::open(p, true)).collect()
 }
 
 pub(crate) struct Root {
@@ -132,11 +132,17 @@ pub(crate) fn same_directory(dir: &Dir, path: &Path) -> std::io::Result<bool> {
 }
 
 impl Root {
-    pub(crate) fn open(path: &Path, allow_missing: bool) -> Result<Self> {
+    pub(crate) fn open(path: &Path, writable: bool) -> Result<Self> {
         let spelling = root_spelling(path)?;
-        let (existing, missing) = resolved_root(&spelling, allow_missing)?;
-        let dir = Dir::open_ambient_dir(&existing, ambient_authority())
-            .map_err(|_| InventoryError::new("cannot open root directory"))?;
+        let (existing, missing) = resolved_root(&spelling, writable)?;
+        let open_dir = || {
+            #[cfg(windows)]
+            if !writable {
+                return super::windows::source_directory(&existing).map(Dir::from_std_file);
+            }
+            Dir::open_ambient_dir(&existing, ambient_authority())
+        };
+        let dir = open_dir().map_err(|_| InventoryError::new("cannot open root directory"))?;
         let root = Self {
             existing,
             missing: missing.to_owned(),
@@ -166,7 +172,17 @@ impl Root {
         #[cfg(all(unix, not(target_os = "linux")))]
         let unchanged = fs::canonicalize(&self.existing).ok().as_ref() == Some(&self.existing)
             && same_directory(&self.dir, &self.existing).unwrap_or(false);
-        if !unchanged {
+        // The selected prefix can be a junction/link that no longer names this handle,
+        // even when the handle itself has not moved.
+        let prefix = self
+            .spelling
+            .ancestors()
+            .nth(self.missing.iter().count())
+            .ok_or(InventoryError::new("invalid root ancestor"))?;
+        if !unchanged
+            || fs::canonicalize(prefix).ok().as_ref() != Some(&self.existing)
+            || !same_directory(&self.dir, prefix).unwrap_or(false)
+        {
             return Err(InventoryError::new(
                 "root directory changed during validation",
             ));
@@ -187,7 +203,7 @@ impl Root {
                 ));
             }
             #[cfg(windows)]
-            return super::windows::source_file(&self.existing, &resolved, path);
+            return super::windows::source_file(self, &resolved, path);
             #[cfg(not(windows))]
             fs::File::open(resolved)
                 .map_err(|_| InventoryError::at("cannot open source file", path))
@@ -196,6 +212,15 @@ impl Root {
 }
 
 pub(crate) fn checked_sources(sources: &[PathBuf], writable: &[Root]) -> Result<Vec<Root>> {
+    let sources = sources
+        .iter()
+        .map(|p| Root::open(p, false))
+        .collect::<Result<Vec<_>>>()?;
+    check_disjoint(&sources, writable)?;
+    Ok(sources)
+}
+
+pub(crate) fn check_disjoint(sources: &[Root], writable: &[Root]) -> Result<()> {
     if sources.is_empty() {
         return Err(InventoryError::new("no source package selected"));
     }
@@ -208,11 +233,8 @@ pub(crate) fn checked_sources(sources: &[PathBuf], writable: &[Root]) -> Result<
     let mut backing: Vec<(&str, PathBuf)> = Vec::new();
     #[cfg(windows)]
     let mut local_roots = Vec::new();
-    let sources = sources
-        .iter()
-        .map(|p| Root::open(p, false))
-        .collect::<Result<Vec<_>>>()?;
     for root in sources.iter().chain(writable) {
+        root.check_location()?;
         #[cfg(target_os = "linux")]
         if let Some(mounts) = &mounts {
             let current = mounts.backing_paths(root)?;
@@ -249,7 +271,7 @@ pub(crate) fn checked_sources(sources: &[PathBuf], writable: &[Root]) -> Result<
         }
         seen.extend(names);
     }
-    Ok(sources)
+    Ok(())
 }
 
 pub(super) fn resolve_file(canonical_root: &Path, path: &str) -> Result<PathBuf> {

@@ -5,16 +5,11 @@ mod metadata_tests;
 mod tests;
 use crate::build::{filetime, game_version, local};
 use crate::formats::ktx2::Ktx2;
-use crate::inventory::{
-    self, GuardedScan, InventoryError, open_source_file, validate_virtual_path,
-};
+use crate::inventory::{self, GuardedScan, InventoryError, Root, validate_virtual_path};
 use crate::models::{
     BuildReport, Inventory, Plan, SCHEMA_VERSION, TextureAction, Validation, ValidationStatus,
 };
-use cap_tempfile::{
-    ambient_authority,
-    cap_std::fs::{Dir, Metadata, OpenOptions, OpenOptionsExt},
-};
+use cap_tempfile::cap_std::fs::{Dir, Metadata, OpenOptions, OpenOptionsExt};
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
@@ -431,7 +426,7 @@ fn verify_layout(
 }
 
 fn verify_bundle<T>(
-    sources: &[PathBuf],
+    sources: &[Root],
     plan: &Plan,
     inventory: &Inventory,
     bundle: &Dir,
@@ -459,8 +454,8 @@ fn verify_bundle<T>(
     let mut minimum = None;
     let mut ids = BTreeSet::new();
     for root in sources {
-        let absolute = std::path::absolute(root)?;
-        let id = absolute
+        let id = root
+            .spelling
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| invalid("invalid package ID"))?;
@@ -608,12 +603,12 @@ fn compare(
     compare().map_err(|e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}")))
 }
 
-fn verify_guarded(
-    sources: &[PathBuf],
+fn verify_guarded<'a>(
+    sources: &'a [Root],
     plan: &Plan,
     output: &Dir,
     check: &impl Fn() -> io::Result<()>,
-) -> io::Result<GuardedScan> {
+) -> io::Result<GuardedScan<'a>> {
     // Compare using the very source handle being hashed and guarded through publication.
     let mut detail = None;
     let scan = inventory::scan_guarded(
@@ -637,13 +632,13 @@ fn verify_guarded(
     Ok(scan)
 }
 
-pub(crate) fn verify_stage(
-    sources: &[PathBuf],
+pub(crate) fn verify_stage<'a>(
+    sources: &'a [Root],
     plan: &Plan,
     inventory: &Inventory,
     output: &Dir,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<(BuildReport, GuardedScan)> {
+) -> io::Result<(BuildReport, GuardedScan<'a>)> {
     check()?;
     let (mut report, scan) = verify_bundle(sources, plan, inventory, output, false, |output| {
         verify_guarded(sources, plan, output, &check)
@@ -688,7 +683,15 @@ pub fn verify_completed_with_cancel(
         }
     };
     check()?;
-    inventory::validate_roots(sources, &[bundle.to_owned()]).map_err(local)?;
+    let bundle_root = Root::open(bundle, true).map_err(local)?;
+    if !bundle_root.missing.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "bundle directory not found",
+        ));
+    }
+    let sources =
+        inventory::checked_sources(sources, std::slice::from_ref(&bundle_root)).map_err(local)?;
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, &inventory.packages)?;
     if inventory.source_fingerprint != approved.source_fingerprint
@@ -696,7 +699,7 @@ pub fn verify_completed_with_cancel(
     {
         return Err(invalid("inventory differs from approved snapshot"));
     }
-    let bundle = Dir::open_ambient_dir(bundle, ambient_authority())?;
+    let bundle = bundle_root.dir;
     let saved = match bundle.symlink_metadata("manifest.json") {
         Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -727,18 +730,18 @@ pub fn verify_completed_with_cancel(
     }
     inventory::validate_overlay_mapping(inventory, &replacements).map_err(local)?;
     let (mut report, scan) = verify_bundle(
-        sources,
+        &sources,
         approved,
         inventory,
         &bundle,
         saved.is_some(),
         |output| {
             if full_source_hashes {
-                return verify_guarded(sources, approved, output, &check).map(Some);
+                return verify_guarded(&sources, approved, output, &check).map(Some);
             }
-            for root in sources {
-                let absolute = std::path::absolute(root)?;
-                let id = absolute
+            for root in &sources {
+                let id = root
+                    .spelling
                     .file_name()
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| invalid("invalid package ID"))?;
@@ -755,7 +758,7 @@ pub fn verify_completed_with_cancel(
                             .ok_or_else(|| {
                                 invalid(format!("missing texture inventory for {id}/{path}"))
                             })?;
-                        let src = open_source_file(root, path).map_err(local)?;
+                        let src = root.source_file(path).map_err(local)?;
                         compare(output, path, &src, Some(expected), &row.action, &check)?;
                     }
                 }
@@ -792,5 +795,8 @@ pub fn verify_completed_with_cancel(
         }
     }
     check()?;
+    for root in &sources {
+        root.check_location().map_err(local)?;
+    }
     Ok(report)
 }
