@@ -1,5 +1,5 @@
 use super::{PIN, digest};
-use crate::inventory::{validate_roots, windows::final_path};
+use crate::inventory::{Root, check_disjoint, windows::final_path};
 use cap_tempfile::cap_std::fs::Dir;
 use std::{
     ffi::{CStr, CString, OsString, c_void},
@@ -307,7 +307,7 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
-    pub(super) fn new(sources: &[PathBuf]) -> io::Result<Self> {
+    pub(super) fn new(sources: &[Root]) -> io::Result<Self> {
         Self::from_folders(
             &known_folder(&FOLDERID_LocalAppData, "LocalAppData")?,
             || known_folder(&FOLDERID_Profile, "user profile"),
@@ -318,7 +318,7 @@ impl Workspace {
     fn from_folders(
         local: &Path,
         profile: impl FnOnce() -> io::Result<PathBuf>,
-        sources: &[PathBuf],
+        sources: &[Root],
     ) -> io::Result<Self> {
         let candidate = |path: &Path| {
             Self::try_local(path, sources).map_err(|e| {
@@ -351,7 +351,7 @@ impl Workspace {
             })
     }
 
-    fn try_local(parent_path: &Path, sources: &[PathBuf]) -> io::Result<Option<Self>> {
+    fn try_local(parent_path: &Path, sources: &[Root]) -> io::Result<Option<Self>> {
         if network_location(parent_path) {
             return Ok(None);
         }
@@ -364,7 +364,8 @@ impl Workspace {
         check_acl(&parent, &user, AclUse::Parent)?;
         let path = resolved.join(format!("msfs-downscale-{}", uuid::Uuid::new_v4()));
         // Also verifies the resolved volume GUID and directory identities.
-        validate_roots(sources, std::slice::from_ref(&path)).map_err(crate::build::local)?;
+        let workspace = Root::open(&path, true).map_err(crate::build::local)?;
+        check_disjoint(sources, &[workspace]).map_err(crate::build::local)?;
 
         let sddl = CString::new(format!(
             "O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
@@ -426,7 +427,7 @@ mod tests {
     #[test]
     fn launches_the_locked_override_in_place() {
         let f = Fixture::new();
-        let sources = [f.package("synthetic", &[])];
+        let sources = [Root::open(&f.package("synthetic", &[]), false).unwrap()];
         let install = Workspace::new(&sources).unwrap();
         let exe = install.path().join("renamed tool.EXE");
         fs::write(&exe, IMAGE).unwrap();
@@ -482,7 +483,7 @@ mod tests {
     #[test]
     fn chooses_only_a_local_safe_parent() {
         let f = Fixture::new();
-        let sources = [f.package("synthetic", &[])];
+        let sources = [Root::open(&f.package("synthetic", &[]), false).unwrap()];
         let root = Workspace::new(&sources).unwrap();
         let network = Path::new(r"\\synthetic.invalid\redirected\LocalAppData");
         let profile = root.path().join("profile");
@@ -497,7 +498,7 @@ mod tests {
         let err = Workspace::from_folders(
             network,
             || Ok(profile.clone()),
-            std::slice::from_ref(&profile),
+            &[Root::open(&profile, false).unwrap()],
         )
         .err()
         .unwrap()
@@ -552,7 +553,7 @@ mod tests {
     #[test]
     fn rejects_alias_into_source_before_writing() {
         let f = Fixture::new();
-        let sources = [f.package("synthetic", &[])];
+        let sources = [Root::open(&f.package("synthetic", &[]), false).unwrap()];
         let root = Workspace::new(&sources).unwrap();
         let source = root.path().join("private-source");
         fs::create_dir(&source).unwrap();
@@ -569,7 +570,7 @@ mod tests {
         let err = Workspace::from_folders(
             &alias,
             || panic!("unexpected fallback"),
-            std::slice::from_ref(&source),
+            &[Root::open(&source, false).unwrap()],
         )
         .err()
         .unwrap();
@@ -581,7 +582,7 @@ mod tests {
     #[test]
     fn reports_locked_workspace_on_close_and_on_failed_prepare() {
         let f = Fixture::new();
-        let sources = [f.package("synthetic", &[])];
+        let sources = [Root::open(&f.package("synthetic", &[]), false).unwrap()];
         let work = Workspace::new(&sources).unwrap();
         for fail_prepare in [false, true] {
             let mut path = PathBuf::new();

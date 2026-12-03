@@ -1,5 +1,5 @@
-use super::Dir;
-use std::{ffi::OsStr, io, path::Path};
+use super::{Dir, Root};
+use std::{ffi::OsStr, io};
 
 // `name` is one validated, previously missing component. Concurrent builders may
 // create the same shared parent; never follow a link they leave in its place.
@@ -27,79 +27,22 @@ pub(super) fn create_or_open_child(parent: &Dir, name: &OsStr) -> io::Result<Dir
 
 #[cfg(windows)]
 pub(super) fn create_or_open_child(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
-    use std::os::windows::{
-        ffi::OsStrExt,
-        fs::MetadataExt,
-        io::{AsRawHandle, FromRawHandle},
-    };
-    use windows_sys::{
-        Wdk::{
-            Foundation::OBJECT_ATTRIBUTES,
-            Storage::FileSystem::{
-                FILE_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
-                FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
-            },
-        },
-        Win32::{
-            Foundation::{
-                OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
-            },
-            Storage::FileSystem::{
-                FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            },
-            System::IO::IO_STATUS_BLOCK,
-        },
-    };
-    let mut wide: Vec<_> = name.encode_wide().collect();
-    let bytes = u16::try_from(size_of_val(wide.as_slice()))
-        .map_err(|_| io::Error::other("directory name too long"))?;
-    let name = UNICODE_STRING {
-        Length: bytes,
-        MaximumLength: bytes,
-        Buffer: wide.as_mut_ptr(),
-    };
-    let attributes = OBJECT_ATTRIBUTES {
-        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: parent.as_raw_handle(),
-        ObjectName: &name,
-        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        ..Default::default()
-    };
-    let mut handle = std::ptr::null_mut();
-    // NT accepts a single component relative to a live directory handle. Keep the
-    // counted name and outputs live through this synchronous create/open.
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            FILE_GENERIC_READ,
-            &attributes,
-            &mut IO_STATUS_BLOCK::default(),
-            std::ptr::null(),
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_OPEN_IF,
-            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
-            std::ptr::null(),
-            0,
-        )
-    };
-    if status < 0 {
-        return Err(io::Error::from_raw_os_error(
-            unsafe { RtlNtStatusToDosError(status) } as i32,
-        ));
-    }
-    // NtCreateFile returned a new owned handle.
-    let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other(
-            "writable directory replaced with a reparse point",
-        ));
-    }
-    Ok(Dir::from_std_file(file))
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_OPEN_IF};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    crate::inventory::windows::open_relative(
+        parent,
+        name,
+        FILE_OPEN_IF,
+        FILE_DIRECTORY_FILE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
+    .map(Dir::from_std_file)
 }
 
-pub(super) fn check_directory(dir: &Dir, path: &Path) -> io::Result<()> {
-    if !crate::inventory::same_directory(dir, path)? {
+pub(super) fn check_directory(dir: &Dir, root: &Root) -> io::Result<()> {
+    if std::fs::canonicalize(&root.spelling)? != root.existing.join(&root.missing)
+        || !crate::inventory::same_directory(dir, &root.spelling)?
+    {
         return Err(io::Error::other("writable directory changed during build"));
     }
     Ok(())

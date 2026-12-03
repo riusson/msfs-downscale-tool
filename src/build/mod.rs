@@ -3,9 +3,9 @@ mod platform;
 
 use crate::converter::{Converter, ConverterInput};
 use crate::formats::ktx2::{Ktx2, mip_payload_bytes};
-use crate::inventory::{self, InventoryError, Root, open_source_file, validate_roots};
+use crate::inventory::{self, InventoryError, Root};
 use crate::models::{BuildReport, Inventory, Plan, TextureAction};
-use crate::planning::aggressive_snapshot;
+use crate::planning::snapshot_from_roots;
 use crate::validation;
 use cap_tempfile::{
     TempDir,
@@ -98,19 +98,10 @@ pub(crate) fn filetime(meta: &cap_tempfile::cap_std::fs::Metadata) -> io::Result
 // Use the contributing manifests' highest declared minimum, comparing version
 // components numerically. Do not copy vendor metadata into the overlay.
 pub(crate) fn game_version(
-    root: &Path,
+    root: &Root,
     inventory: &crate::models::SourceFile,
 ) -> io::Result<Option<(Vec<u32>, String)>> {
-    read_game_version(
-        open_source_file(root, "manifest.json").map_err(local)?,
-        inventory,
-    )
-}
-
-fn read_game_version(
-    file: File,
-    inventory: &crate::models::SourceFile,
-) -> io::Result<Option<(Vec<u32>, String)>> {
+    let file = root.source_file("manifest.json").map_err(local)?;
     let mut bytes = Vec::new();
     file.take(inventory.size.saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -233,7 +224,7 @@ fn materialize(root: &Root) -> io::Result<Dir> {
     for name in root.missing.iter() {
         dir = platform::create_or_open_child(&dir, name)?;
     }
-    platform::check_directory(&dir, &root.spelling)?;
+    platform::check_directory(&dir, root)?;
     Ok(dir)
 }
 
@@ -458,7 +449,8 @@ fn build(
     let name = destination
         .file_name()
         .ok_or_else(|| invalid("missing destination name"))?;
-    let parent_path = &parent_root.spelling;
+    let recheck_roots =
+        || inventory::check_disjoint(&held_sources, &inventory::writable_roots(&writable)?);
     let check = |checkpoint| {
         if cancelled(checkpoint) {
             Err(io::Error::other("build cancelled"))
@@ -476,7 +468,7 @@ fn build(
 
     check(BuildPhase::CheckingPlan)?;
     let (fresh, inventory) =
-        aggressive_snapshot(sources, max_dimension, on_chunk).map_err(|e| match e {
+        snapshot_from_roots(&held_sources, max_dimension, on_chunk).map_err(|e| match e {
             crate::planning::PlanError::Scan(e) => invalid_input(e.local_detail()),
             _ => invalid_input(e.to_string()),
         })?;
@@ -497,10 +489,10 @@ fn build(
             Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
     check(BuildPhase::Staging)?;
-    validate_roots(sources, &writable).map_err(local)?;
+    recheck_roots().map_err(local)?;
     let work = materialize(&work_root)?;
     let parent = materialize(&parent_root)?;
-    validate_roots(sources, &writable).map_err(local)?;
+    recheck_roots().map_err(local)?;
     check_publish_volume(&work, &parent)?;
     let output_space = Space {
         path: &writable[1],
@@ -508,7 +500,7 @@ fn build(
         available: available(&work)?,
     };
     let converter = if let Some(input) = converter {
-        Some(input.prepare(sources, &work, |dir, exe| {
+        Some(input.prepare(&held_sources, &work, |dir, exe| {
             #[cfg(windows)]
             let path = crate::inventory::windows::final_path(
                 &dir.try_clone()?.into_std_file(),
@@ -558,7 +550,7 @@ fn build(
     })?;
     cleanup?;
     let (mut report, verified_sources) =
-        validation::verify_stage(sources, &fresh, &inventory, &output, || {
+        validation::verify_stage(&held_sources, &fresh, &inventory, &output, || {
             check(BuildPhase::Verifying)
         })?;
     if report.resized_sha256 != resized {
@@ -569,9 +561,9 @@ fn build(
         report.validation.native_converter = crate::models::ValidationStatus::Passed;
     }
     let save_records = || -> io::Result<_> {
-        validate_roots(sources, &writable).map_err(local)?;
+        recheck_roots().map_err(local)?;
         let logs = materialize(&logs_root)?;
-        validate_roots(sources, &writable).map_err(local)?;
+        recheck_roots().map_err(local)?;
         let records = private_temp_dir(&logs)?;
         write_json(&records, "plan.json", &fresh)?;
         write_json(&records, "build-report.json", &report)?;
@@ -589,10 +581,11 @@ fn build(
         .map_err(local)?;
     platform::publish(&stage, output, &parent, name, || {
         check(BuildPhase::BeforePublish)?;
-        validate_roots(sources, &writable).map_err(local)?;
-        platform::check_directory(&work, &writable[1])?;
-        platform::check_directory(&logs, &log_path)?;
-        platform::check_directory(&parent, parent_path)
+        recheck_roots().map_err(local)?;
+        platform::check_directory(&work, &work_root)?;
+        platform::check_directory(&logs, &logs_root)?;
+        platform::check_directory(&parent, &parent_root)?;
+        verified_sources.check_roots().map_err(local)
     })
     .map_err(|e| {
         io::Error::new(
@@ -685,10 +678,7 @@ fn write_package(
         }
         if package.required_dependency || layout.len() != previous_count {
             dependencies.insert(id.to_owned(), &package.package_version);
-            minimum = minimum.max(read_game_version(
-                source.source_file("manifest.json").map_err(local)?,
-                &package.files["manifest.json"],
-            )?);
+            minimum = minimum.max(game_version(source, &package.files["manifest.json"])?);
         }
     }
     layout.sort_unstable_by_key(|e| e.path);
