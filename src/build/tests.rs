@@ -769,10 +769,10 @@ fn replaced_source_root_aborts_after_stamps_and_before_publication() {
 fn building_from_readable_files_does_not_require_listing_the_package_directory() {
     let f = Fixture::new();
     let source = base(&f);
-    let acl = |args: &[&str]| {
+    let acl = |path: &Path, args: &[&str]| {
         assert!(
             std::process::Command::new("icacls")
-                .arg(&source)
+                .arg(path)
                 .args(args)
                 .status()
                 .unwrap()
@@ -780,7 +780,7 @@ fn building_from_readable_files_does_not_require_listing_the_package_directory()
         );
     };
     // Directory-only deny; file ACLs and traversal rights remain intact.
-    acl(&["/deny", "*S-1-1-0:(RD)"]);
+    acl(&source, &["/deny", "*S-1-1-0:(RD)"]);
     let listing = fs::read_dir(&source);
     let sources = std::slice::from_ref(&source);
     let result = plan_aggressive(sources, 8)
@@ -790,9 +790,21 @@ fn building_from_readable_files_does_not_require_listing_the_package_directory()
                 false
             })
         });
-    acl(&["/remove:d", "*S-1-1-0"]);
+    let moved = f.0.join("renamed");
+    let renames = Root::open(&source, false).map(|held| {
+        let while_held = fs::rename(&source, &moved);
+        drop(held);
+        (while_held, fs::rename(&source, &moved))
+    });
+    acl(
+        if moved.exists() { &moved } else { &source },
+        &["/remove:d", "*S-1-1-0"],
+    );
     assert_eq!(listing.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(result.unwrap().written_textures, 1);
+    let (while_held, after_drop) = renames.unwrap();
+    assert!(while_held.is_err(), "held source directory was renamed");
+    after_drop.unwrap();
 }
 
 #[cfg(unix)]

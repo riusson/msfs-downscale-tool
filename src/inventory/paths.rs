@@ -117,16 +117,30 @@ pub(crate) struct Root {
 }
 
 pub(crate) fn same_directory(dir: &Dir, path: &Path) -> std::io::Result<bool> {
-    let held = dir.try_clone()?.into_std_file();
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, CWD, Statx, StatxFlags, statx};
+        let fields = StatxFlags::MNT_ID | StatxFlags::INO;
+        let identity = |s: Statx| {
+            if s.stx_mask & fields.bits() != fields.bits() {
+                return Err(std::io::Error::other("cannot identify directory and mount"));
+            }
+            Ok((s.stx_dev_major, s.stx_dev_minor, s.stx_ino, s.stx_mnt_id))
+        };
+        let held = statx(dir, "", AtFlags::EMPTY_PATH, fields)?;
+        let selected = statx(CWD, path, AtFlags::empty(), fields)?;
+        Ok(identity(held)? == identity(selected)?)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::os::unix::fs::MetadataExt;
         let id = |m: fs::Metadata| (m.dev(), m.ino());
-        Ok(id(held.metadata()?) == id(fs::metadata(path)?))
+        Ok(id(dir.try_clone()?.into_std_file().metadata()?) == id(fs::metadata(path)?))
     }
     #[cfg(windows)]
     {
         use super::windows::{directory, identity};
+        let held = dir.try_clone()?.into_std_file();
         Ok(identity(&held)? == identity(&directory(path)?)?)
     }
 }

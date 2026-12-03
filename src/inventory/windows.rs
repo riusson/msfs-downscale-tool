@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetDriveTypeW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileIdInfo, GetDriveTypeW,
     GetFileInformationByHandleEx, GetFinalPathNameByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 use windows_sys::Win32::System::WindowsProgramming::{
@@ -20,16 +20,24 @@ use windows_sys::Win32::System::WindowsProgramming::{
 };
 
 pub(crate) fn directory(path: &Path) -> io::Result<File> {
-    open_directory(path, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+    open_directory(
+        path,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
 }
 
 pub(super) fn source_directory(path: &Path) -> io::Result<File> {
-    open_directory(path, FILE_SHARE_READ | FILE_SHARE_WRITE)
+    open_directory(
+        path,
+        FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
 }
 
-fn open_directory(path: &Path, sharing: u32) -> io::Result<File> {
+fn open_directory(path: &Path, access: u32, sharing: u32) -> io::Result<File> {
     let directory = File::options()
-        .access_mode(FILE_READ_ATTRIBUTES)
+        .access_mode(access)
         .share_mode(sharing)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
