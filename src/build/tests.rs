@@ -129,6 +129,67 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
 }
 
 #[test]
+fn resize_rejects_changed_payload_after_scan_before_conversion() {
+    let f = Fixture::new();
+    let mut bytes = ktx2::texture(142, 32, 16, 1, &[]);
+    let sources = [f.package("synthetic", &[(TEXTURE, &bytes)])];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let err = build(
+        &sources,
+        (8, &plan_id(&plan).unwrap()),
+        &dest,
+        &work,
+        || {
+            // Backend selection happens after the build's fresh inventory scan.
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(sources[0].join(TEXTURE), &bytes)?;
+            Ok(ConverterInput::Fake(|_, _| {
+                panic!("converted changed input")
+            }))
+        },
+        |_| false,
+        platform::available,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains(TEXTURE), "{err}");
+    assert!(err.to_string().contains("SHA-256"), "{err}");
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(windows)]
+fn verified_resize_source_denies_write_and_delete_through_dds_export() {
+    let f = Fixture::new();
+    let sources = [f.package(
+        "synthetic",
+        &[(TEXTURE, &ktx2::texture(142, 32, 16, 1, &[]))],
+    )];
+    let (_, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let path = sources[0].join(TEXTURE);
+    let input = open_source_file(&sources[0], TEXTURE).unwrap();
+    let mut src = read_resize_source(
+        input,
+        &inventory.packages["synthetic"].files[TEXTURE],
+        &|| Ok(()),
+    )
+    .unwrap();
+    src.write_dds_input(0, io::sink()).unwrap();
+    for err in [
+        File::options().write(true).open(&path).unwrap_err(),
+        fs::remove_file(&path).unwrap_err(),
+    ] {
+        assert_eq!(err.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+    }
+    drop(src);
+    File::options().write(true).open(&path).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn resize_preflight_charges_only_the_simultaneous_dds_and_one_extraction() {
     let f = Fixture::new();
     let sources = [f.package(
