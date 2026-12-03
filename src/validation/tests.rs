@@ -103,6 +103,27 @@ fn earlier_flat_mip_only_pack_verifies_with_its_original_plan_id() {
 }
 
 #[test]
+fn flat_and_legacy_manifests_reject_positional_fields() {
+    for overlay in [Overlay::new(), Overlay::legacy()] {
+        edit(overlay.package.join("manifest.json"), |doc| {
+            *doc = json!([
+                doc["content_type"],
+                doc["description"],
+                doc["msfs_downscale_resized_sha256"],
+                doc["package_version"],
+                doc["dependencies"],
+                doc["package_order_hint"],
+                doc["minimum_game_version"],
+                doc["total_package_size"],
+            ]);
+        });
+        let err = overlay.verify(false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("manifest.json"), "{err}");
+    }
+}
+
+#[test]
 fn early_report_read_requires_a_regular_file_in_the_bundle() {
     let overlay = Overlay::legacy();
     let report = overlay.bundle.join("build-report.json");
