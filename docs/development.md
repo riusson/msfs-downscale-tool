@@ -19,7 +19,7 @@ cargo test --locked --workspace
 
 These plain Cargo builds omit the bundled converter. Help, preview and mip-only builds need no converter; a Windows development build can use `build --texconv PATH` with the pinned version for resizing. The first build needs access to the crates in `Cargo.lock` unless they are already cached. Tests use synthetic data.
 
-To run both platforms from Arch without installing Rust on the host, see [Local checks with Podman and WinBoat](arch-winboat.md).
+Before merging a PR, follow [Local checks with Podman and WinBoat](arch-winboat.md) for GUI-enabled tests on both platforms and the additional native checks for packaging or converter changes.
 
 ## Desktop interface
 
@@ -56,7 +56,7 @@ Use synthetic packages on a spaced Unicode path. Preview at 2K, build a new bund
 
 ### Portable Windows build
 
-On the **Actions → Rust CI** page, open a successful `master` run or select **Run workflow** to build the chosen branch. The Windows job also runs on pull requests. Its artifact is available for seven days; the name identifies the Cargo version, Windows x64, source commit and run attempt. These are unsigned test builds, not public releases.
+On the **Actions → Rust CI** page, select **Run workflow** and choose the branch to build. Open the successful run and download its Windows GUI artifact within seven days. The name identifies the Cargo version, Windows x64, source commit and run attempt. These are unsigned test builds, not public releases.
 
 Extract the ZIP. It contains only `msfs-downscale-gui-v<version>-windows-x64.exe` and its matching `.exe.sha256` file. The run summary gives the SHA-256 of the **executable**. To verify version 0.1.0, for example, compare that value with `Get-FileHash .\msfs-downscale-gui-v0.1.0-windows-x64.exe -Algorithm SHA256` in PowerShell.
 
@@ -131,6 +131,8 @@ The scaffold tests cover the serialized models and CLI arguments. Extend the por
 Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive volume, long-path and GUI tests belong on Windows. Keep the shared engine buildable on Linux; check for Windows tools only when requesting the corresponding capability.
 
 ## GitHub Actions coverage
+
+Hosted checks run only on manual dispatch. Pushing a commit, opening a PR or merging to `master` does not start a build.
 
 [Rust CI](../.github/workflows/ci.yml) runs the documented Cargo commands on fresh GitHub-hosted Ubuntu and Windows MSVC runners. The portable checkout includes only the Cargo manifests, Rust sources and synthetic tests. The job fetches the locked crates before running Cargo offline. Tests must generate their own inputs without network access or account credentials. Do not add private installs, `vendor/`, reference scripts or user-supplied paths to the job. The read-only checkout credential is not persisted. Only the packaging job uploads the two files listed above; never include private paths or inventories in diagnostics.
 
