@@ -97,9 +97,35 @@ struct LayoutEntry {
     size: u64,
 }
 
-fn parse_metadata<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &str) -> Result<T> {
-    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
-        .map_err(|_| InventoryError::at("invalid package JSON or missing required field", path))
+pub(crate) fn source_manifest_text(bytes: &[u8]) -> Result<&str> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| InventoryError::at("invalid UTF-8", "manifest.json"))?;
+    if !text.trim_start().starts_with('{') {
+        return Err(InventoryError::at(
+            "expected a JSON object",
+            "manifest.json",
+        ));
+    }
+    Ok(text)
+}
+
+fn parse_manifest_fields<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+    serde_json::from_str(text).map_err(|_| {
+        InventoryError::at(
+            "invalid package JSON or missing required field",
+            "manifest.json",
+        )
+    })
+}
+
+fn parse_layout(bytes: &[u8]) -> Result<Layout> {
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).map_err(|_| {
+        InventoryError::at(
+            "invalid package JSON or missing required field",
+            "layout.json",
+        )
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -255,7 +281,7 @@ pub fn package_title(root: &Path) -> Result<Option<String>> {
         #[serde(default, deserialize_with = "display_title")]
         title: Option<String>,
     }
-    let label: Label = parse_metadata(&bytes, path)?;
+    let label: Label = parse_manifest_fields(source_manifest_text(&bytes)?)?;
     Ok(label.title)
 }
 
@@ -386,17 +412,17 @@ impl<'a> Package<'a> {
         };
         let manifest: Manifest = {
             let bytes = metadata("manifest.json", FileKind::Manifest)?;
-            let manifest: Manifest = parse_metadata(&bytes, "manifest.json")?;
+            let text = source_manifest_text(&bytes)?;
+            let manifest: Manifest = parse_manifest_fields(text)?;
             if let Some(id) = family_member {
-                discovery::validate_manifest(id, &bytes, &manifest.package_version)?;
+                discovery::validate_manifest(id, text, &manifest.package_version)?;
             }
             manifest
         };
         if manifest.package_version.trim().is_empty() {
             return Err(InventoryError::at("empty package version", "manifest.json"));
         }
-        let layout: Layout =
-            parse_metadata(&metadata("layout.json", FileKind::Layout)?, "layout.json")?;
+        let layout = parse_layout(&metadata("layout.json", FileKind::Layout)?)?;
         if family_member.is_some() && layout.content.is_empty() {
             return Err(InventoryError::at(
                 "empty Fenix package layout",
