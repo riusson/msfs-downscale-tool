@@ -64,7 +64,11 @@ fn exchange(parent: &Dir, name: &str, scratch: &Dir) -> io::Result<()> {
 
 // Probe each participating filesystem before replacing the first installed file.
 pub(super) fn probe(root: &Dir) -> io::Result<()> {
-    let temp = private_temp_dir(root)?;
+    let workspace = private_temp_dir(root)?;
+    // ReplaceFileW must be able to reopen the backup's parent. A Windows
+    // Workspace holds DELETE access for cleanup; use an ordinary child handle.
+    workspace.create_dir("probe")?;
+    let temp = workspace.open_dir("probe")?;
     write_bytes(&temp, "target", b"before")?;
     write_bytes(&temp, NEW, b"after")?;
     exchange(&temp, "target", &temp)?;
