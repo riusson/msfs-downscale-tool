@@ -4,7 +4,7 @@ mod platform;
 use crate::converter::{Converter, ConverterInput};
 use crate::formats::ktx2::{Ktx2, mip_payload_bytes};
 use crate::inventory::{self, InventoryError, Root};
-use crate::models::{BuildReport, Inventory, Plan, TextureAction};
+use crate::models::{BuildReport, Inventory, Plan, SourceFile, TextureAction};
 use crate::planning::snapshot_from_roots;
 use crate::validation;
 use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
@@ -13,7 +13,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -636,6 +636,32 @@ fn stage_file<'a>(
     stage().map_err(|e| io::Error::new(e.kind(), format!("stage {path}: {e}")))
 }
 
+fn read_resize_source(
+    mut input: File,
+    expected: &SourceFile,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<Ktx2<File>> {
+    if input.metadata()?.len() != expected.size {
+        return Err(invalid("resize source size changed since preview"));
+    }
+    input.rewind()?;
+    let mut hash = Sha256::new();
+    let mut remaining = expected.size;
+    let mut buf = [0; 64 * 1024];
+    while remaining > 0 {
+        check()?;
+        let len = remaining.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..len])?;
+        hash.update(&buf[..len]);
+        remaining -= len as u64;
+    }
+    if input.read(&mut buf[..1])? != 0 || format!("{:x}", hash.finalize()) != expected.sha256 {
+        return Err(invalid("resize source SHA-256 changed since preview"));
+    }
+    // Ktx2 rewinds and owns this handle, retaining its Windows lock through DDS export.
+    Ktx2::read(input)
+}
+
 fn write_package(
     sources: &[Root],
     fresh: &Plan,
@@ -665,26 +691,24 @@ fn write_package(
                 continue;
             }
             check()?;
-            let item = stage_file(source, output, path, |input, file| {
-                let mut src = Ktx2::read(input)?;
-                match row.action {
-                    TextureAction::RetainMipTail { first_level, .. } => {
-                        src.write_mip_tail(first_level, file)
-                    }
-                    TextureAction::Resize {
-                        source_level,
-                        target,
-                        mip_count,
-                    } => {
-                        let surface = src.surface(target, mip_count)?;
-                        let hash = converter
-                            .ok_or_else(|| invalid("missing resize backend"))?
-                            .resize(src, source_level, surface, stage, file, &check)?;
-                        resized.insert(path.clone(), hash);
-                        Ok(())
-                    }
-                    _ => Err(invalid("unexpected replacement method")),
+            let item = stage_file(source, output, path, |input, file| match row.action {
+                TextureAction::RetainMipTail { first_level, .. } => {
+                    Ktx2::read(input)?.write_mip_tail(first_level, file)
                 }
+                TextureAction::Resize {
+                    source_level,
+                    target,
+                    mip_count,
+                } => {
+                    let src = read_resize_source(input, &package.files[path], &check)?;
+                    let surface = src.surface(target, mip_count)?;
+                    let hash = converter
+                        .ok_or_else(|| invalid("missing resize backend"))?
+                        .resize(src, source_level, surface, stage, file, &check)?;
+                    resized.insert(path.clone(), hash);
+                    Ok(())
+                }
+                _ => Err(invalid("unexpected replacement method")),
             })?;
             layout.push(item);
             if let Some(sidecar) = &package.files[path].sidecar {
