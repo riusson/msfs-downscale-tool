@@ -120,11 +120,7 @@ pub(crate) fn game_version(
     ) -> Result<Option<String>, D::Error> {
         String::deserialize(de).map(Some)
     }
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let text = std::str::from_utf8(bytes).map_err(|_| invalid("manifest.json: invalid UTF-8"))?;
-    if !text.trim_start().starts_with('{') {
-        return Err(invalid("manifest.json: expected a JSON object"));
-    }
+    let text = inventory::source_manifest_text(&bytes).map_err(local)?;
     let manifest: Manifest = serde_json::from_str(text)
         .map_err(|_| invalid("manifest.json: invalid JSON or invalid minimum_game_version"))?;
     let Some(text) = manifest.minimum_game_version else {

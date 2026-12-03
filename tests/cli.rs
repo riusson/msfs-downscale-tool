@@ -263,6 +263,45 @@ fn missing_layout_entries_are_excluded_through_build_and_verify() {
 }
 
 #[test]
+fn preview_requires_a_utf8_manifest_object_and_build_accepts_its_bom() {
+    let f = Fixture::new();
+    let source = f.package(
+        "base",
+        &[("wing.ktx2", &ktx2::texture(142, 4096, 8, 3, &[]))],
+    );
+    let manifest = source.join("manifest.json");
+    let bundle = f.0.join("bundle");
+    for (bytes, reason) in [
+        (&br#"["1.0"]"#[..], "object"),
+        (
+            &b"{\"package_version\":\"1.0\",\"notes\":\"\xff\"}"[..],
+            "UTF-8",
+        ),
+    ] {
+        fs::write(&manifest, bytes).unwrap();
+        let result = command("preview", &source, &bundle).output().unwrap();
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("manifest.json") && error.contains(reason),
+            "{error}"
+        );
+        assert!(!stdout(result, 3).contains("Plan ID:"));
+    }
+
+    fs::write(&manifest, "\u{feff}\r\n {\"package_version\":\"1.0\"}").unwrap();
+    let preview = stdout(command("preview", &source, &bundle).output().unwrap(), 0);
+    assert!(preview.contains("change wing.ktx2"));
+    stdout(
+        command("build", &source, &bundle)
+            .args(["--expect-plan", plan_id(&preview)])
+            .output()
+            .unwrap(),
+        0,
+    );
+    assert!(bundle.join("wing.ktx2").is_file());
+}
+
+#[test]
 fn manifest_version_stays_on_one_preview_line() {
     let f = Fixture::new();
     let source = f.package(
