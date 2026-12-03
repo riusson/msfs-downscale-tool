@@ -1,5 +1,7 @@
 //! Confirmed, recoverable installed-file replacement. Overlay builds never enter here.
 mod files;
+mod retire;
+pub use retire::{Retirement, retire_previous, review_retirement};
 mod swap;
 #[cfg(test)]
 mod tests;
@@ -18,6 +20,7 @@ pub struct ReplacementPreview {
     pub backup_bytes: u64,
     pub staging_bytes: u64,
     pub converter_bytes: u64,
+    pub retention: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,6 +104,7 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
         backup_bytes: 0,
         staging_bytes: 0,
         converter_bytes: 0,
+        retention: Vec::new(),
     };
     let mut target_roots = Vec::new();
     for root in roots {
@@ -191,6 +195,21 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
             preview.staging_bytes = preview
                 .staging_bytes
                 .saturating_add(inventory.packages[id].files["layout.json"].size);
+            #[cfg(target_os = "linux")]
+            {
+                let info = &inventory.packages[id];
+                let size = plan.packages[id]
+                    .iter()
+                    .filter(|(_, row)| row.action.writes_texture())
+                    .fold(
+                        info.files["layout.json"]
+                            .size
+                            .saturating_add(info.files["manifest.json"].size),
+                        |sum, (path, _)| sum.saturating_add(info.files[path].size),
+                    );
+                let root = &transaction.packages[id].root;
+                preview.retention.push(format!("{id}: keep up to {size} displaced bytes on apply in {}. Restore also retains the displaced files. Remove manually only after all writers close.", swap::retention_path(root).display()));
+            }
         }
         if preview.converter_bytes > 0
             && let Err(e) = converter_formats(None)
@@ -216,14 +235,40 @@ fn paths(selection: &Selection, state: &Path) -> io::Result<(Vec<Root>, [Root; 3
     let work = selection.output.with_file_name(".msfs-downscale-staging");
     let sources = selection.sources()?;
     let result = prepare_roots(&sources, &selection.output, &work, state)?;
+    #[cfg(target_os = "linux")]
+    validate_retention(
+        &result.0,
+        &[selection.output.clone(), work, state.to_owned()],
+    )?;
     if result.1[2].missing.as_os_str().is_empty() {
-        protect_backups(&result.1[2].dir, &replacement_paths(&sources, selection))?;
+        protect_backups(&result.1[2].dir, &replacement_paths(&result.0, selection))?;
     }
     Ok(result)
 }
 
-fn replacement_paths(sources: &[PathBuf], selection: &Selection) -> Vec<PathBuf> {
-    let mut paths = sources.to_vec();
+#[cfg(target_os = "linux")]
+fn validate_retention(roots: &[Root], other: &[PathBuf]) -> io::Result<()> {
+    let mut paths = retention_paths(roots);
+    paths.extend_from_slice(other);
+    inventory::check_disjoint(roots, &inventory::writable_roots(&paths).map_err(local)?)
+        .map_err(local)
+}
+
+#[cfg(target_os = "linux")]
+fn retention_paths(roots: &[Root]) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = roots
+        .iter()
+        .map(|r| swap::retention_path(&r.existing))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn replacement_paths(roots: &[Root], selection: &Selection) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = roots.iter().map(|r| r.spelling.clone()).collect();
+    #[cfg(target_os = "linux")]
+    paths.extend(retention_paths(roots));
     paths.extend([
         selection.output.clone(),
         selection.output.with_file_name(".msfs-downscale-staging"),
@@ -371,7 +416,7 @@ fn apply_with_state(
     let state_root = state;
     let state = materialize(&state_root)?;
     let _lock = lock(&state, false)?;
-    protect_backups(&state, &replacement_paths(&selection.sources()?, selection))?;
+    protect_backups(&state, &replacement_paths(&roots, selection))?;
     if active(&state, &roots)?.is_some() {
         return Err(invalid(
             "restore the existing replacement before starting another",
@@ -566,9 +611,10 @@ fn stage_package(
         check,
     )?;
     let mut layout = read_json(root, "layout.json", &info.files["layout.json"])?;
-    let rows = layout["content"]
-        .as_array_mut()
-        .ok_or_else(|| invalid("invalid layout content"))?;
+    let rows = layout
+        .get_mut("content")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| invalid("layout.json: expected a named content array"))?;
     let mut reduction = 0i128;
     for row in rows.iter_mut() {
         let path = row["path"]
@@ -785,10 +831,18 @@ fn install(
             available: platform::available(&job.root.dir)?,
         }
         .check("atomic replacement")?;
-        *used = used.saturating_add(job.after.size.saturating_sub(job.before.size));
+        let growth = if cfg!(target_os = "linux") {
+            job.after.size
+        } else {
+            job.after.size.saturating_sub(job.before.size)
+        };
+        *used = used.saturating_add(growth);
     }
     for root in roots {
         if jobs.iter().any(|j| std::ptr::eq(j.root, root)) {
+            #[cfg(target_os = "linux")]
+            swap::probe(&swap::retention(root)?)?;
+            #[cfg(not(target_os = "linux"))]
             swap::probe(&root.dir)?;
         }
     }
@@ -825,6 +879,21 @@ fn restore_with_state(
     cancelled: impl Fn() -> bool,
     state_path: &Path,
 ) -> io::Result<PathBuf> {
+    with_active(source, state_path, |roots, state, name, record| {
+        #[cfg(target_os = "linux")]
+        protect_backups(state, &retention_paths(roots))?;
+        install(roots, &record, None, &checked(&cancelled), state, name)?;
+        state.remove_file(name)?;
+        sync_dir(state)?;
+        Ok(record.backup)
+    })
+}
+
+fn with_active<T>(
+    source: &Path,
+    state_path: &Path,
+    run: impl FnOnce(&[Root], &Dir, &str, Transaction) -> io::Result<T>,
+) -> io::Result<T> {
     let sources = inventory::discover_packages(source).map_err(local)?;
     let state = Root::open(state_path, true).map_err(local)?;
     let roots =
@@ -839,9 +908,7 @@ fn restore_with_state(
         .ok_or_else(|| invalid("no active replacement for this package"))?;
     inventory::validate_roots(&sources, &[state.spelling.clone(), record.backup.clone()])
         .map_err(local)?;
-    let check = checked(&cancelled);
-    install(&roots, &record, None, &check, &state.dir, &name)?;
-    state.dir.remove_file(name)?;
-    sync_dir(&state.dir)?;
-    Ok(record.backup)
+    #[cfg(target_os = "linux")]
+    validate_retention(&roots, &[state.spelling.clone(), record.backup.clone()])?;
+    run(&roots, &state.dir, &name, record)
 }

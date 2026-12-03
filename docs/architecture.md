@@ -61,6 +61,8 @@ Before any installed write, verify and publish the complete backup and persist t
 
 Overlay builders hold the shared operation lock while writing; replacement and restore hold it exclusively. Compare proposed writable paths against all active backups. Each installed swap has a separate `.swap` intent naming the operation, target and private same-volume recovery directory. Linux exchanges names; Windows uses `ReplaceFileW` with a backup name. Check the displaced file’s identity and contents before cleanup. Restore reconciles an unfinished intent first; older transactions without an intent remain readable.
 
+Persist the workspace and empty file identities before copying the payload. A preparing intent permits removal only of that partial copy; a ready intent permits the exchange. Linux retains displaced inodes outside the installation even after a successful operation because an open writer can outlive an exchange. Retirement after reinstall archives the old transaction and pending intent before removing reinstalled members from the active record. Confirmation binds the review to the current folder identities.
+
 ## Scope of claims
 
 File size, estimated compressed texture payload and measured resident GPU memory are distinct. Reports must label them separately. No FPS guarantee. Third-party liveries, cabin/HD options and dynamic displays can affect results; do not infer full coverage solely from matching filenames.

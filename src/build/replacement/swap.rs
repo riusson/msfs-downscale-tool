@@ -17,6 +17,43 @@ struct Pending {
     scratch_id: String,
     before_id: String,
     new_id: String,
+    #[serde(default)]
+    preparing: bool,
+    #[serde(default)]
+    external: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn retention_path(root: &Path) -> PathBuf {
+    root.with_file_name(".msfs-downscale-retained")
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn retention(root: &Root) -> io::Result<Dir> {
+    let path = retention_path(&root.existing);
+    let parent = Root::open(
+        path.parent()
+            .ok_or_else(|| invalid("missing retention parent"))?,
+        false,
+    )
+    .map_err(local)?;
+    platform::check_writable_ancestry(&parent)?;
+    check_publish_volume(&parent.dir, &root.dir)?;
+    let dir = platform::create_or_open_child(&parent.dir, ".msfs-downscale-retained".as_ref())?;
+    let stat = rustix::fs::fstat(&dir)?;
+    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
+        return Err(invalid(format!(
+            "retention directory must be private and user-owned: {}",
+            path.display()
+        )));
+    }
+    sync_dir(&parent.dir)?;
+    // create_or_open_child returns O_PATH; enumeration needs a readable handle.
+    let readable = directory(&parent.dir, ".msfs-downscale-retained")?;
+    if identity(&readable)? != identity(&dir)? {
+        return Err(invalid("retention directory moved"));
+    }
+    Ok(readable)
 }
 
 fn exchange(parent: &Dir, name: &str, scratch: &Dir) -> io::Result<()> {
@@ -174,7 +211,22 @@ impl Journal<'_> {
             .rsplit_once('/')
             .unwrap_or(("", &pending.installed_path));
         let parent = directory(&root.dir, parent_path)?;
+        #[cfg(target_os = "linux")]
+        let external = if pending.external {
+            Some(retention(root)?)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let external: Option<Dir> = None;
+        let workspace = external.as_ref().unwrap_or(&parent);
         let location = root.existing.join(parent_path).join(&pending.scratch);
+        #[cfg(target_os = "linux")]
+        let location = if pending.external {
+            retention_path(&root.existing).join(&pending.scratch)
+        } else {
+            location
+        };
         let conflict = || {
             invalid(format!(
                 "conflict: {}; retained files: {}",
@@ -192,14 +244,14 @@ impl Journal<'_> {
         )?
         .map(|f| copy_hash(f, io::sink(), check))
         .transpose()?;
-        let Some(scratch) = optional(directory(&parent, &pending.scratch))? else {
+        let Some(scratch) = optional(directory(workspace, &pending.scratch))? else {
             // A crash after removing the empty directory but before clearing the intent.
             if current.as_ref() != Some(before) && current.as_ref() != Some(after) {
                 return Err(conflict());
             }
             return self.clear();
         };
-        let finish = || -> io::Result<()> {
+        let finish = || -> io::Result<bool> {
             if identity(&scratch)? != pending.scratch_id {
                 return Err(conflict());
             }
@@ -216,6 +268,13 @@ impl Journal<'_> {
                 }
                 let f = regular(&scratch, &name)?;
                 let id = file_identity(&f)?;
+                if pending.preparing {
+                    if name != NEW || id != pending.new_id {
+                        return Err(conflict());
+                    }
+                    verified.push(name);
+                    continue;
+                }
                 let bytes = copy_hash(f, io::sink(), check)?;
                 if id == pending.before_id && bytes == *before {
                     displaced = Some(name.clone());
@@ -254,12 +313,33 @@ impl Journal<'_> {
             }
             sync_dir(&parent)?;
             check()?;
+            #[cfg(target_os = "linux")]
+            if displaced.is_some() {
+                // Open writers can still change this inode after the hash above.
+                // Preserve its name, including when recovering a legacy in-package swap.
+                let keep = retention(root)?;
+                if !pending.external {
+                    let name = &pending.scratch;
+                    match workspace.hard_link(Path::new(name).join(NEW), &keep, name) {
+                        Ok(()) => (),
+                        Err(e)
+                            if e.kind() == io::ErrorKind::AlreadyExists
+                                && file_identity(&regular(&keep, name)?)? == pending.before_id => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                write_record(&keep, &format!("{}.json", pending.scratch), pending)?;
+                if pending.external {
+                    return Ok(true);
+                }
+            }
             for name in verified {
                 scratch.remove_file(name)?;
             }
-            sync_dir(&scratch)
+            sync_dir(&scratch)?;
+            Ok(false)
         };
-        context(
+        let retained = context(
             finish(),
             &format!(
                 "recover {} using {}",
@@ -268,8 +348,10 @@ impl Journal<'_> {
             ),
         )?;
         drop(scratch);
-        parent.remove_dir(&pending.scratch)?;
-        sync_dir(&parent)?;
+        if !retained {
+            workspace.remove_dir(&pending.scratch)?;
+            sync_dir(workspace)?;
+        }
         self.clear()
     }
 
@@ -290,22 +372,15 @@ impl Journal<'_> {
         platform::check_writable_ancestry(
             &Root::open(&job.root.existing.join(parent_path), false).map_err(local)?,
         )?;
-        let scratch = private_temp_dir(&parent)?;
+        #[cfg(target_os = "linux")]
+        let workspace = retention(job.root)?;
+        #[cfg(not(target_os = "linux"))]
+        let workspace = parent.try_clone()?;
+        let scratch = private_temp_dir(&workspace)?;
         let mut new = new_file(&scratch, NEW)?;
-        if copy_hash(input, &mut new, check)? != *job.after {
-            return Err(invalid("replacement input has changed"));
-        }
         let file = regular(&parent, name)?;
         let before_id = file_identity(&file)?;
-        new.set_modified(job.modified)?;
-        new.set_permissions(file.metadata()?.permissions())?;
-        new.sync_all()?;
-        let new_id = file_identity(&new)?;
-        drop(new);
-        if copy_hash(file, io::sink(), check)? != *job.before {
-            return Err(invalid("installed file changed before replacement"));
-        }
-        let pending = Pending {
+        let mut pending = Pending {
             package: job.package.into(),
             staged_path: job.staged_path.into(),
             installed_path: job.installed_path.into(),
@@ -313,17 +388,31 @@ impl Journal<'_> {
             scratch: scratch_name(&scratch)?,
             scratch_id: identity(&scratch)?,
             before_id,
-            new_id,
+            new_id: file_identity(&new)?,
+            preparing: true,
+            external: cfg!(target_os = "linux"),
         };
         sync_dir(&scratch)?;
-        sync_dir(&parent)?;
+        sync_dir(&workspace)?;
         write_record(self.state, &self.name, &pending)?;
         // From here on only verified recovery may delete contents of this directory.
         #[cfg(windows)]
         scratch.persist();
         #[cfg(not(windows))]
         drop(scratch.into_dir()?);
-        let scratch = directory(&parent, &pending.scratch)?;
+        let scratch = directory(&workspace, &pending.scratch)?;
+        if copy_hash(input, &mut new, check)? != *job.after {
+            return Err(invalid("replacement input has changed"));
+        }
+        new.set_modified(job.modified)?;
+        new.set_permissions(file.metadata()?.permissions())?;
+        new.sync_all()?;
+        drop(new);
+        if copy_hash(file, io::sink(), check)? != *job.before {
+            return Err(invalid("installed file changed before replacement"));
+        }
+        pending.preparing = false;
+        write_record(self.state, &self.name, &pending)?;
         if identity(&scratch)? != pending.scratch_id
             || !inventory::same_directory(&parent, &job.root.existing.join(parent_path))?
         {

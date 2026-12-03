@@ -388,6 +388,7 @@ fn updater_winning_the_final_lookup_is_retained_in_both_directions() {
         let race = || {
             if !fired.get()
                 && let Some(intent) = pending_swap(&state)
+                && intent["preparing"] == false
             {
                 let update = s.source.join("vendor-update");
                 fs::write(&update, b"updater contents").unwrap();
@@ -407,7 +408,7 @@ fn updater_winning_the_final_lookup_is_retained_in_both_directions() {
         };
         assert!(fired.get() && err.to_string().contains("conflict"), "{err}");
         let intent = pending_swap(&state).unwrap();
-        let retained = s.source.join(intent["scratch"].as_str().unwrap());
+        let retained = scratch_path(&s.source, &intent);
         let saved = fs::read_dir(&retained)
             .unwrap()
             .next()
@@ -418,6 +419,244 @@ fn updater_winning_the_final_lookup_is_retained_in_both_directions() {
         assert!(restore_with_state(&s.source, || false, &state).is_err());
         assert_eq!(fs::read(saved).unwrap(), b"updater contents");
         assert_eq!(fs::read(panel).unwrap(), untouched);
+    }
+}
+
+fn scratch_path(source: &Path, intent: &serde_json::Value) -> PathBuf {
+    let target = source.join(intent["installed_path"].as_str().unwrap());
+    let parent = target.parent().unwrap().to_owned();
+    #[cfg(target_os = "linux")]
+    let parent = if intent["external"] == true {
+        swap::retention_path(source)
+    } else {
+        parent
+    };
+    parent.join(intent["scratch"].as_str().unwrap())
+}
+
+#[test]
+fn positional_layout_fails_read_only_preview() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    for bad in [
+        json!([[{"path":"panel.ktx2","size":1}]]),
+        json!({"content":[["panel.ktx2",1]]}),
+    ] {
+        fs::write(s.source.join("layout.json"), bad.to_string()).unwrap();
+        let err = preview(&s, || false).err().unwrap();
+        assert!(err.to_string().contains("layout.json"), "{err}");
+        assert!(!s.output.exists());
+        assert!(!s.output.with_file_name(".msfs-downscale-staging").exists());
+    }
+}
+
+#[test]
+fn retirement_is_bound_to_the_reviewed_reinstall_and_preserves_backup() {
+    let f = Fixture::new();
+    let mut s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let snapshot =
+        |path: &Path| tree(&Root::open(path, false).unwrap().dir, None, &|| Ok(())).unwrap();
+    let backup = snapshot(&s.output);
+    fs::write(s.source.join("panel.ktx2"), b"ordinary update").unwrap();
+    let review = |confirmation: Option<&str>| {
+        retire::retirement(&s.source, &state, confirmation, &|| Ok(()))
+    };
+    assert!(review(None).is_err());
+    fs::rename(&s.source, f.0.join("old")).unwrap();
+    selection(&f);
+    assert!(restore_with_state(&s.source, || false, &state).is_err());
+    let first = review(None).unwrap();
+    fs::rename(&s.source, f.0.join("second-old")).unwrap();
+    selection(&f);
+    assert!(review(Some(&first.id)).is_err());
+    let current = snapshot(&s.source);
+    let r = review(None).unwrap();
+    assert!(r.summary.contains("aircraft") && r.summary.contains(s.output.to_str().unwrap()));
+    assert!(retire::retirement(&s.source, &state, Some(&r.id), &checked(&|| true)).is_err());
+    review(Some(&r.id)).unwrap();
+    assert!(state.join(format!("{}.retired", r.id)).is_file());
+    assert_eq!(snapshot(&s.source), current);
+    assert_eq!(snapshot(&s.output), backup);
+    s.output = f.0.join("fresh-backup");
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+}
+
+#[test]
+fn partial_reinstall_keeps_the_other_members_interrupted_swap_restorable() {
+    let f = Fixture::new();
+    let bytes = texture(133, 4096, 8, 2, &[]);
+    let make = |id: &str| {
+        let path = f.package(id, &[("panel.ktx2", &bytes)]);
+        let title = if id == "fnx-aircraft-320" {
+            "Fenix A320"
+        } else {
+            "Fenix A32X Common"
+        };
+        fs::write(path.join("manifest.json"),json!({"title":title,"creator":"Fenix Simulations","content_type":"AIRCRAFT","package_version":"1"}).to_string()).unwrap();
+        path
+    };
+    let a320 = make("fnx-aircraft-320");
+    let common = make("fnx-aircraft-a32x-common");
+    let s = Selection {
+        source: a320.clone(),
+        output: f.0.join("backup"),
+        cap: 2048,
+    };
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    let panel = a320.join("panel.ktx2");
+    assert!(
+        apply_with_state(
+            &s,
+            &p.id,
+            || fs::read(&panel).unwrap() != bytes,
+            |_| {},
+            &state,
+            platform::available
+        )
+        .is_err()
+    );
+    let pending = pending_swap(&state).unwrap();
+    fs::rename(common, f.0.join("old-common")).unwrap();
+    make("fnx-aircraft-a32x-common");
+    let r = retire::retirement(&a320, &state, None, &|| Ok(())).unwrap();
+    assert!(r.summary.contains("fnx-aircraft-320: keep active"));
+    retire::retirement(&a320, &state, Some(&r.id), &|| Ok(())).unwrap();
+    assert_eq!(pending_swap(&state).unwrap(), pending);
+    restore_with_state(&a320, || false, &state).unwrap();
+    assert_eq!(fs::read(panel).unwrap(), bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn late_writes_to_displaced_inodes_remain_named_after_apply_and_restore() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    let retained = swap::retention_path(&s.source);
+    assert!(
+        p.retention
+            .iter()
+            .any(|r| r.contains(retained.to_str().unwrap()))
+    );
+    let path = s.source.join("panel.ktx2");
+    let original = fs::read(&path).unwrap();
+    for restoring in [false, true] {
+        let mut writer = File::options().append(true).open(&path).unwrap();
+        if restoring {
+            restore_with_state(&s.source, || false, &state).unwrap();
+        } else {
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+        }
+        writer.write_all(b"late update").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let intent = fs::read_dir(&retained)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                if p.extension()? != "json" {
+                    return None;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&fs::read(p).unwrap()).unwrap();
+                (v["installed_path"] == "panel.ktx2" && v["restoring"] == restoring).then_some(v)
+            })
+            .next()
+            .unwrap();
+        assert!(
+            fs::read(scratch_path(&s.source, &intent).join("replacement"))
+                .unwrap()
+                .ends_with(b"late update")
+        );
+        assert_eq!(
+            fs::read(s.output.join("originals/aircraft/panel.ktx2")).unwrap(),
+            original
+        );
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn killed_during_payload_copy_recovers_in_both_directions() {
+    use std::{
+        io::BufRead,
+        process::{Command, Stdio},
+    };
+    const CHILD: &str = "MSFS_TEST_CRASH_ROOT";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(path);
+        let s = Selection {
+            source: root.join("aircraft"),
+            output: root.join("backup"),
+            cap: 2048,
+        };
+        let state = root.join("state");
+        let interrupt = || {
+            if let Some(intent) = pending_swap(&state)
+                && intent["preparing"] == true
+                && File::open(scratch_path(&s.source, &intent).join("replacement"))
+                    .is_ok_and(|f| f.metadata().unwrap().len() > 0)
+            {
+                println!("\nCOPY-IN-PROGRESS");
+                io::stdout().flush().unwrap();
+                let mut line = String::new();
+                io::stdin().read_line(&mut line).unwrap();
+                panic!("expected parent to kill child");
+            }
+            false
+        };
+        if s.output.exists() {
+            restore_with_state(&s.source, interrupt, &state).unwrap();
+        } else {
+            let p = preview(&s, || false).unwrap();
+            apply_with_state(&s, &p.id, interrupt, |_| {}, &state, platform::available).unwrap();
+        }
+        panic!("no partial copy observed");
+    }
+    for restoring in [false, true] {
+        let f = Fixture::new();
+        let bytes = texture(133, 4096, 512, 2, &[]);
+        let s = Selection {
+            source: f.package("aircraft", &[("panel.ktx2", &bytes)]),
+            output: f.0.join("backup"),
+            cap: 2048,
+        };
+        let state = f.0.join("state");
+        if restoring {
+            let p = preview(&s, || false).unwrap();
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "build::replacement::tests::killed_during_payload_copy_recovers_in_both_directions",
+                "--nocapture",
+            ])
+            .env(CHILD, &f.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(
+            io::BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .any(|l| l.unwrap().contains("COPY-IN-PROGRESS"))
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let intent = pending_swap(&state).unwrap();
+        let partial = scratch_path(&s.source, &intent);
+        let len = fs::metadata(partial.join("replacement")).unwrap().len();
+        assert!(len > 0 && len < bytes.len() as u64);
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert!(!partial.exists());
+        assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), bytes);
+        assert!(pending_swap(&state).is_none());
     }
 }
 

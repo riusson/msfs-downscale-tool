@@ -85,6 +85,7 @@ struct Desktop {
     replace: bool,
     worker: Option<Worker>,
     review: Option<Review>,
+    retirement: Option<String>,
     status: String,
     verified: bool,
     details_page: usize,
@@ -117,6 +118,7 @@ impl Desktop {
             replace: false,
             worker: None,
             review: None,
+            retirement: None,
             status: String::new(),
             verified: false,
             details_page: 0,
@@ -204,6 +206,10 @@ impl Desktop {
                             }
                         }
                         Ok(Outcome::FinishedReplacement(message)) => self.status = message,
+                        Ok(Outcome::Retirement(review)) => {
+                            self.status = review.summary;
+                            self.retirement = Some(review.id);
+                        }
                         Err(error) if self.replace => {
                             self.status = format!(
                                 "Could not finish: {error}. If replacement was interrupted, choose Restore originals."
@@ -229,6 +235,7 @@ impl Desktop {
     }
 
     fn invalidate(&mut self) {
+        self.retirement = None;
         self.review = None;
         self.verified = false;
         self.status.clear();

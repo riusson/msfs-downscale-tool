@@ -49,12 +49,15 @@ pub enum Task {
     PreviewReplacement,
     Replace(String),
     Restore,
+    ReviewRetirement,
+    Retire(String),
 }
 
 pub enum Outcome {
     Aircraft(Aircraft),
     Reviewed(Review),
     FinishedReplacement(String),
+    Retirement(msfs_downscale::build::replacement::Retirement),
     Verified { report: BuildReport, created: bool },
 }
 
@@ -153,14 +156,32 @@ impl Task {
     ) -> io::Result<Outcome> {
         let work = selection.output.with_file_name(".msfs-downscale-staging");
         match self {
+            Self::ReviewRetirement => {
+                msfs_downscale::build::replacement::review_retirement(&selection.source, cancelled)
+                    .map(Outcome::Retirement)
+            }
+            Self::Retire(id) => {
+                msfs_downscale::build::replacement::retire_previous(
+                    &selection.source,
+                    &id,
+                    cancelled,
+                )?;
+                Ok(Outcome::FinishedReplacement("Previous replacement record archived for the reinstalled folders. The backup and retained files are still available.".into()))
+            }
             Self::PreviewReplacement => {
                 progress("Inspecting installed textures and measuring full-folder backups…");
                 let p = msfs_downscale::build::replacement::preview(&selection, cancelled)?;
                 Ok(Outcome::Reviewed(Review {
                     id: p.id,
                     summary: format!(
-                        "Full backup: {} bytes. Staging: approximately {} bytes. Converter scratch: approximately {} bytes.",
-                        p.backup_bytes, p.staging_bytes, p.converter_bytes
+                        "Full backup: {} bytes. Staging: approximately {} bytes. Converter scratch: approximately {} bytes.{}",
+                        p.backup_bytes,
+                        p.staging_bytes,
+                        p.converter_bytes,
+                        p.retention
+                            .iter()
+                            .map(|line| format!("\n{line}"))
+                            .collect::<String>()
                     ),
                     packages: p.packages,
                     rows: p.rows,

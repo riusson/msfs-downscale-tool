@@ -181,6 +181,13 @@ impl Desktop {
                     if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Restore originals")).clicked() {
                         self.start(ui.ctx(), Task::Restore);
                     }
+                    if let Some(id) = self.retirement.clone() {
+                        if primary(ui, !busy, "Confirm retirement for the reinstalled folders") {
+                            self.start(ui.ctx(), Task::Retire(id));
+                        }
+                    } else if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Review previous replacement after reinstall")).clicked() {
+                        self.start(ui.ctx(), Task::ReviewRetirement);
+                    }
                     return;
                 }
                 ui.label("Already have a pack? Choose its original add-on and texture size, then select the pack to check.");
