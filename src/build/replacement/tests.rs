@@ -474,7 +474,13 @@ fn retirement_is_bound_to_the_reviewed_reinstall_and_preserves_backup() {
     assert!(review(Some(&first.id)).is_err());
     let current = snapshot(&s.source);
     let r = review(None).unwrap();
-    assert!(r.summary.contains("aircraft") && r.summary.contains(s.output.to_str().unwrap()));
+    assert!(
+        r.summary.contains("aircraft")
+            && r.summary
+                .contains(fs::canonicalize(&s.output).unwrap().to_str().unwrap()),
+        "{}",
+        r.summary
+    );
     assert!(retire::retirement(&s.source, &state, Some(&r.id), &checked(&|| true)).is_err());
     review(Some(&r.id)).unwrap();
     assert!(state.join(format!("{}.retired", r.id)).is_file());
@@ -610,7 +616,9 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
             }
             false
         };
-        if s.output.exists() {
+        if std::env::var_os("MSFS_TEST_KILL_RESTORE").is_some() {
+            let p = preview(&s, || false).unwrap();
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
             restore_with_state(&s.source, interrupt, &state).unwrap();
         } else {
             let p = preview(&s, || false).unwrap();
@@ -627,11 +635,11 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
             cap: 2048,
         };
         let state = f.0.join("state");
+        let mut command = Command::new(std::env::current_exe().unwrap());
         if restoring {
-            let p = preview(&s, || false).unwrap();
-            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+            command.env("MSFS_TEST_KILL_RESTORE", "1");
         }
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut child = command
             .args([
                 "--exact",
                 "build::replacement::tests::killed_during_payload_copy_recovers_in_both_directions",
