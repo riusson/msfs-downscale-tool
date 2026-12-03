@@ -3,11 +3,13 @@
 mod metadata_tests;
 #[cfg(test)]
 mod tests;
-use crate::build::{filetime, game_version, local};
+use crate::build::{common_order_hint, filetime, local, package_requirements};
+use crate::formats::dds::Dds;
 use crate::formats::ktx2::Ktx2;
 use crate::inventory::{self, GuardedScan, InventoryError, Root, validate_virtual_path};
 use crate::models::{
-    BuildReport, Inventory, Plan, SCHEMA_VERSION, TextureAction, Validation, ValidationStatus,
+    BuildReport, FileKind, Inventory, Plan, SCHEMA_VERSION, SourceFile, TextureAction, Validation,
+    ValidationStatus,
 };
 use cap_tempfile::cap_std::fs::{Dir, Metadata, OpenOptions, OpenOptionsExt};
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -15,7 +17,7 @@ use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -193,7 +195,8 @@ struct Manifest {
     msfs_downscale_resized_sha256: Option<String>,
     package_version: String,
     dependencies: Vec<Dependency>,
-    package_order_hint: String,
+    #[serde(default, deserialize_with = "crate::build::present_string")]
+    package_order_hint: Option<String>,
     minimum_game_version: Option<String>,
     total_package_size: String,
 }
@@ -222,6 +225,7 @@ fn verify_manifest(
     output: &Dir,
     mut dependencies: BTreeMap<String, String>,
     minimum: Option<String>,
+    order_hint: Option<&str>,
     total: u64,
     approved_plan: Option<(&Plan, &BTreeMap<String, String>)>,
 ) -> io::Result<()> {
@@ -249,17 +253,9 @@ fn verify_manifest(
             ));
         }
         if manifest.description != Some(crate::build::manifest_description(plan)?) {
-            // Flat mip-only packs built before resize support recorded the v2 plan ID.
-            let mut older = plan.clone();
-            older.rule_revision = "aggressive-v2".into();
-            if !resized.is_empty()
-                || plan.rule_revision != crate::planning::RULE_REVISION
-                || manifest.description != Some(crate::build::manifest_description(&older)?)
-            {
-                return Err(invalid(
-                    "manifest.json: plan or source fingerprint differs; rerun preview and build a new bundle",
-                ));
-            }
+            return Err(invalid(
+                "manifest.json: plan or source fingerprint differs; rerun preview and build a new bundle",
+            ));
         }
     }
     if manifest.content_type != "MISC" {
@@ -279,7 +275,7 @@ fn verify_manifest(
     if let Some(id) = dependencies.keys().next() {
         return Err(invalid(format!("manifest.json: missing dependency {id}")));
     }
-    if manifest.package_order_hint != "CUSTOM_SIMOBJECTS_PATCH" {
+    if manifest.package_order_hint.as_deref() != order_hint {
         return Err(invalid("manifest.json: incorrect package_order_hint"));
     }
     if manifest.minimum_game_version != minimum {
@@ -452,6 +448,8 @@ fn verify_bundle<T>(
     let mut files = BTreeMap::new();
     let mut dependencies = BTreeMap::new();
     let mut minimum = None;
+    let mut hints = BTreeSet::new();
+    let current_priority = plan.rule_revision == crate::planning::RULE_REVISION;
     let mut ids = BTreeSet::new();
     for root in sources {
         let id = root
@@ -498,13 +496,20 @@ fn verify_bundle<T>(
                 add(path, Some((file.size, file.sha256.as_str())))?;
             }
         }
-        if package.required_dependency || files.len() != previous {
+        let contributes = files.len() != previous;
+        if package.required_dependency || contributes {
             dependencies.insert(id.to_owned(), package.package_version.clone());
             let manifest = package
                 .files
                 .get("manifest.json")
                 .ok_or_else(|| invalid(format!("{id}: missing manifest inventory")))?;
-            minimum = minimum.max(game_version(root, manifest)?);
+            let read_order_hint = current_priority && contributes;
+            let requirements = package_requirements(root, manifest, read_order_hint)
+                .map_err(|e| local(e.in_package(id)))?;
+            minimum = minimum.max(requirements.minimum);
+            if read_order_hint {
+                hints.insert(requirements.order_hint);
+            }
         }
     }
     if files.is_empty() || ids.len() != inventory.packages.len() || ids.len() != plan.packages.len()
@@ -515,21 +520,9 @@ fn verify_bundle<T>(
     }
     check_tree(bundle, tree)?;
     let output = if legacy {
-        let mut saved: Plan = bounded_json(bundle, "plan.json", plan_byte_limit(plan)?, |r| {
+        let saved: Plan = bounded_json(bundle, "plan.json", plan_byte_limit(plan)?, |r| {
             serde_json::from_reader(r)
         })?;
-        // V2 completed bundles could contain only byte-exact mip tails. Compare
-        // every decision and source identity, allowing only the revision to differ.
-        if saved.rule_revision == "aggressive-v2"
-            && plan.rule_revision == crate::planning::RULE_REVISION
-            && !plan
-                .packages
-                .values()
-                .flat_map(|rows| rows.values())
-                .any(|r| matches!(r.action, TextureAction::Resize { .. }))
-        {
-            saved.rule_revision.clone_from(&plan.rule_revision);
-        }
         if saved != *plan {
             return Err(invalid("plan.json differs from approved plan"));
         }
@@ -559,6 +552,11 @@ fn verify_bundle<T>(
         &output,
         dependencies,
         minimum.map(|(_, version)| version),
+        if current_priority {
+            common_order_hint(&hints)
+        } else {
+            Some("CUSTOM_SIMOBJECTS_PATCH")
+        },
         total,
         (!legacy).then_some((plan, &report.resized_sha256)),
     )?;
@@ -566,15 +564,44 @@ fn verify_bundle<T>(
     Ok((report, guard))
 }
 
+pub(crate) fn check_source_content(
+    source: &mut File,
+    expected: &SourceFile,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    if source.metadata()?.len() != expected.size {
+        return Err(invalid("source size changed since preview"));
+    }
+    source.rewind()?;
+    let mut buffer = [0; 64 * 1024];
+    let mut hash = Sha256::new();
+    let mut remaining = expected.size;
+    while remaining > 0 {
+        check()?;
+        let chunk = remaining.min(buffer.len() as u64) as usize;
+        source.read_exact(&mut buffer[..chunk])?;
+        hash.update(&buffer[..chunk]);
+        remaining -= chunk as u64;
+    }
+    if source.read(&mut buffer[..1])? != 0 || format!("{:x}", hash.finalize()) != expected.sha256 {
+        return Err(invalid("source SHA-256 changed since preview"));
+    }
+    source.rewind()
+}
+
 fn compare(
     output: &Dir,
     path: &str,
     source: &File,
+    kind: FileKind,
     inventoried: Option<&crate::models::Texture>,
     action: &TextureAction,
     check: &impl Fn() -> io::Result<()>,
 ) -> io::Result<()> {
     let compare = || {
+        if kind == FileKind::Dds {
+            return Dds::read(source)?.verify(Dds::read(output.open(path)?)?, action, check);
+        }
         let mut src = Ktx2::read(source)?;
         if let Some(expected) = inventoried {
             let actual = src.texture();
@@ -614,10 +641,10 @@ fn verify_guarded<'a>(
     let scan = inventory::scan_guarded(
         sources,
         |path, _| check().map_err(|_| InventoryError::at("verification cancelled", path)),
-        |id, path, _, input| {
+        |id, path, kind, input| {
             if let Some(row) = plan.packages.get(id).and_then(|rows| rows.get(path))
                 && row.action.writes_texture()
-                && let Err(e) = compare(output, path, input, None, &row.action, check)
+                && let Err(e) = compare(output, path, input, kind, None, &row.action, check)
             {
                 detail = Some(e);
                 return Err(InventoryError::at("texture verification failed", path));
@@ -664,6 +691,112 @@ pub fn verify_completed(
         full_source_hashes,
         || false,
     )
+}
+
+// Older packs excluded every present DDS. Reconstruct their plan from the
+// current source snapshot, never from paths or decisions supplied by the pack.
+fn prior_plan(
+    bundle: &Dir,
+    nested: bool,
+    current: &Plan,
+    inventory: &Inventory,
+) -> io::Result<Option<Plan>> {
+    let from_current = current.rule_revision == crate::planning::RULE_REVISION;
+    if !from_current && current.rule_revision != "aggressive-v3" {
+        return Ok(None);
+    }
+    let identity = if nested {
+        #[derive(Deserialize)]
+        struct Revision {
+            rule_revision: String,
+        }
+        // An older exclusion reason can be longer than today's DDS decision.
+        let dds_count = inventory
+            .packages
+            .values()
+            .flat_map(|package| package.files.values())
+            .filter(|file| file.kind == FileKind::Dds)
+            .count() as u64;
+        let limit = plan_byte_limit(current)?.saturating_add(dds_count.saturating_mul(64));
+        let revision = bounded_json(bundle, "plan.json", limit, |r| {
+            serde_json::from_reader::<_, Revision>(r)
+        })?
+        .rule_revision;
+        if !matches!(revision.as_str(), "aggressive-v2" | "aggressive-v3") {
+            return Ok(None);
+        }
+        revision
+    } else {
+        #[derive(Deserialize)]
+        struct Identity {
+            description: Option<String>,
+        }
+        let limit = metadata_byte_limit(
+            inventory
+                .packages
+                .iter()
+                .flat_map(|(id, p)| [id.as_str(), p.package_version.as_str()]),
+        )
+        .saturating_add(
+            inventory
+                .packages
+                .values()
+                .map(|p| p.files.get("manifest.json").map_or(0, |f| f.size))
+                .max()
+                .unwrap_or(0),
+        );
+        let description = bounded_json(bundle, "manifest.json", limit, |r| {
+            serde_json::from_reader::<_, Identity>(r)
+        })?
+        .description;
+        let Some(description) = description else {
+            return Ok(None);
+        };
+        if description == crate::build::manifest_description(current)? {
+            return Ok(None);
+        }
+        description
+    };
+    let mut previous = current.clone();
+    if from_current {
+        for (id, rows) in &mut previous.packages {
+            for (path, row) in rows {
+                if inventory
+                    .packages
+                    .get(id)
+                    .and_then(|p| p.files.get(path))
+                    .is_some_and(|f| f.kind == FileKind::Dds)
+                {
+                    row.action = TextureAction::Unsupported;
+                    row.payload_estimate = None;
+                    row.reason = "DDS source textures are unsupported".into();
+                } else if let Some(size) = &mut row.payload_estimate {
+                    size.resize_input_bytes = None;
+                }
+            }
+        }
+    }
+    for version in ["aggressive-v3", "aggressive-v2"] {
+        if version == "aggressive-v2"
+            && previous
+                .packages
+                .values()
+                .flat_map(|rows| rows.values())
+                .any(|row| matches!(row.action, TextureAction::Resize { .. }))
+        {
+            continue;
+        }
+        previous.rule_revision = version.into();
+        let matches = if nested {
+            identity == version
+        } else {
+            identity == crate::build::manifest_description(&previous)?
+        };
+        if matches {
+            return Ok(Some(previous));
+        }
+    }
+    Ok(None)
 }
 
 /// As `verify_completed`, with cancellation checkpoints during long source checks.
@@ -720,6 +853,8 @@ pub fn verify_completed_with_cancel(
         }
         Err(e) => return Err(e),
     };
+    let previous = prior_plan(bundle, saved.is_some(), approved, inventory)?;
+    let approved = previous.as_ref().unwrap_or(approved);
     let mut replacements = Vec::new();
     for (id, rows) in &approved.packages {
         for (path, row) in rows {
@@ -751,15 +886,22 @@ pub fn verify_completed_with_cancel(
                     .ok_or_else(|| invalid(format!("missing plan for {id}")))?;
                 for (path, row) in rows {
                     if row.action.writes_texture() {
-                        let expected = inventory
-                            .packages
-                            .get(id)
-                            .and_then(|package| package.textures.get(path))
-                            .ok_or_else(|| {
-                                invalid(format!("missing texture inventory for {id}/{path}"))
+                        let package = &inventory.packages[id];
+                        let file = &package.files[path];
+                        let kind = file.kind;
+                        let expected = package.textures.get(path);
+                        if kind == FileKind::Ktx2 && expected.is_none() {
+                            return Err(invalid(format!(
+                                "missing texture inventory for {id}/{path}"
+                            )));
+                        }
+                        let mut src = root.source_file(path).map_err(local)?;
+                        if kind == FileKind::Dds {
+                            check_source_content(&mut src, file, &check).map_err(|e| {
+                                io::Error::new(e.kind(), format!("{id}/{path}: {e}"))
                             })?;
-                        let src = root.source_file(path).map_err(local)?;
-                        compare(output, path, &src, Some(expected), &row.action, &check)?;
+                        }
+                        compare(output, path, &src, kind, expected, &row.action, &check)?;
                     }
                 }
             }

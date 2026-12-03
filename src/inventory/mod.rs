@@ -50,7 +50,7 @@ impl InventoryError {
         }
     }
 
-    fn new(reason: &'static str) -> Self {
+    pub(crate) fn new(reason: &'static str) -> Self {
         Self {
             reason,
             local_package: None,
@@ -65,7 +65,7 @@ impl InventoryError {
         }
     }
 
-    fn in_package(mut self, id: &str) -> Self {
+    pub(crate) fn in_package(mut self, id: &str) -> Self {
         self.local_package = Some(id.into());
         self
     }
@@ -354,7 +354,7 @@ fn read_observed(
     if size != before.signature.size {
         return Err(changed(path));
     }
-    if matches!(kind, FileKind::Ktx2 | FileKind::Sidecar) {
+    if matches!(kind, FileKind::Ktx2 | FileKind::Dds | FileKind::Sidecar) {
         inspect(file)?;
     }
     check()?;
@@ -564,7 +564,7 @@ fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Invent
     )
 }
 
-/// Inspect hashed KTX2 and sidecar handles before their final signature check. Discard
+/// Inspect hashed texture and sidecar handles before their final signature check. Discard
 /// observations unless the complete inventory passes its final stamp checks.
 pub(crate) fn scan_with_inspection(
     sources: &[Root],

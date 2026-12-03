@@ -10,6 +10,9 @@ const THIRD_PARTY_NOTICES: &str =
     include_str!("../../target/windows-notices/THIRD-PARTY-NOTICES.txt");
 
 #[cfg(test)]
+#[path = "../../tests/support/dds.rs"]
+mod dds;
+#[cfg(test)]
 #[path = "../../tests/support/ktx2.rs"]
 mod ktx2;
 #[cfg(test)]

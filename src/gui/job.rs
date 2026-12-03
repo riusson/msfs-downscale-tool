@@ -27,7 +27,7 @@ impl Aircraft {
                 .to_string_lossy()
                 .into_owned();
             let title = package_title(&root).map_err(|e| io::Error::other(format!(
-                "Choose the aircraft folder containing manifest.json and layout.json. {id}: {}", e.local_detail()
+                "Choose the add-on folder containing manifest.json and layout.json. {id}: {}", e.local_detail()
             )))?.unwrap_or_else(|| id.replace(['-', '_'], " "));
             if source
                 .file_name()
@@ -150,7 +150,7 @@ impl Task {
         let work = selection.output.with_file_name(".msfs-downscale-staging");
         match self {
             Self::Aircraft => {
-                progress("Finding the aircraft and its related packages…");
+                progress("Finding the selected add-on and its related packages…");
                 Aircraft::discover(&selection.source, cancelled).map(Outcome::Aircraft)
             }
             Self::Preview => {

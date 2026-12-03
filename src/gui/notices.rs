@@ -23,7 +23,7 @@ impl Notices {
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, document: &'static str) -> bool {
         ui.heading("Third-party notices");
-        let back = ui.button("Back to aircraft texture pack").clicked();
+        let back = ui.button("Back to texture pack").clicked();
         let label = ui.label("Search components, credits and licence text");
         let search = ui
             .text_edit_singleline(&mut self.query)

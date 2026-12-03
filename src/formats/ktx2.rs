@@ -1,5 +1,6 @@
 //! Plain 2D KTX2 with an explicit mip chain and a Khronos basic BC descriptor.
 
+use super::{first_fitting_mip, mip_size};
 use crate::formats::dds::Surface;
 use crate::models::{Dimensions, Texture};
 use std::fmt;
@@ -107,14 +108,7 @@ fn validate_chain(texture: &Texture) -> io::Result<()> {
     Ok(())
 }
 
-fn mip_size(base: Dimensions, level: u32) -> Dimensions {
-    Dimensions {
-        width: (base.width >> level).max(1),
-        height: (base.height >> level).max(1),
-    }
-}
-
-pub(crate) fn mip_payload_bytes(texture: &Texture, level: u32) -> io::Result<u64> {
+fn mip_payload_bytes(texture: &Texture, level: u32) -> io::Result<u64> {
     if level >= texture.mip_count || level >= u32::BITS {
         return Err(invalid("BC mip index out of range"));
     }
@@ -137,10 +131,11 @@ pub fn first_level_for_cap(texture: &Texture, cap: u32) -> io::Result<Option<(u3
             "zero dimension cap",
         ));
     }
-    Ok((0..texture.mip_count).find_map(|level| {
-        let size = mip_size(texture.dimensions, level);
-        (size.width.max(size.height) <= cap).then_some((level, size))
-    }))
+    Ok(first_fitting_mip(
+        texture.dimensions,
+        texture.mip_count,
+        cap,
+    ))
 }
 
 // Callers use fixed header/entry offsets or a length-checked metadata record.
@@ -493,6 +488,7 @@ impl<R: Read + Seek> Ktx2<R> {
 
     pub(crate) fn write_dds_input(&mut self, level: u32, mut out: impl Write) -> io::Result<()> {
         let length = self.payload_length(level)?;
+        super::dds::check_resize_input_size(length)?;
         self.surface(mip_size(self.texture.dimensions, level), 1)?
             .write_header(&mut out)?;
         self.source

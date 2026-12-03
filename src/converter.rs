@@ -1,4 +1,8 @@
-use crate::formats::{dds::Surface, ktx2::Ktx2};
+use crate::formats::{
+    dds::{Dds, Surface},
+    ktx2::Ktx2,
+};
+use crate::models::Dimensions;
 use cap_tempfile::{TempDir, cap_std::fs::Dir};
 use std::{fs::File, io, path::Path};
 
@@ -16,6 +20,27 @@ pub(crate) enum ConverterInput {
     Bundled,
     #[cfg(test)]
     Fake(fn(&Dir, Surface) -> io::Result<()>),
+}
+
+pub(crate) enum ResizeSource {
+    Ktx2(Ktx2<File>),
+    Dds(Dds<File>),
+}
+
+impl ResizeSource {
+    pub fn surface(&self, size: Dimensions, count: u32) -> io::Result<Surface> {
+        match self {
+            Self::Ktx2(src) => src.surface(size, count),
+            Self::Dds(src) => src.resize_surface(size, count),
+        }
+    }
+
+    pub fn write_dds_input(&mut self, level: u32, out: impl io::Write) -> io::Result<()> {
+        match self {
+            Self::Ktx2(src) => src.write_dds_input(level, out),
+            Self::Dds(src) => src.write_dds_input(level, out),
+        }
+    }
 }
 
 pub(crate) enum Converter {
@@ -128,7 +153,7 @@ impl Converter {
 
     pub fn resize(
         &self,
-        mut source: Ktx2<File>,
+        mut source: ResizeSource,
         level: u32,
         surface: Surface,
         _stage: &Dir,
@@ -171,11 +196,11 @@ impl Converter {
             }
         }
         let mut writer = HashedOutput(out, Sha256::new());
-        source.write_resized(
-            surface,
-            &mut scratch.open("source_resized.dds")?,
-            &mut writer,
-        )?;
+        let mut converted = scratch.open("source_resized.dds")?;
+        match source {
+            ResizeSource::Ktx2(src) => src.write_resized(surface, &mut converted, &mut writer)?,
+            ResizeSource::Dds(src) => src.write_resized(surface, &mut converted, &mut writer)?,
+        }
         Ok(format!("{:x}", writer.1.finalize()))
     }
 

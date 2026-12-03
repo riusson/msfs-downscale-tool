@@ -1,3 +1,5 @@
+#[path = "support/dds.rs"]
+mod dds;
 #[path = "support/ktx2.rs"]
 mod ktx2;
 #[path = "support/package.rs"]
@@ -54,7 +56,7 @@ fn fenix_member(
     fs::write(
         root.join("manifest.json"),
         serde_json::json!({
-            "creator": "Fenix Simulations", "content_type": "AIRCRAFT",
+            "creator": "Fenix Simulations", "content_type": " AIRCRAFT ",
             "title": title, "package_version": version
         })
         .to_string(),
@@ -141,6 +143,7 @@ fn fenix_selection_builds_and_verifies_exact_family_dependencies() {
             );
         }
         assert_eq!(manifest["dependencies"], serde_json::Value::Array(expected));
+        assert_eq!(manifest["package_order_hint"], "CUSTOM_SIMOBJECTS_PATCH");
         manifest["dependencies"].as_array_mut().unwrap().pop(); // common contributed no replacement
         fs::write(&manifest_path, manifest.to_string()).unwrap();
         let verify = command("verify", &base, &bundle).output().unwrap();
@@ -274,6 +277,18 @@ fn preview_requires_a_utf8_manifest_object_and_build_accepts_its_bom() {
     for (bytes, reason) in [
         (&br#"["1.0"]"#[..], "object"),
         (
+            &br#"{"package_version":"1","package_order_hint":null}"#[..],
+            "base/manifest.json: invalid package_order_hint",
+        ),
+        (
+            &br#"{"package_version":"1","content_type":[]}"#[..],
+            "base/manifest.json: invalid content_type",
+        ),
+        (
+            &br#"{"package_version":"1","content_type":null,"package_order_hint":"UI"}"#[..],
+            "base/manifest.json: invalid content_type",
+        ),
+        (
             &b"{\"package_version\":\"1.0\",\"notes\":\"\xff\"}"[..],
             "UTF-8",
         ),
@@ -299,6 +314,9 @@ fn preview_requires_a_utf8_manifest_object_and_build_accepts_its_bom() {
         0,
     );
     assert!(bundle.join("wing.ktx2").is_file());
+    let overlay: serde_json::Value =
+        serde_json::from_slice(&fs::read(bundle.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(overlay["package_order_hint"], "CUSTOM_SIMOBJECTS_PATCH");
 }
 
 #[test]
@@ -421,6 +439,97 @@ fn selected_cap_applies_to_cockpit_textures_through_verification() {
 }
 
 #[test]
+fn missing_sidecar_excludes_a_valid_dds_but_not_its_corruption() {
+    let f = Fixture::new();
+    let texture = dds::texture(b"DXT1", 4096, 8, 1);
+    let usable = dds::texture(b"DXT1", 4096, 8, 2);
+    let source = f.package(
+        "base",
+        &[
+            ("usable.dds", &usable),
+            ("legacy.dds", &texture),
+            ("legacy.dds.json", b"{}"),
+        ],
+    );
+    let output = f.0.join("bundle");
+    let sidecar = source.join("legacy.dds.json");
+    fs::remove_file(&sidecar).unwrap();
+    let preview = stdout(command("preview", &source, &output).output().unwrap(), 0);
+    assert!(preview.contains("exclude legacy.dds — declared texture sidecar is missing"));
+    assert!(preview.contains("Replacements: 1;"));
+    stdout(
+        command("build", &source, &output)
+            .args(["--expect-plan", plan_id(&preview)])
+            .output()
+            .unwrap(),
+        0,
+    );
+    stdout(command("verify", &source, &output).output().unwrap(), 0);
+    assert!(output.join("usable.dds").is_file() && !output.join("legacy.dds").exists());
+
+    let next = f.0.join("next");
+    fs::write(&sidecar, "{}").unwrap();
+    let blocked = stdout(command("preview", &source, &next).output().unwrap(), 3);
+    assert!(blocked.contains("blocked legacy.dds — cannot resize legacy DXT1"));
+
+    fs::remove_file(sidecar).unwrap();
+    let truncated = &texture[..texture.len() - 1];
+    fs::write(source.join("legacy.dds"), truncated).unwrap();
+    package::layout(
+        &source,
+        &[
+            ("legacy.dds", truncated.len() as u64),
+            ("legacy.dds.json", 2),
+            ("usable.dds", usable.len() as u64),
+        ],
+    );
+    let blocked = stdout(command("preview", &source, &next).output().unwrap(), 3);
+    assert!(blocked.contains("blocked legacy.dds — DDS mip payload extent differs"));
+}
+
+#[test]
+fn scenery_dds_overlay_preserves_virtual_path_sidecar_and_retained_blocks() {
+    let f = Fixture::new();
+    let path = "scenery/texture/Tile.DDS";
+    let sidecar = "scenery/texture/Tile.DDS.json";
+    let bytes = dds::texture(b"BC5S", 4096, 8, 3);
+    let source = f.package(
+        "synthetic-scenery",
+        &[
+            (path, &bytes),
+            (sidecar, br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
+        ],
+    );
+    fs::write(source.join("manifest.json"), br#"{"package_version":"1","content_type":"SCENERY","package_order_hint":"CUSTOM_LOCAL_SCENERY"}"#).unwrap();
+    let bundle = f.0.join("overlay");
+    let preview = stdout(command("preview", &source, &bundle).output().unwrap(), 0);
+    assert!(preview.contains("retain mip 1 and smaller, 2048x4"));
+    stdout(
+        command("build", &source, &bundle)
+            .args(["--expect-plan", plan_id(&preview)])
+            .output()
+            .unwrap(),
+        0,
+    );
+    stdout(command("verify", &source, &bundle).output().unwrap(), 0);
+    let overlay = fs::read(bundle.join(path)).unwrap();
+    assert_eq!(&overlay[84..88], b"BC5S");
+    assert_eq!(&overlay[128..], &bytes[128 + 1024 * 2 * 16..]);
+    assert_eq!(
+        fs::read(bundle.join(sidecar)).unwrap(),
+        fs::read(source.join(sidecar)).unwrap()
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(bundle.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["package_order_hint"], "CUSTOM_SCENERY_PATCH");
+    let mut corrupt = overlay;
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(bundle.join(path), corrupt).unwrap();
+    stdout(command("verify", &source, &bundle).output().unwrap(), 4);
+    assert_eq!(fs::read(source.join(path)).unwrap(), bytes);
+}
+
+#[test]
 fn preview_build_verify_and_detect_tampering() {
     let f = Fixture::new();
     let texture = ktx2::texture(142, 4096, 8, 3, &[]);
@@ -429,7 +538,7 @@ fn preview_build_verify_and_detect_tampering() {
         &[
             ("livrée/wing.ktx2", &texture),
             ("label.ktx2", &ktx2::texture(133, 512, 4, 1, &[])),
-            ("legacy.dds", b"DDS "),
+            ("legacy.dds", &dds::texture(b"DXT1", 2048, 4, 1)),
             ("aircraft.cfg", b"v1"),
         ],
     );
@@ -439,7 +548,7 @@ fn preview_build_verify_and_detect_tampering() {
     for expected in [
         "Unlisted été 9.1",
         "keep label.ktx2",
-        "exclude legacy.dds",
+        "keep legacy.dds",
         "retain mip 1 and smaller, 2048x4",
         "estimated overlay mip payload: 12288 bytes",
     ] {

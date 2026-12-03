@@ -31,6 +31,7 @@ fn desktop_job_states_follow_the_reviewed_files() {
         &[
             ("a-kept.ktx2", &ktx2::texture(133, 1024, 8, 1, &[])),
             ("panel.ktx2", &ktx2::texture(133, 4096, 8, 1, &[])),
+            ("scenery/tile.dds", &dds::dx10(78, 1, 4096, 8, 1)),
         ],
     );
     let output = parent.join("test-aircraft-downscaled-textures-2K");
@@ -67,12 +68,15 @@ fn desktop_job_states_follow_the_reviewed_files() {
     );
     run(&mut desktop, Task::Preview);
     let resize = desktop.review.as_ref().unwrap();
-    assert!(
-        resize
-            .rows
-            .iter()
-            .any(|r| r.contains("Resize to 2048 × 4") && r.contains("test-aircraft/panel.ktx2"))
-    );
+    for path in ["test-aircraft/panel.ktx2", "test-aircraft/scenery/tile.dds"] {
+        assert!(
+            resize
+                .rows
+                .iter()
+                .any(|r| r.contains("Resize to 2048 × 4") && r.contains(path)),
+            "{path}"
+        );
+    }
     assert!(resize.summary.contains("Unchanged: 1"));
     assert!(!output.exists());
     #[cfg(all(windows, feature = "bundled-texconv"))]
@@ -89,6 +93,8 @@ fn desktop_job_states_follow_the_reviewed_files() {
                 .contains("Resized texture checksums match. Converter identity: unknown.")
         );
         assert!(output.join("panel.ktx2").is_file() && !output.join("build-report.json").exists());
+        let tile = fs::read(output.join("scenery/tile.dds")).unwrap();
+        assert_eq!(&tile[128..132], &78u32.to_le_bytes()); // BC3_UNORM_SRGB
         fs::rename(&output, parent.join("verified-resize")).unwrap();
     }
     #[cfg(not(all(windows, feature = "bundled-texconv")))]
@@ -101,7 +107,10 @@ fn desktop_job_states_follow_the_reviewed_files() {
 
     f.package(
         "Aircraft été/test-aircraft",
-        &[("panel.ktx2", &ktx2::texture(133, 4096, 8, 2, &[]))],
+        &[
+            ("panel.ktx2", &ktx2::texture(133, 4096, 8, 2, &[])),
+            ("scenery/tile.dds", &dds::texture(b"DXT1", 4096, 8, 2)),
+        ],
     );
     run(&mut desktop, Task::Preview);
     let ready = desktop.review.as_ref().unwrap();
@@ -137,6 +146,7 @@ fn desktop_job_states_follow_the_reviewed_files() {
     );
     run(&mut desktop, Task::Verify);
     assert!(desktop.verified);
+    assert!(output.join("scenery/tile.dds").is_file());
     assert!(desktop.status.starts_with("Existing pack verified"));
     fs::write(output.join("plan.json"), b"broken").unwrap();
     run(&mut desktop, Task::Verify);

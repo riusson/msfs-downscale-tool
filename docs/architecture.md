@@ -11,7 +11,7 @@ The plan is immutable, serializable and deterministic for a source fingerprint, 
 - `msfs_downscale::models` (`src/models.rs`): shared inventory, plan, progress and build report. The CLI is a binary in the same Cargo package. Capability queries will arrive with the converter.
 - `core::paths`: safe roots, virtual paths and collision detection.
 - `formats::ktx2`: strict bounded KTX2 parsing/writing and exact mip retention.
-- `formats::dds`: narrowly scoped DDS bridge for supported BC payloads. Converter use of DDS does not imply support for building overlays from DDS sources.
+- `formats::dds`: bounded 2D BC DDS source reader, mip-tail writer and verifier; a separate canonical DX10 header is used for converter scratch files.
 - adapters/: discovery/version policy/material classification/package mapping per aircraft.
 - planning/: conservative/aggressive decisions, cap math and estimates.
 - converters/: backend protocol, fake backend, Windows DirectXTex implementation.

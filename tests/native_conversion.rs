@@ -1,5 +1,7 @@
 #![cfg(all(windows, feature = "bundled-texconv"))]
 
+#[path = "support/dds.rs"]
+mod dds;
 #[path = "support/ktx2.rs"]
 mod ktx2;
 #[path = "support/package.rs"]
@@ -7,6 +9,7 @@ mod package;
 
 use msfs_downscale::{
     build::{build_with_texconv, converter_formats, plan_id},
+    models::{Dimensions, TextureAction},
     planning::preview_aggressive,
     validation::verify_completed,
 };
@@ -39,15 +42,108 @@ fn channel(block: &[u8], signed: bool) -> i32 {
     }
 }
 
-fn red_bc3(block: &[u8]) -> i32 {
-    let red = |i| i32::from(u16::from_le_bytes([block[i], block[i + 1]]) >> 11) * 255 / 31;
-    let (a, b) = (red(8), red(10));
-    match block[12] & 3 {
-        0 => a,
-        1 => b,
-        2 => (2 * a + b) / 3,
-        _ => (a + 2 * b) / 3,
+fn rgb_bc3(block: &[u8]) -> [i32; 3] {
+    let endpoint = |i| i32::from(u16::from_le_bytes([block[i], block[i + 1]]));
+    [(11, 31), (5, 63), (0, 31)].map(|(shift, mask)| {
+        let component = |i| ((endpoint(i) >> shift) & mask) * 255 / mask;
+        let (a, b) = (component(8), component(10));
+        match block[12] & 3 {
+            0 => a,
+            1 => b,
+            2 => (2 * a + b) / 3,
+            _ => (a + 2 * b) / 3,
+        }
+    })
+}
+
+#[test]
+fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
+    let f = package::Fixture::new();
+    let mut legacy = dds::texture(b"BC5S", 32, 16, 1);
+    let mut dx10 = dds::dx10(84, 3, 32, 16, 1);
+    for payload in [&mut legacy[128..], &mut dx10[148..]] {
+        for block in payload.chunks_exact_mut(16) {
+            block.fill(0);
+            block[..2].fill((-64i8) as u8);
+            block[8..10].fill(48);
+        }
     }
+    let mut srgb = dds::texture(b"DXT5", 32, 16, 1);
+    dds::tag_nvtt(&mut srgb, 0x4000_0001);
+    for block in srgb[128..].chunks_exact_mut(16) {
+        block.fill(0);
+        block[..2].fill(128);
+        block[8..10].fill(0xff);
+        block[12..].fill(0x44); // alternate white and black
+    }
+    let mut partial = dds::dx10(77, 1, 64, 32, 2);
+    let (top, second) = partial[148..].split_at_mut((64 / 4) * (32 / 4) * 16);
+    for (mip, color) in [(top, 0x00), (second, 0xff)] {
+        for block in mip.chunks_exact_mut(16) {
+            block.fill(0);
+            block[..2].fill(0xff); // opaque
+            block[8..12].fill(color); // black top mip, white second mip
+        }
+    }
+    let sources = [f.package(
+        "synthetic-scenery",
+        &[
+            ("legacy.dds", &legacy),
+            ("dx10.dds", &dx10),
+            ("srgb.dds", &srgb),
+            ("partial.dds", &partial),
+        ],
+    )];
+    let (plan, inventory) = preview_aggressive(&sources, 8, || false).unwrap();
+    assert_eq!(
+        plan.packages["synthetic-scenery"]["partial.dds"].action,
+        TextureAction::Resize {
+            source_level: 1,
+            target: Dimensions {
+                width: 8,
+                height: 4
+            },
+            mip_count: 4,
+        }
+    );
+    let dest = f.0.join("overlay");
+    build_with_texconv(
+        &sources,
+        8,
+        &plan_id(&plan).unwrap(),
+        &dest,
+        &f.0.join("work"),
+        None,
+        || false,
+    )
+    .unwrap();
+    verify_completed(&sources, &plan, &inventory, &dest, true).unwrap();
+    let out = fs::read(dest.join("srgb.dds")).unwrap();
+    assert_eq!(&out[32..108], &srgb[32..108]);
+    assert!((rgb_bc3(&out[144..])[0] - 188).abs() <= 9);
+    assert!((channel(&out[144..], false) - 128).abs() <= 2);
+    for (path, header, source) in [("legacy.dds", 128, legacy), ("dx10.dds", 148, dx10)] {
+        let out = fs::read(dest.join(path)).unwrap();
+        assert_eq!(&out[84..88], &source[84..88]);
+        assert_eq!(&out[128..header], &source[128..header]);
+        assert!((channel(&out[header..], true) + 64).abs() <= 3);
+        assert!((channel(&out[header + 8..], true) - 48).abs() <= 3);
+    }
+    let out = fs::read(dest.join("partial.dds")).unwrap();
+    assert_eq!(&out[12..16], &4u32.to_le_bytes()); // height
+    assert_eq!(&out[16..20], &8u32.to_le_bytes()); // width
+    assert_eq!(&out[28..32], &4u32.to_le_bytes()); // mip count
+    let mut payload = &out[148..];
+    for (level, blocks) in [2, 1, 1, 1].into_iter().enumerate() {
+        let (mip, rest) = payload.split_at(blocks * 16);
+        assert!(
+            rgb_bc3(mip).iter().all(|&v| v >= 246),
+            "mip {level} is not white"
+        );
+        assert!(channel(mip, false) >= 253, "mip {level} is not opaque");
+        payload = rest;
+    }
+    assert!(payload.is_empty());
 }
 
 #[test]
@@ -151,7 +247,7 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
             137 => {
                 assert!((channel(top, false) - 128).abs() <= 2);
                 let expected = if name == "bc3-srgb" { 188 } else { 66 };
-                assert!((red_bc3(&top[16..]) - expected).abs() <= 9);
+                assert!((rgb_bc3(&top[16..])[0] - expected).abs() <= 9);
             }
             139 => assert!(
                 (channel(&top[8..], false) - 128).abs() <= 10,

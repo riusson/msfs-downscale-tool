@@ -11,6 +11,9 @@ pub mod validation;
 pub mod workflow;
 
 #[cfg(test)]
+#[path = "../tests/support/dds.rs"]
+mod synthetic_dds;
+#[cfg(test)]
 #[path = "../tests/support/ktx2.rs"]
 mod synthetic_ktx2;
 #[cfg(test)]
