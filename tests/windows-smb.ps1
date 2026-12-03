@@ -1,10 +1,14 @@
 #Requires -Version 7.0
-# Opt-in native fixture. Run in a separate elevated PowerShell process.
+# Opt-in native fixture. Run in a separate, non-elevated PowerShell process.
 $ErrorActionPreference = 'Stop'
+if (-not $IsWindows) {
+    Write-Host 'SKIP: the loopback SMB test requires Windows.'
+    exit 77
+}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    Write-Host 'SKIP: creating loopback SMB shares requires an elevated process.'
+if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host 'SKIP: run this script from a non-elevated shell so Cargo and the test run as a normal user.'
     exit 77
 }
 if ((Get-Service LanmanServer -ErrorAction SilentlyContinue).Status -ne 'Running') {
@@ -13,21 +17,65 @@ if ((Get-Service LanmanServer -ErrorAction SilentlyContinue).Status -ne 'Running
 }
 
 $tag = 'msfs-test-' + [guid]::NewGuid().ToString('N')
-$temp = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) $tag)
-$shares = @()
+function Invoke-FixtureShares([bool]$create) {
+    # Pass a fixed command in memory; the elevated process never opens a script from the checkout.
+    $shareCommand = {
+        param($create, $tag, $sid)
+        $ErrorActionPreference = 'Stop'
+        $env:PSModulePath = "$PSHOME\Modules"
+        Import-Module "$PSHOME\Modules\SmbShare\SmbShare.psd1"
+        $root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) $tag
+        $package = Join-Path $root 'package'
+        $parentName = "$tag-fixture$"
+        $packageName = "$tag-package$"
+        if ($create) {
+            $reader = ([Security.Principal.SecurityIdentifier]$sid).Translate([Security.Principal.NTAccount]).Value
+            foreach ($path in $root, $package) {
+                if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Refusing to share a reparse point: $path"
+                }
+            }
+            $parent = New-SmbShare -Name $parentName -Path $root -ReadAccess $reader -Temporary
+            try {
+                New-SmbShare -Name $packageName -Path $package -ReadAccess $reader -Temporary | Out-Null
+            } catch {
+                $parent | Remove-SmbShare -Force
+                throw
+            }
+        } else {
+            function Remove-FixtureShare($name, $path) {
+                $share = @(Get-SmbShare -Name $name)
+                if ($share.Count -ne 1 -or -not $share[0].Temporary -or $share[0].Path -ne $path) {
+                    throw "Refusing to remove unrelated share: $name"
+                }
+                $share | Remove-SmbShare -Force
+            }
+            try { Remove-FixtureShare $packageName $package }
+            finally { Remove-FixtureShare $parentName $root }
+        }
+    }
+    # Only a Boolean, a generated GUID tag and the current Windows SID become command literals.
+    $command = "& { $shareCommand } `$$create '$tag' '$($identity.User.Value)'"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $system = [Environment]::SystemDirectory
+    $process = Start-Process -Verb RunAs -Wait -PassThru -WorkingDirectory $system `
+        -FilePath (Join-Path $system 'WindowsPowerShell\v1.0\powershell.exe') `
+        -ArgumentList '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded
+    if ($process.ExitCode -ne 0) { throw "SMB share operation failed for $tag (exit $($process.ExitCode))." }
+}
+
+$fixture = New-Item -ItemType Directory -Path (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) $tag)
+$sharesCreated = $false
 $mapped = $null
 try {
-    $fixture = New-Item -ItemType Directory -Path (Join-Path $temp 'fixture')
     $package = New-Item -ItemType Directory -Path (Join-Path $fixture 'package')
     [IO.File]::WriteAllText((Join-Path $package 'manifest.json'), '{"package_version":"1"}')
     [IO.File]::WriteAllText((Join-Path $package 'layout.json'), '{"content":[{"path":"test.cfg","size":3}]}')
     [IO.File]::WriteAllText((Join-Path $package 'test.cfg'), 'abc')
-    foreach ($dir in @($fixture, $package)) {
-        $name = "$tag-$($dir.Name)$"
-        $share = New-SmbShare -Name $name -Path $dir.FullName -ReadAccess $identity.Name -Temporary
-        $shares += $share.Name
-    }
-    $parentShare = "\\localhost\$($shares[0])"
+    Write-Host "Fixture: $($fixture.FullName); shares: $tag-fixture$, $tag-package$"
+    Invoke-FixtureShares $true
+    $sharesCreated = $true
+    $parentShare = "\\localhost\$tag-fixture$"
     $used = @(Get-PSDrive -PSProvider FileSystem | ForEach-Object Name)
     $letter = 90..68 | ForEach-Object { [string][char]$_ } |
         Where-Object { $_ -notin $used } | Select-Object -First 1
@@ -37,16 +85,19 @@ try {
 
     $env:MSFS_TEST_LOCAL_PACKAGE = $package.FullName
     $env:MSFS_TEST_PARENT_SHARE = $parentShare
-    $env:MSFS_TEST_PACKAGE_SHARE = "\\localhost\$($shares[1])"
+    $env:MSFS_TEST_PACKAGE_SHARE = "\\localhost\$tag-package$"
     $env:MSFS_TEST_MAPPED_PARENT = "$mapped\"
     $manifest = Join-Path $PSScriptRoot '..\Cargo.toml'
-    cargo test --locked --manifest-path $manifest --target-dir (Join-Path $temp 'target') --test windows-roots -- --ignored --exact loopback_shares_and_mapped_drive
+    cargo test --locked --manifest-path $manifest --test windows-roots -- --ignored --exact loopback_shares_and_mapped_drive
     if ($LASTEXITCODE -ne 0) { throw 'SMB containment/inventory test failed.' }
 } finally {
     try {
         if ($mapped) { Remove-SmbMapping -LocalPath $mapped -Force }
     } finally {
-        foreach ($name in $shares) { Remove-SmbShare -Name $name -Force }
-        Remove-Item -LiteralPath $temp.FullName -Recurse -Force
+        try {
+            if ($sharesCreated) { Invoke-FixtureShares $false }
+        } finally {
+            Remove-Item -LiteralPath $fixture.FullName -Recurse -Force
+        }
     }
 }
