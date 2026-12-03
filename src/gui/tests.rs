@@ -83,6 +83,11 @@ fn desktop_job_states_follow_the_reviewed_files() {
         assert!(desktop.verified, "{}", desktop.status);
         run(&mut desktop, Task::Verify);
         assert!(desktop.verified, "{}", desktop.status);
+        assert!(
+            desktop
+                .status
+                .contains("Resized texture checksums match. Converter identity: unknown.")
+        );
         assert!(output.join("panel.ktx2").is_file() && !output.join("build-report.json").exists());
         fs::rename(&output, parent.join("verified-resize")).unwrap();
     }

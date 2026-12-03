@@ -38,7 +38,7 @@ For a Windows GUI that can also resize textures, run `./scripts/package-windows.
 
 To check a saved pack, choose the original aircraft and size, then **Verify an existing pack…** and select its folder. No MSFS installation or converter is needed for existing mips. See [manual activation and rollback](#resolution-cap-cli) below.
 
-If no stored mip fits, **Show file details** identifies the texture and its resize dimensions. A single-level texture stays single-level. When building the pack, the Windows GUI runs the converter in a private local workspace and verifies the result before publication. Verification of a saved pack compares resized texture hashes against the digest in its manifest; it does not rerun the converter or require the original build logs.
+If no stored mip fits, **Show file details** identifies the texture and its resize dimensions. A single-level texture stays single-level. When building the pack, the Windows GUI runs the converter in a private local workspace and records its identity. When verifying a saved pack, the GUI and CLI compare resized texture checksums with the digest in the manifest (or the hashes in a legacy bundle’s build report). A match confirms that the files agree with that record; the converter identity remains unknown. Verification does not rerun the converter or require separate build logs.
 
 The selected output folder is the MSFS package: it contains the textures, their sidecars, `manifest.json` and `layout.json`. Both the GUI and CLI save `plan.json` and `build-report.json` in a separate directory for each build under `%LOCALAPPDATA%\msfs-downscale\logs` on Windows or `$XDG_STATE_HOME/msfs-downscale/logs` on Linux (default: `~/.local/state/msfs-downscale/logs`). You can move the pack or remove the logs without losing the ability to verify it.
 
@@ -116,7 +116,7 @@ Preview writes nothing. It lists changes, kept textures, exclusions, blockers, a
 
 If files listed in `layout.json` are missing locally, preview lists them as exclusions under **Show file details**. You can still build from the available textures. A texture whose declared sidecar is missing stays in the base package. If you install the missing content later, preview again before building.
 
-Verify checks the current plan against the plan ID in the manifest, then checks retained mip bytes, package files and full source hashes. If the sources have changed, review a fresh preview and build to a new output directory. To verify an older nested bundle, select its outer folder. Verification does not modify either directory.
+Verify checks the current plan against the plan ID in the manifest, then checks retained mip bytes, package files and full source hashes. The overlay manifest must declare `"content_type": "MISC"`. If the sources have changed, review a fresh preview and build to a new output directory. To verify an older nested bundle, select its outer folder. Verification does not modify either directory.
 
 Progress and diagnostics go to stderr; reports and the `Plan ID:` line go to stdout. Press Ctrl+C to request cancellation. Exit codes: `0` success, `1` operational error (for example insufficient disk space), `2` argument error, `3` invalid paths, source, blocked or stale plan, `4` verification mismatch, `130` cancelled. A cancelled build before publication leaves no installable bundle. Never install from the work directory.
 
