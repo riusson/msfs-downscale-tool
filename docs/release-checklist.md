@@ -1,6 +1,6 @@
 # Code-only Windows release checklist
 
-**Decision: hold public release.** The owner selected MIT for the project's own code. The Windows test build below predates that choice and the embedded third-party notices. The standalone notices check and the comparative simulator checks in [#18](https://github.com/riusson/msfs-downscale-tool/issues/18) are open. A passing build is not permission to publish.
+**Decision: hold public release.** The owner selected MIT for the project's own code. The original #13 Windows build predates that choice. The standalone notices check passed on the later #37 test build. The final candidate audit, comparative simulator checks in [#18](https://github.com/riusson/msfs-downscale-tool/issues/18) and owner sign-off remain open.
 
 ## What was in the tested download?
 
@@ -67,6 +67,6 @@ Before publication, the owner records whether the available terms suffice for th
 - [ ] Download the **actual ZIP**, compare its SHA-256 to the Actions digest, list **every** entry before extraction, then hash the EXE and compare it to the checksum file and native test record. Allow only the intended executable, checksum and reviewed notices.
 - [ ] Review the build inputs, embed sites and packaged bytes against the exclusions above. Scan for credentials without printing matches. Resolve any unexpected file, asset, path or secret before distributing.
 - [ ] Verify all project, converter, Rust dependency and font notices in the delivered artifact. Recheck the pinned converter and notice bytes; account for any new bundled runtime.
-- [ ] **Standalone Windows notices check (pending):** copy only the EXE into an empty folder, disconnect the network and preview a synthetic aircraft. Tab to **Third-party notices**, press Enter, search for `Source Foundry` and `DirectXTex` and read each notice. Return with **Back to aircraft texture pack** and confirm the preview is still present. Record the tested EXE hash and result.
+- [x] **Standalone Windows notices check (tester report, 3 December 2026):** the tester confirmed the offline notices workflow worked on their PC. The check covered opening **Third-party notices** by keyboard, finding `Source Foundry` and `DirectXTex`, and returning to the existing preview. The [#37 artifact](https://github.com/riusson/msfs-downscale-tool/actions/runs/46994048659/artifacts/15666417592) supplied for this check contained an EXE with SHA-256 `9c7f086f56ba9afd95ab0f1d1c3c94e04583a662ceb8c9d304f89bbc35b36181` (verified against the download).
 - [ ] Link native validation for those bytes, record the exact aircraft/simulator versions tested and review #18 results before making visual or performance claims. Keep untested combinations pending.
 - [ ] Owner records the terms decision and reviews the proposed release text against the evidence. Only the owner authorizes publication of the identified bytes.
