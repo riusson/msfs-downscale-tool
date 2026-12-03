@@ -82,6 +82,7 @@ struct Desktop {
     output_parent: Option<PathBuf>,
     output: PathBuf,
     cap: u32,
+    replace: bool,
     worker: Option<Worker>,
     review: Option<Review>,
     status: String,
@@ -113,6 +114,7 @@ impl Desktop {
             output_parent: None,
             output: PathBuf::new(),
             cap: 2048,
+            replace: false,
             worker: None,
             review: None,
             status: String::new(),
@@ -201,6 +203,12 @@ impl Desktop {
                                     .push_str(&format!("\nBuild logs: {}", logs.display()));
                             }
                         }
+                        Ok(Outcome::FinishedReplacement(message)) => self.status = message,
+                        Err(error) if self.replace => {
+                            self.status = format!(
+                                "Could not finish: {error}. If replacement was interrupted, choose Restore originals."
+                            );
+                        }
                         Err(_) if worker.cancel.load(Ordering::Relaxed) => {
                             self.status = "Cancelled.".into()
                         }
@@ -233,7 +241,11 @@ impl Desktop {
         self.output.clear();
         if let Some(name) = self.source.file_name() {
             let mut folder = name.to_owned();
-            folder.push(format!("-downscaled-textures-{}", cap_label(self.cap)));
+            if self.replace {
+                folder.push("-original-backup");
+            } else {
+                folder.push(format!("-downscaled-textures-{}", cap_label(self.cap)));
+            }
             self.output = match &self.output_parent {
                 Some(parent) => parent.join(folder),
                 None => self.source.with_file_name(folder),

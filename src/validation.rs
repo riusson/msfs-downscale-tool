@@ -589,7 +589,7 @@ pub(crate) fn check_source_content(
     source.rewind()
 }
 
-fn compare(
+pub(crate) fn compare(
     output: &Dir,
     path: &str,
     source: &File,

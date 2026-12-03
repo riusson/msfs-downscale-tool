@@ -44,7 +44,7 @@ fn input(message: String) -> io::Error {
 }
 
 impl Selection {
-    fn sources(&self) -> io::Result<Vec<PathBuf>> {
+    pub(crate) fn sources(&self) -> io::Result<Vec<PathBuf>> {
         if !CAPS.contains(&self.cap) {
             return Err(input("expected 512, 1024, 2048 or 4096 pixels".into()));
         }

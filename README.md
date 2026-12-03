@@ -13,7 +13,7 @@ This is a **code-only tool**: no aircraft textures, paintkits, extracted configu
 1. Select the add-on folder containing `manifest.json` and `layout.json`.
 2. Inventory package versions, static textures, formats, dimensions, mip chains and sidecars.
 3. Choose a resolution cap. Preview changed files, exclusions, processing method and estimated file sizes. If the package metadata does not establish where to put replacements, show the inventory and explain why an overlay cannot be built.
-4. Build a separate overlay in a folder named for the package and resolution cap. The folder itself is the MSFS package; build logs are saved separately. Choose another save location if the add-on is in a simulator-managed folder.
+4. By default, build a separate overlay in a folder named for the package and resolution cap. Alternatively, the desktop's **Replace installed textures** option backs up the entire folder of every affected package before changing installed files. See [replacement and restoration](docs/development.md#desktop-interface). Choose a backup or overlay location outside simulator-managed folders.
 5. Validate its files, metadata, package layout and source integrity.
 6. Explain how to enable exactly one overlay and roll back.
 

@@ -55,6 +55,10 @@ Use separate output and staging roots, validate disk space, write a clear incomp
 
 Manifests must reflect real base-package requirements and validated patch priority. Disable competing profiles. An overlay surviving an aircraft update on disk does not prove compatibility.
 
+The desktop also offers confirmed replacement of installed textures. Plan writes by installed package and relative path; an overlay destination is not an installed-file destination. The replacement preview binds the cap, package roots and identities, backup location, texture plan and full affected directory trees to the confirmation. Back up ordinary files and directories independently of `layout.json`; refuse nested links and special files. Stage one package at a time outside the installation. Keep unchanged sidecars in place and preserve original layout and manifest fields.
+
+Before any installed write, verify and publish the complete backup and persist the transaction in the user's `msfs-downscale/replacements` state directory. A per-user operating-system lock serializes apply/restore. Install each file by atomic replacement, textures before metadata. Restore uses the recorded package identities and hashes, validates the entire backup and preflights every target before the first write. Files already original are skipped; a third hash is a conflict. The same restore operation recovers an interrupted apply or restore. Keep the backup after restoration.
+
 ## Scope of claims
 
 File size, estimated compressed texture payload and measured resident GPU memory are distinct. Reports must label them separately. No FPS guarantee. Third-party liveries, cabin/HD options and dynamic displays can affect results; do not infer full coverage solely from matching filenames.

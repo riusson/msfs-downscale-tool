@@ -151,4 +151,28 @@ fn desktop_job_states_follow_the_reviewed_files() {
     fs::write(output.join("plan.json"), b"broken").unwrap();
     run(&mut desktop, Task::Verify);
     assert!(!desktop.verified && desktop.status.contains("plan.json"));
+    desktop.replace = true;
+    desktop.update_destination();
+    assert!(desktop.review.is_none());
+    assert_eq!(desktop.output, parent.join("test-aircraft-original-backup"));
+    let panel = source.join("panel.ktx2");
+    let original = fs::read(&panel).unwrap();
+    run(&mut desktop, Task::PreviewReplacement);
+    let reviewed = desktop.review.as_ref().unwrap();
+    assert!(reviewed.blocker.is_none() && reviewed.summary.contains("Full backup:"));
+    let id = reviewed.id.clone();
+    run(&mut desktop, Task::Replace(id));
+    assert!(
+        desktop.status.contains("Installed textures replaced"),
+        "{}",
+        desktop.status
+    );
+    assert!(fs::metadata(&panel).unwrap().len() < original.len() as u64);
+    run(&mut desktop, Task::Restore);
+    assert!(
+        desktop.status.contains("Original files restored"),
+        "{}",
+        desktop.status
+    );
+    assert_eq!(fs::read(panel).unwrap(), original);
 }

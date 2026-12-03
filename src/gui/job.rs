@@ -46,11 +46,15 @@ pub enum Task {
     Preview,
     Build(String),
     Verify,
+    PreviewReplacement,
+    Replace(String),
+    Restore,
 }
 
 pub enum Outcome {
     Aircraft(Aircraft),
     Reviewed(Review),
+    FinishedReplacement(String),
     Verified { report: BuildReport, created: bool },
 }
 
@@ -149,6 +153,39 @@ impl Task {
     ) -> io::Result<Outcome> {
         let work = selection.output.with_file_name(".msfs-downscale-staging");
         match self {
+            Self::PreviewReplacement => {
+                progress("Inspecting installed textures and measuring full-folder backups…");
+                let p = msfs_downscale::build::replacement::preview(&selection, cancelled)?;
+                Ok(Outcome::Reviewed(Review {
+                    id: p.id,
+                    summary: format!(
+                        "Full backup: {} bytes. Staging: approximately {} bytes. Converter scratch: approximately {} bytes.",
+                        p.backup_bytes, p.staging_bytes, p.converter_bytes
+                    ),
+                    packages: p.packages,
+                    rows: p.rows,
+                    blocker: p.blockers.first().cloned(),
+                    blockers: p.blockers,
+                }))
+            }
+            Self::Replace(id) => {
+                msfs_downscale::build::replacement::apply(&selection, &id, cancelled, progress)?;
+                Ok(Outcome::FinishedReplacement(format!(
+                    "Installed textures replaced. Keep the full backup at {}.",
+                    selection.output.display()
+                )))
+            }
+            Self::Restore => {
+                progress(
+                    "Checking the full backup and installed files before restoring originals…",
+                );
+                let backup =
+                    msfs_downscale::build::replacement::restore(&selection.source, cancelled)?;
+                Ok(Outcome::FinishedReplacement(format!(
+                    "Original files restored. Backup retained at {}.",
+                    backup.display()
+                )))
+            }
             Self::Aircraft => {
                 progress("Finding the selected add-on and its related packages…");
                 Aircraft::discover(&selection.source, cancelled).map(Outcome::Aircraft)

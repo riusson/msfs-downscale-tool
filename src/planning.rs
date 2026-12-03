@@ -325,6 +325,15 @@ pub(crate) fn snapshot_from_roots(
     max_dimension: u32,
     on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
 ) -> Result<(Plan, Inventory), PlanError> {
+    snapshot(sources, max_dimension, on_chunk, true)
+}
+
+pub(crate) fn snapshot(
+    sources: &[inventory::Root],
+    max_dimension: u32,
+    on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
+    overlay: bool,
+) -> Result<(Plan, Inventory), PlanError> {
     if max_dimension == 0 {
         return Err(PlanError::InvalidRequest(
             "max_dimension must be positive".into(),
@@ -401,7 +410,12 @@ pub(crate) fn snapshot_from_roots(
             }
         }
     }
-    for blocker in inventory::overlay_mapping_blockers(&inventory, &replacements)? {
+    let blockers = if overlay {
+        inventory::overlay_mapping_blockers(&inventory, &replacements)?
+    } else {
+        Vec::new()
+    };
+    for blocker in blockers {
         if let Some(row) = packages
             .get_mut(&blocker.package)
             .and_then(|rows| rows.get_mut(&blocker.path))
