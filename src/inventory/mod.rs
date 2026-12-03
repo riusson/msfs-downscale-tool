@@ -2,7 +2,7 @@
 mod discovery;
 pub use discovery::discover_packages;
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 mod mapping;
 mod paths;
 #[cfg(windows)]

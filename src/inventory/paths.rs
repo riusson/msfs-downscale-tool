@@ -114,6 +114,8 @@ pub(crate) struct Root {
     pub(crate) existing: PathBuf,
     pub(crate) missing: PathBuf,
     pub(crate) dir: Dir,
+    #[cfg(target_os = "linux")]
+    pub(super) source_mounts: super::linux::SourceMounts,
 }
 
 pub(crate) fn same_directory(dir: &Dir, path: &Path) -> std::io::Result<bool> {
@@ -162,6 +164,16 @@ impl Root {
             missing: missing.to_owned(),
             spelling,
             dir,
+            #[cfg(target_os = "linux")]
+            source_mounts: Default::default(),
+        };
+        #[cfg(target_os = "linux")]
+        let root = {
+            let mut root = root;
+            if !writable {
+                root.source_mounts = super::linux::Mounts::read()?.source_mounts(&root)?;
+            }
+            root
         };
         root.check_location()?;
         Ok(root)

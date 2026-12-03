@@ -317,6 +317,15 @@ fn prepare_roots(
     let [mut parent, work, logs] = writable;
     parent.spelling.pop();
     parent.missing.pop();
+    #[cfg(target_os = "linux")]
+    for root in [&parent, &work, &logs] {
+        platform::check_writable_ancestry(root).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("check writable path {}: {e}", root.spelling.display()),
+            )
+        })?;
+    }
     Ok((held_sources, [parent, work, logs]))
 }
 

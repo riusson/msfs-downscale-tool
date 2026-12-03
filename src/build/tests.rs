@@ -520,6 +520,48 @@ fn root_creation_never_follows_a_redirect_after_disjointness_validation() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn all_writable_paths_reject_a_renameable_ancestor_before_creating_anything() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let source = base(&f);
+    let shared = f.0.join("shared");
+    let movable = shared.join("owned");
+    fs::create_dir_all(&movable).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    for unsafe_index in 0..3 {
+        let mut paths = [
+            f.0.join("output/pack"),
+            f.0.join("work"),
+            f.0.join("state/logs"),
+        ];
+        paths[unsafe_index] = movable.join("missing/new");
+        let error = prepare_roots(
+            std::slice::from_ref(&source),
+            &paths[0],
+            &paths[1],
+            &paths[2],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(paths.iter().all(|p| !p.exists()) && !movable.join("missing").exists());
+    }
+
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    let root = Root::open(&shared.join("missing/nested"), true).unwrap();
+    platform::check_writable_ancestry(&root).unwrap();
+    // A concurrent creator supplied an unsafe component after preflight.
+    fs::create_dir(shared.join("missing")).unwrap();
+    fs::set_permissions(shared.join("missing"), fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        materialize(&root).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(!shared.join("missing/nested").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn fresh_scan_uses_the_preflight_source_when_package_selection_changes() {
     use std::os::unix::fs::symlink;
     let f = Fixture::new();

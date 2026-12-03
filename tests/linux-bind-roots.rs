@@ -8,7 +8,8 @@ mod package;
 use msfs_downscale::inventory::validate_roots;
 use msfs_downscale::{
     build::{build_aggressive, preflight_build},
-    planning::plan_aggressive,
+    planning::preview_aggressive,
+    validation::verify_completed,
 };
 use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt, path::PathBuf, process::Command};
 
@@ -16,10 +17,29 @@ use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt, path::PathBuf, process::
 fn bind_aliases_are_checked_in_a_private_mount_namespace() {
     const CHILD: &str = "MSFS_TEST_BIND_NAMESPACE_ROOT";
     if let Some(root) = std::env::var_os(CHILD) {
-        let root = PathBuf::from(root);
+        // The host's root UID is unmapped here. Use a fixture owned by the
+        // namespace's root for the same ancestry checks as a normal build.
+        rustix::process::chroot(PathBuf::from(root)).unwrap();
+        std::env::set_current_dir("/").unwrap();
+        let root = PathBuf::from("/");
         let source = root.join("source");
         let sources = std::slice::from_ref(&source);
-        let plan = plan_aggressive(sources, 512).unwrap();
+        let (plan, inventory) = preview_aggressive(sources, 512, || false).unwrap();
+        let parent = root.join("shared");
+        let backing = parent.join("owned");
+        fs::create_dir_all(&backing).unwrap();
+        let alias = root.join("visible-workspace");
+        fs::create_dir(&alias).unwrap();
+        rustix::mount::mount_bind(&backing, &alias).unwrap();
+        let preflight = || preflight_build(sources, &alias.join("output"), &alias.join("work"));
+        preflight().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(preflight().unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_dir(&backing).unwrap().count(), 0);
+        let textures = source.join("subdir");
+        rustix::mount::mount_bind(&textures, &textures).unwrap();
+        assert_eq!(preview_aggressive(sources, 512, || false).unwrap().0, plan);
         for alias in ["whole source", "nested", "external", "visible-child"] {
             for writable in [root.join(alias), root.join(alias).join("not/yet/created")] {
                 let error = validate_roots(sources, &[writable]).unwrap_err();
@@ -47,6 +67,29 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
 
         build_aggressive(sources, &plan, &dest, &root.join("disjoint/work"), || false).unwrap();
         assert!(dest.join("manifest.json").is_file());
+        verify_completed(sources, &plan, &inventory, &dest, true).unwrap();
+
+        // Even a new mount of the same files cannot reuse the old approval.
+        let changed = std::cell::Cell::new(false);
+        let err = build_aggressive(
+            sources,
+            &plan,
+            &root.join("another"),
+            &root.join("disjoint/work"),
+            || {
+                if !changed.replace(true) {
+                    rustix::mount::mount_bind(&textures, &textures).unwrap();
+                }
+                false
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("source mount changed"), "{err}");
+        rustix::mount::unmount(&textures, rustix::mount::UnmountFlags::empty()).unwrap();
+
+        rustix::mount::mount_bind(root.join("external"), &textures).unwrap();
+        assert!(preview_aggressive(sources, 512, || false).is_err());
+        rustix::mount::unmount(&textures, rustix::mount::UnmountFlags::empty()).unwrap();
 
         // Change only the mount of the work prefix or selected source after preflight.
         let prefix = root.join("work prefix");
@@ -58,13 +101,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
             let error = build_aggressive(sources, &plan, &out, &work, || {
                 if !bound.replace(true) {
                     let before = fs::metadata(selected).unwrap();
-                    let status = Command::new("mount")
-                        .arg("--bind")
-                        .arg(selected)
-                        .arg(selected)
-                        .status()
-                        .unwrap();
-                    assert!(status.success());
+                    rustix::mount::mount_bind(selected, selected).unwrap();
                     let after = fs::metadata(selected).unwrap();
                     assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
                 }
@@ -76,13 +113,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
                 "{selected:?}: {error}"
             );
             assert!(!work.exists() && !root.join("new").exists());
-            assert!(
-                Command::new("umount")
-                    .arg(selected)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            rustix::mount::unmount(selected, rustix::mount::UnmountFlags::empty()).unwrap();
         }
         return;
     }
@@ -94,6 +125,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
     );
     for path in [
         "whole source",
+        "proc",
         "nested",
         "external",
         "external/visible",
@@ -106,6 +138,11 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
     ] {
         fs::create_dir(f.0.join(path)).unwrap();
     }
+    fs::copy(
+        f.0.join("source/subdir/example.ktx2"),
+        f.0.join("external/example.ktx2"),
+    )
+    .unwrap();
     // The parent owns cleanup, after the child namespace and its mounts are gone.
     let output = Command::new("unshare")
         .args([
@@ -117,7 +154,9 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
             "--",
             "sh",
             "-ec",
-            r#"mount --bind "$1/source" "$1/whole source"
+            r#"mount --bind "$1" "$1"
+               mount --rbind /proc "$1/proc"
+               mount --bind "$1/source" "$1/whole source"
                mount --bind "$1/source/subdir" "$1/nested"
                mount --bind "$1/hidden-child" "$1/source/inner/child"
                mount --bind "$1/covered" "$1/source/inner"
@@ -130,6 +169,7 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         .arg(&f.0)
         .arg(std::env::current_exe().unwrap())
         .env(CHILD, &f.0)
+        .env("XDG_STATE_HOME", "/state")
         .env("LC_ALL", "C")
         .output()
         .unwrap();

@@ -2,11 +2,12 @@ use super::{
     InventoryError, Result,
     paths::{Root, folded_root},
 };
-use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags, openat2, statx};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
+    os::fd::AsFd,
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
 };
@@ -20,6 +21,7 @@ struct Mount {
     device: String,
     root: PathBuf,
     point: PathBuf,
+    volume_root: bool,
 }
 
 // mountinfo escapes whitespace and backslashes even when a path isn't UTF-8.
@@ -42,10 +44,37 @@ fn mount_path(field: &[u8]) -> Result<PathBuf> {
     Ok(OsString::from_vec(bytes).into())
 }
 
-pub(super) struct Mounts(BTreeMap<u64, Mount>);
+pub(crate) struct Mounts(BTreeMap<u64, Mount>);
+
+// Pin each approved mount so its mount ID cannot be recycled during a scan.
+pub(super) type SourceMounts = BTreeMap<PathBuf, (u64, fs::File)>;
+
+fn mount_id(fd: impl AsFd) -> Result<u64> {
+    let stat = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map_err(|_| unknown())?;
+    if stat.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err(unknown());
+    }
+    Ok(stat.stx_mnt_id)
+}
+
+const BENEATH: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
+fn open_path(
+    parent: impl AsFd,
+    path: &Path,
+    resolve: ResolveFlags,
+) -> rustix::io::Result<fs::File> {
+    openat2(
+        parent,
+        path,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        resolve,
+    )
+    .map(Into::into)
+}
 
 impl Mounts {
-    pub(super) fn read() -> Result<Self> {
+    pub(crate) fn read() -> Result<Self> {
         let data = fs::read("/proc/self/mountinfo").map_err(|_| unknown())?;
         let mut mounts = BTreeMap::new();
         for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
@@ -63,13 +92,26 @@ impl Mounts {
                 .next()
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .ok_or_else(unknown)?;
+            let root = mount_path(fields.next().ok_or_else(unknown)?)?;
+            let point = mount_path(fields.next().ok_or_else(unknown)?)?;
+            fields.find(|f| *f == b"-").ok_or_else(unknown)?;
+            let btrfs = fields.next() == Some(b"btrfs");
+            let options = fields.nth(1).ok_or_else(unknown)?;
+            // A mounted Btrfs subvolume has its own filesystem root.
+            let volume_root = root == Path::new("/")
+                || (btrfs
+                    && options
+                        .split(|b| *b == b',')
+                        .filter_map(|s| s.strip_prefix(b"subvol="))
+                        .any(|s| mount_path(s).is_ok_and(|p| p == root)));
             mounts.insert(
                 id,
                 Mount {
                     parent,
                     device: device.into(),
-                    root: mount_path(fields.next().ok_or_else(unknown)?)?,
-                    point: mount_path(fields.next().ok_or_else(unknown)?)?,
+                    root,
+                    point,
+                    volume_root,
                 },
             );
         }
@@ -91,14 +133,8 @@ impl Mounts {
     pub(super) fn backing_paths(&self, held: &Root) -> Result<Vec<(&str, PathBuf)>> {
         let existing = &held.existing;
         let missing = &held.missing;
-        let stat =
-            statx(&held.dir, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map_err(|_| unknown())?;
-        let root_id = stat.stx_mnt_id;
-        let mount = self
-            .0
-            .get(&root_id)
-            .filter(|_| stat.stx_mask & StatxFlags::MNT_ID.bits() != 0)
-            .ok_or_else(unknown)?;
+        let root_id = mount_id(&held.dir)?;
+        let mount = self.0.get(&root_id).ok_or_else(unknown)?;
         let relative = existing.strip_prefix(&mount.point).map_err(|_| unknown())?;
         let root = existing.join(missing);
         let mut paths = vec![(
@@ -133,25 +169,123 @@ impl Mounts {
         }
         Ok(paths)
     }
+
+    fn package_backing(&self, root: &Root) -> Result<(&str, PathBuf)> {
+        let mount = self.0.get(&mount_id(&root.dir)?).ok_or_else(unknown)?;
+        let relative = root
+            .existing
+            .strip_prefix(&mount.point)
+            .map_err(|_| unknown())?;
+        Ok((&mount.device, mount.root.join(relative)))
+    }
+
+    pub(super) fn source_mounts(&self, root: &Root) -> Result<SourceMounts> {
+        let (device, backing) = self.package_backing(root)?;
+        let mut allowed = BTreeMap::new();
+        for (&id, mount) in &self.0 {
+            let Ok(relative) = mount.point.strip_prefix(&root.existing) else {
+                continue;
+            };
+            if relative.as_os_str().is_empty()
+                || mount.device != device
+                || !mount.root.starts_with(&backing)
+            {
+                continue;
+            }
+            // Stacked or covered mounts need not be reachable by their listed name.
+            if let Ok(handle) = open_path(&root.dir, relative, BENEATH)
+                && mount_id(&handle)? == id
+            {
+                allowed.insert(relative.to_owned(), (id, handle));
+            }
+        }
+        Ok(allowed)
+    }
+
+    // The parent of a bind-mounted directory can still rename it through
+    // its original location. Check that parent's ancestry in a visible volume.
+    pub(crate) fn writable_ancestors(&self, path: &Path) -> Result<BTreeSet<PathBuf>> {
+        let mut paths = BTreeSet::new();
+        let mut pending = vec![path.to_owned()];
+        while let Some(path) = pending.pop() {
+            if !paths.insert(path.clone()) {
+                continue;
+            }
+            for (&id, mount) in &self.0 {
+                if mount.volume_root
+                    || mount.point == Path::new("/")
+                    || !path.starts_with(&mount.point)
+                    || self.visible_id(&mount.point)? != id
+                {
+                    continue;
+                }
+                let parent = mount.root.parent().ok_or_else(unknown)?;
+                let backing = self
+                    .0
+                    .iter()
+                    .find_map(|(&id, view)| {
+                        if view.device != mount.device
+                            || !(view.volume_root || view.point == Path::new("/"))
+                        {
+                            return None;
+                        }
+                        let path = view.point.join(parent.strip_prefix(&view.root).ok()?);
+                        (self.visible_id(&path).ok() == Some(id)).then_some(path)
+                    })
+                    .ok_or_else(|| {
+                        InventoryError::new(
+                            "cannot verify the backing parent of a writable bind mount",
+                        )
+                    })?;
+                pending.push(backing);
+            }
+        }
+        Ok(paths)
+    }
 }
 
 /// Canonicalization supports absolute as well as relative in-package links.
 /// Only this lookup below the held root authorizes the actual read.
 pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs::File> {
-    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
     use std::os::fd::AsRawFd;
     let relative = resolved
         .strip_prefix(&root.existing)
         .map_err(|_| InventoryError::at("source file resolves outside package", path))?;
-    let fd = openat2(
-        &root.dir,
-        relative,
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-    )
-    .map_err(|_| InventoryError::at("cannot open source file beneath package root", path))?;
-    let file = fs::File::from(fd);
+    let confined = BENEATH | ResolveFlags::NO_XDEV;
+    let open_error = |_| InventoryError::at("cannot open source file beneath package root", path);
+    let file = if let Some((point, (id, held))) = relative
+        .ancestors()
+        .find_map(|p| root.source_mounts.get(p).map(|mount| (p, mount)))
+    {
+        let current = open_path(&root.dir, point, BENEATH).map_err(open_error)?;
+        let mounts = Mounts::read()?;
+        let (device, backing) = mounts.package_backing(root)?;
+        if mount_id(&current)? != *id
+            || !mounts.0.get(id).is_some_and(|m| {
+                m.device == device
+                    && m.point == root.existing.join(point)
+                    && m.root.starts_with(&backing)
+            })
+        {
+            return Err(InventoryError::at(
+                "source mount changed during inventory",
+                path,
+            ));
+        }
+        if point == relative {
+            held.try_clone()
+                .map_err(|_| InventoryError::at("cannot clone source handle", path))?
+        } else {
+            open_path(
+                held,
+                relative.strip_prefix(point).map_err(|_| unknown())?,
+                confined,
+            )
+            .map_err(open_error)?
+        }
+    } else {
+        open_path(&root.dir, relative, confined).map_err(open_error)?
+    };
     if !file
         .metadata()
         .map_err(|_| InventoryError::at("cannot inspect open source file", path))?
