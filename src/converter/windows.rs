@@ -1,10 +1,12 @@
 use super::{PIN, digest};
 use crate::inventory::{validate_roots, windows::final_path};
-use cap_tempfile::cap_std::fs::Dir;
+use cap_tempfile::cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt as _};
+#[cfg(test)]
+use std::fs;
 use std::{
     ffi::{CStr, CString, OsString, c_void},
-    fs::{self, File},
-    io,
+    fs::File,
+    io::{self, Read, Seek},
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::OpenOptionsExt,
@@ -12,22 +14,31 @@ use std::{
     },
     path::{Component, Path, PathBuf, Prefix},
     process::Command,
-    ptr::{addr_of, null_mut},
+    ptr::{addr_of, null, null_mut},
+};
+use windows_sys::Wdk::{
+    Foundation::OBJECT_ATTRIBUTES,
+    Storage::FileSystem::{
+        FILE_CREATE, FILE_DIRECTORY_FILE, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    },
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_EXECUTE, GENERIC_READ, LocalFree},
+    Foundation::{GENERIC_EXECUTE, GENERIC_READ, LocalFree, RtlNtStatusToDosError, UNICODE_STRING},
     Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, Authorization::*, DACL_SECURITY_INFORMATION, GetAce,
         GetSecurityDescriptorControl, GetTokenInformation, INHERIT_ONLY_ACE,
-        OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
-        SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_MAX_SID_SIZE, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
     },
     Storage::FileSystem::{
-        CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, GetDriveTypeW, VOLUME_NAME_DOS,
+        DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FileDispositionInfo, GetDriveTypeW, SetFileInformationByHandle,
+        VOLUME_NAME_DOS,
     },
     System::{
         Com::CoTaskMemFree,
+        IO::IO_STATUS_BLOCK,
         SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE},
         Threading::{GetCurrentProcess, OpenProcessToken},
         WindowsProgramming::DRIVE_REMOTE,
@@ -88,7 +99,7 @@ fn user_sid() -> io::Result<String> {
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "unsafe texconv directory owner or permissions",
+        "unsafe directory owner or permissions",
     )
 }
 
@@ -97,6 +108,8 @@ enum AclUse {
     Installation,
     Parent,
     PrivateChild,
+    #[cfg(test)]
+    PrivateContents,
 }
 
 // Fail closed for NULL DACLs and unfamiliar ACE kinds. Read/execute is normal
@@ -154,7 +167,7 @@ fn check_acl(file: &File, user: &str, usage: AclUse) -> io::Result<()> {
                 let mask = unsafe { (*allow).Mask };
                 let read =
                     FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
-                if usage != AclUse::PrivateChild && mask & !read == 0 {
+                if matches!(usage, AclUse::Installation | AclUse::Parent) && mask & !read == 0 {
                     continue;
                 }
                 let sid = sid_text(unsafe { addr_of!((*allow).SidStart) }.cast_mut().cast())?;
@@ -186,26 +199,39 @@ fn directory(path: &Path) -> io::Result<File> {
 
 pub(crate) struct Executable {
     path: PathBuf,
-    _lock: File,
-    _installation: File,
+    lock: File,
+}
+
+pub(super) fn open_override(path: &Path) -> io::Result<File> {
+    if !exe_name(path) {
+        return Err(io::Error::other("expected a .exe file"));
+    }
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let mut executable = Executable::verify(file)?;
+    let parent = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(executable.path.parent().ok_or_else(denied)?)?;
+    check_acl(&parent, &user_sid()?, AclUse::Installation)?;
+    executable.lock.rewind()?;
+    Ok(executable.lock)
+}
+
+fn exe_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+        && path
+            .file_name()
+            .is_some_and(|s| !s.encode_wide().any(|c| c == b':' as u16))
 }
 
 impl Executable {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
-        let exe = |p: &Path| {
-            p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"))
-                && p.file_name()
-                    .is_some_and(|s| !s.encode_wide().any(|c| c == b':' as u16))
-        };
-        if !exe(path) {
-            return Err(io::Error::other("expected a .exe file"));
-        }
-        let mut file = File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(path)?;
+    fn verify(mut file: File) -> io::Result<Self> {
         let path = final_path(&file, VOLUME_NAME_DOS)?;
-        if !exe(&path) || !file.metadata()?.is_file() {
+        if !exe_name(&path) || !file.metadata()?.is_file() {
             return Err(io::Error::other("expected an executable .exe file"));
         }
         if file.metadata()?.len() != 966_480 || digest(&mut file)? != PIN {
@@ -214,13 +240,7 @@ impl Executable {
                 "texconv SHA-256 mismatch; use the official DirectXTex may2026 x64 release",
             ));
         }
-        let parent = directory(path.parent().ok_or_else(denied)?)?;
-        check_acl(&parent, &user_sid()?, AclUse::Installation)?;
-        Ok(Self {
-            path,
-            _lock: file,
-            _installation: parent,
-        })
+        Ok(Self { path, lock: file })
     }
 
     pub(super) fn command(&self, cwd: &Path) -> Command {
@@ -268,30 +288,6 @@ fn network_location(path: &Path) -> bool {
     }
 }
 
-struct Cleanup {
-    path: PathBuf,
-    armed: bool,
-}
-impl Cleanup {
-    fn remove(&mut self) -> io::Result<()> {
-        self.armed = false;
-        fs::remove_dir_all(&self.path).map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("remove converter workspace {}: {err}", self.path.display()),
-            )
-        })
-    }
-}
-
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.remove();
-        }
-    }
-}
-
 pub(super) fn with_cleanup_error(err: io::Error, cleanup: io::Result<()>) -> io::Error {
     match cleanup {
         Ok(()) => err,
@@ -301,9 +297,33 @@ pub(super) fn with_cleanup_error(err: io::Error, cleanup: io::Result<()>) -> io:
 
 pub(crate) struct Workspace {
     pub(super) dir: Dir,
-    // Order matters: close the directory handle, clean the tree, then unlock the parent.
-    cleanup: Cleanup,
+    path: PathBuf,
+    remove_on_drop: bool,
     _parent: File,
+}
+
+impl std::ops::Deref for Workspace {
+    type Target = Dir;
+
+    fn deref(&self) -> &Dir {
+        &self.dir
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if self.remove_on_drop {
+            let _ = self.remove();
+        }
+    }
+}
+
+pub(crate) fn private_temp_dir(parent: &Dir) -> io::Result<Workspace> {
+    Workspace::create_in(
+        parent.try_clone()?.into_std_file(),
+        &user_sid()?,
+        |_| Ok(()),
+    )
 }
 
 impl Workspace {
@@ -362,10 +382,20 @@ impl Workspace {
         }
         let user = user_sid()?;
         check_acl(&parent, &user, AclUse::Parent)?;
-        let path = resolved.join(format!("msfs-downscale-{}", uuid::Uuid::new_v4()));
-        // Also verifies the resolved volume GUID and directory identities.
-        validate_roots(sources, std::slice::from_ref(&path)).map_err(crate::build::local)?;
+        Self::create_in(parent, &user, |path| {
+            validate_roots(sources, &[path.to_owned()]).map_err(crate::build::local)
+        })
+        .map(Some)
+    }
 
+    fn create_in(
+        parent: File,
+        user: &str,
+        validate: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let name = format!("msfs-downscale-{}", uuid::Uuid::new_v4());
+        let path = final_path(&parent, VOLUME_NAME_DOS)?.join(&name);
+        validate(&path)?;
         let sddl = CString::new(format!(
             "O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
         ))
@@ -380,36 +410,220 @@ impl Workspace {
             )
         })?;
         let sd = Local(sd);
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd.0,
-            bInheritHandle: 0,
+        let mut wide = name.encode_utf16().collect::<Vec<_>>();
+        let len = size_of_val(wide.as_slice()) as u16; // ASCII prefix and one UUID.
+        let name = UNICODE_STRING {
+            Length: len,
+            MaximumLength: len,
+            Buffer: wide.as_mut_ptr(),
         };
-        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        ok(unsafe { CreateDirectoryW(wide.as_ptr(), &sa) })?;
-        let mut cleanup = Cleanup { path, armed: true };
-        let dir = directory(&cleanup.path)
-            .and_then(|dir| {
-                check_acl(&dir, &user, AclUse::PrivateChild)?;
-                Ok(dir)
-            })
-            .map_err(|e| with_cleanup_error(e, cleanup.remove()))?;
-        Ok(Some(Self {
+        let attrs = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle(),
+            ObjectName: &name,
+            SecurityDescriptor: sd.0.cast(),
+            ..Default::default()
+        };
+        let mut handle = null_mut();
+        // Create and lock the child in one operation: a shared parent can grant
+        // DELETE_CHILD even when the new child's own DACL grants no access.
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                FILE_GENERIC_READ | DELETE,
+                &attrs,
+                &mut IO_STATUS_BLOCK::default(),
+                null(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_CREATE,
+                FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                null(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(io::Error::from_raw_os_error(unsafe {
+                RtlNtStatusToDosError(status) as i32
+            }));
+        }
+        let dir = unsafe { File::from_raw_handle(handle) };
+        if let Err(err) = check_acl(&dir, user, AclUse::PrivateChild) {
+            return Err(with_cleanup_error(err, delete_empty(dir.as_raw_handle())));
+        }
+        Ok(Self {
             dir: Dir::from_std_file(dir),
-            cleanup,
+            path,
+            remove_on_drop: true,
             _parent: parent,
-        }))
+        })
+    }
+
+    pub(super) fn install(&self, mut source: impl Read) -> io::Result<Executable> {
+        if self.dir.entries()?.next().transpose()?.is_some() {
+            return Err(io::Error::other("converter workspace is not empty"));
+        }
+        let name = "texconv.exe";
+        let mut copy = self
+            .dir
+            .open_with(name, OpenOptions::new().write(true).create_new(true))?;
+        io::copy(&mut source, &mut copy)?;
+        drop(copy);
+        let locked = self.dir.open_with(
+            name,
+            OpenOptions::new().read(true).share_mode(FILE_SHARE_READ),
+        )?;
+        Executable::verify(locked.into_std())
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        for entry in self.dir.entries()? {
+            let entry = entry?;
+            let attributes = entry.metadata()?.file_attributes();
+            if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                entry.remove_file()?;
+            } else if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                entry.remove_dir()?;
+            } else {
+                self.dir.remove_dir_all(entry.file_name())?;
+            }
+        }
+        delete_empty(self.dir.as_raw_handle())
+    }
+
+    pub(crate) fn persist(mut self) {
+        self.remove_on_drop = false;
     }
 
     pub(super) fn close(mut self) -> io::Result<()> {
-        drop(self.dir);
-        self.cleanup.remove()
+        self.remove_on_drop = false;
+        self.remove().map_err(|err| {
+            io::Error::new(
+                err.kind(),
+                format!("remove converter workspace {}: {err}", self.path.display()),
+            )
+        })
     }
 
-    #[cfg(feature = "bundled-texconv")]
+    #[cfg(all(test, feature = "bundled-texconv"))]
     pub(super) fn path(&self) -> &Path {
-        &self.cleanup.path
+        &self.path
     }
+}
+
+fn delete_empty(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    ok(unsafe {
+        SetFileInformationByHandle(
+            handle,
+            FileDispositionInfo,
+            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
+            size_of_val(&disposition) as u32,
+        )
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn shared_work_permissions_do_not_reach_staged_files() {
+    use crate::{build, planning::plan_aggressive, synthetic_ktx2, synthetic_package::Fixture};
+    use std::cell::Cell;
+
+    const CHILD: &str = "MSFS_TEST_SHARED_STAGE_ROOT";
+    let file = |path: &Path| {
+        File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    };
+    let user = user_sid().unwrap();
+    let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        let f = Fixture::new();
+        f.package(
+            "synthetic",
+            &[
+                (
+                    "Textures/panel.ktx2",
+                    &synthetic_ktx2::texture(133, 32, 16, 4, &[]),
+                ),
+                ("Textures/panel.ktx2.json", b"{}"),
+            ],
+        );
+        let state = f.0.join("LocalAppData");
+        let logs = state.join("msfs-downscale/logs");
+        for parent in [f.0.join("shared-work"), logs.clone()] {
+            fs::create_dir_all(&parent).unwrap();
+            assert!(
+                Command::new("icacls")
+                    .arg(&parent)
+                    .args(["/grant", "*S-1-1-0:(OI)(CI)F"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(check_acl(&file(&parent), &user, AclUse::Installation).is_err());
+        }
+        assert!(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "converter::windows::shared_work_permissions_do_not_reach_staged_files"
+                ])
+                .env(CHILD, &f.0)
+                .env("LOCALAPPDATA", state)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut entries = fs::read_dir(logs).unwrap();
+        let records = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none());
+        check_acl(&file(&records), &user, AclUse::PrivateChild).unwrap();
+        for name in ["plan.json", "build-report.json"] {
+            check_acl(&file(&records.join(name)), &user, AclUse::PrivateContents).unwrap();
+        }
+        return;
+    };
+    assert_eq!(
+        build::log_directory().unwrap(),
+        root.join("LocalAppData/msfs-downscale/logs")
+    );
+    let work = root.join("shared-work");
+    let sources = [root.join("synthetic")];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let checked = Cell::new(false);
+    build::build_with_progress(
+        &sources,
+        8,
+        &build::plan_id(&plan).unwrap(),
+        &root.join("output"),
+        &work,
+        None,
+        |phase| {
+            if phase == build::BuildPhase::BeforePublish {
+                let stage = fs::read_dir(&work).unwrap().next().unwrap().unwrap().path();
+                check_acl(&file(&stage), &user, AclUse::PrivateChild).unwrap();
+                for name in [
+                    "INCOMPLETE",
+                    "package",
+                    "package/Textures",
+                    "package/Textures/panel.ktx2",
+                    "package/Textures/panel.ktx2.json",
+                    "package/layout.json",
+                    "package/manifest.json",
+                ] {
+                    check_acl(&file(&stage.join(name)), &user, AclUse::PrivateContents).unwrap();
+                }
+                assert!(fs::rename(&stage, work.join("moved")).is_err());
+                checked.set(true);
+            }
+            false
+        },
+    )
+    .unwrap();
+    assert!(checked.get());
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
 }
 
 #[cfg(all(test, feature = "bundled-texconv"))]
@@ -424,16 +638,26 @@ mod tests {
     use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, QueryFullProcessImageNameW};
 
     #[test]
-    fn launches_the_locked_override_in_place() {
+    fn launches_only_the_verified_private_copy_of_the_locked_override() {
         let f = Fixture::new();
         let sources = [f.package("synthetic", &[])];
         let install = Workspace::new(&sources).unwrap();
         let exe = install.path().join("renamed tool.EXE");
         fs::write(&exe, IMAGE).unwrap();
+        fs::write(install.path().join("neighbor.txt"), b"installation only").unwrap();
         let input = ConverterInput::detect(Some(&exe)).unwrap();
         let backend = input
-            .prepare(&sources, &install.dir, |_, bytes| {
-                assert_eq!(bytes, 0, "no override extraction");
+            .prepare(&sources, &install.dir, |empty, bytes| {
+                assert_eq!(empty.entries()?.count(), 0);
+                assert_eq!(bytes, IMAGE.len() as u64);
+                assert_eq!(
+                    File::options()
+                        .write(true)
+                        .open(&exe)
+                        .unwrap_err()
+                        .raw_os_error(),
+                    Some(32)
+                );
                 Ok(())
             })
             .unwrap();
@@ -445,19 +669,26 @@ mod tests {
             unreachable!()
         };
         let path = workspace.path().to_owned();
-        assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        let copy = path.join("texconv.exe");
+        let copy_id = identity(&File::open(&copy).unwrap()).unwrap();
+        assert_ne!(copy_id, identity(&File::open(&exe).unwrap()).unwrap());
+        assert_eq!(digest(File::open(&copy).unwrap()).unwrap(), PIN);
+        drop(File::options().write(true).open(&exe).unwrap());
         assert_eq!(
             File::options()
                 .write(true)
-                .open(&exe)
+                .open(&copy)
                 .unwrap_err()
                 .raw_os_error(),
             Some(32)
         );
 
         // Ask Windows which image it actually mapped. No test DLL or image code runs.
+        let cwd = path.join("scratch");
+        fs::create_dir(&cwd).unwrap();
         let mut child = executable
-            .command(&path)
+            .command(&cwd)
             .creation_flags(CREATE_SUSPENDED)
             .spawn()
             .unwrap();
@@ -470,13 +701,9 @@ mod tests {
         child.wait().unwrap();
         result.unwrap();
         let image = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
-        assert_eq!(
-            identity(&File::open(image).unwrap()).unwrap(),
-            identity(&File::open(&exe).unwrap()).unwrap()
-        );
+        assert_eq!(identity(&File::open(image).unwrap()).unwrap(), copy_id);
         backend.close().unwrap();
         assert!(!path.exists());
-        fs::rename(&exe, install.path().join("now unlocked.exe")).unwrap();
     }
 
     #[test]
@@ -586,30 +813,29 @@ mod tests {
         for fail_prepare in [false, true] {
             let mut path = PathBuf::new();
             let mut lock = None;
+            let hold = |path: &Path| {
+                File::options()
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(path.join("held"))
+            };
             let backend =
                 ConverterInput::detect(None)
                     .unwrap()
                     .prepare(&sources, &work.dir, |dir, _| {
                         path = final_path(&dir.try_clone()?.into_std_file(), VOLUME_NAME_DOS)?;
-                        let file = path.join("held");
-                        fs::write(&file, b"synthetic")?;
-                        lock = Some(
-                            File::options()
-                                .read(true)
-                                .share_mode(FILE_SHARE_READ)
-                                .open(file)?,
-                        );
                         if fail_prepare {
-                            Err(io::Error::other("synthetic preflight failure"))
-                        } else {
-                            Ok(())
+                            lock = Some(hold(&path)?);
                         }
+                        Ok(())
                     });
             let err = if fail_prepare {
                 let err = backend.err().unwrap();
-                assert!(err.to_string().contains("synthetic preflight failure"));
+                assert!(err.to_string().contains("workspace is not empty"));
                 err
             } else {
+                lock = Some(hold(&path).unwrap());
                 backend.unwrap().close().unwrap_err()
             };
             assert!(err.to_string().contains(path.to_str().unwrap()), "{err}");
