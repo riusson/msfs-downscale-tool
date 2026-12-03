@@ -1,5 +1,6 @@
 use super::*;
 use crate::planning::plan_aggressive;
+use serde_json::Value;
 use std::cell::Cell;
 
 use crate::synthetic_ktx2 as ktx2;
@@ -246,6 +247,41 @@ fn bundled_resize_charges_private_storage_and_cleans_up_on_error_and_cancel() {
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
         assert!(!dest.exists());
         assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
+    }
+}
+
+#[test]
+fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declarations() {
+    let f = Fixture::new();
+    let root = f.package("source", &[]);
+    let read = |fields: &str| {
+        fs::write(
+            root.join("manifest.json"),
+            format!("\u{feff}{{\"package_version\":\"1.0\"{fields}}}"),
+        )
+        .unwrap();
+        let inventory = inventory::scan_packages(std::slice::from_ref(&root), None).unwrap();
+        game_version(&root, &inventory.packages["source"].files["manifest.json"])
+    };
+    // Deeper than a serde_json::Value can deserialize with the default recursion limit.
+    let unrelated = format!(",\"notes\":{}0{}", "[".repeat(256), "]".repeat(256));
+    assert_eq!(read(&unrelated).unwrap(), None);
+    assert_eq!(
+        read(&format!("{unrelated},\"minimum_game_version\":\"01.10.2\"")).unwrap(),
+        Some((vec![1, 10, 2], "01.10.2".into()))
+    );
+    for bad in [
+        "null",
+        "3",
+        "[]",
+        "{}",
+        "\"\"",
+        "\"1..2\"",
+        "\"1.4294967296\"",
+    ] {
+        let err = read(&format!(",\"minimum_game_version\":{bad}")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("minimum_game_version"));
     }
 }
 

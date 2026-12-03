@@ -183,6 +183,63 @@ fn has_file_ancestor<T>(key: &str, files: &BTreeMap<String, T>) -> bool {
 
 const CHUNK: usize = 64 * 1024;
 const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
+const TITLE_LIMIT_CHARS: usize = 256;
+
+fn display_title<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct Title;
+    impl<'de> Visitor<'de> for Title {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a package title")
+        }
+
+        fn visit_str<E>(self, text: &str) -> std::result::Result<Self::Value, E> {
+            let mut title: String = text
+                .split_whitespace()
+                .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+                .take(TITLE_LIMIT_CHARS)
+                .collect();
+            if title.ends_with(' ') {
+                title.pop();
+            }
+            Ok((!title.is_empty()).then_some(title))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            IgnoredAny.visit_map(map).map(|_| None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            IgnoredAny.visit_seq(seq).map(|_| None)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+    de.deserialize_any(Title)
+}
 
 /// Read a display label without authorizing any texture or overlay path.
 pub fn package_title(root: &Path) -> Result<Option<String>> {
@@ -200,15 +257,11 @@ pub fn package_title(root: &Path) -> Result<Option<String>> {
     }
     #[derive(Deserialize)]
     struct Label {
-        #[serde(default)]
-        title: serde_json::Value,
+        #[serde(default, deserialize_with = "display_title")]
+        title: Option<String>,
     }
     let label: Label = parse_metadata(&bytes, path)?;
-    Ok(label
-        .title
-        .as_str()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty()))
+    Ok(label.title)
 }
 
 /// Hash everything; retain only the metadata bytes that the scan consumes.

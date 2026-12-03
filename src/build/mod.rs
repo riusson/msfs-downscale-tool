@@ -11,8 +11,8 @@ use cap_tempfile::{
     TempDir, ambient_authority,
     cap_std::fs::{Dir, OpenOptions},
 };
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -109,20 +109,29 @@ pub(crate) fn game_version(
     if format!("{:x}", Sha256::digest(&bytes)) != inventory.sha256 {
         return Err(invalid("manifest.json changed since preview"));
     }
-    let manifest: Value =
-        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
-    let Some(value) = manifest.get("minimum_game_version") else {
+    #[derive(Deserialize)]
+    struct Manifest {
+        #[serde(default, deserialize_with = "present_version")]
+        minimum_game_version: Option<String>,
+    }
+    // Only an absent field is optional. A present null must fail like any other non-string.
+    fn present_version<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> Result<Option<String>, D::Error> {
+        String::deserialize(de).map(Some)
+    }
+    let manifest: Manifest =
+        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
+            .map_err(|_| invalid("manifest.json: invalid JSON or invalid minimum_game_version"))?;
+    let Some(text) = manifest.minimum_game_version else {
         return Ok(None);
     };
-    let text = value
-        .as_str()
-        .ok_or_else(|| invalid("invalid minimum_game_version"))?;
     let numbers = text
         .split('.')
         .map(str::parse)
         .collect::<Result<Vec<u32>, _>>()
-        .map_err(|_| invalid("invalid minimum_game_version"))?;
-    Ok(Some((numbers, text.into())))
+        .map_err(|_| invalid("manifest.json: invalid minimum_game_version"))?;
+    Ok(Some((numbers, text)))
 }
 
 fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<(u64, u64)> {
