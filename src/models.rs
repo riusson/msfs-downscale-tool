@@ -165,10 +165,23 @@ pub struct BuildReport {
         deserialize_with = "read_unique_map"
     )]
     pub resized_sha256: BTreeMap<String, String>,
+    /// Converter observed during this build. Saved-pack verification cannot establish its identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converter: Option<String>,
     #[serde(default)]
     pub validation: Validation,
+}
+
+impl BuildReport {
+    pub fn resize_summary(&self) -> Option<String> {
+        if self.resized_sha256.is_empty() {
+            return None;
+        }
+        let converter = self.converter.as_deref().unwrap_or("unknown");
+        Some(format!(
+            "Resized texture checksums match. Converter identity: {converter}."
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

@@ -588,14 +588,17 @@ fn resize_preview_needs_no_converter_and_missing_tool_cannot_publish() {
     assert!(!output.exists() && !f.0.join("staging").exists() && !source.join("child").exists());
     #[cfg(all(windows, feature = "bundled-texconv"))]
     {
-        stdout(
+        let built = stdout(
             command("build", &source, &output)
                 .args(["--expect-plan", id])
                 .output()
                 .unwrap(),
             0,
         );
-        stdout(command("verify", &source, &output).output().unwrap(), 0);
+        assert!(built.contains("native converter: Passed"));
+        let saved = stdout(command("verify", &source, &output).output().unwrap(), 0);
+        assert!(saved.contains("Resized texture checksums match. Converter identity: unknown."));
+        assert!(saved.contains("native converter: NotRun"));
         let installed = f.0.join("texconv.exe");
         fs::copy(
             concat!(

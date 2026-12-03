@@ -5,16 +5,11 @@ mod metadata_tests;
 mod tests;
 use crate::build::{filetime, game_version, local};
 use crate::formats::ktx2::Ktx2;
-use crate::inventory::{
-    self, GuardedScan, InventoryError, open_source_file, validate_virtual_path,
-};
+use crate::inventory::{self, GuardedScan, InventoryError, Root, validate_virtual_path};
 use crate::models::{
     BuildReport, Inventory, Plan, SCHEMA_VERSION, TextureAction, Validation, ValidationStatus,
 };
-use cap_tempfile::{
-    ambient_authority,
-    cap_std::fs::{Dir, Metadata, OpenOptions, OpenOptionsExt},
-};
+use cap_tempfile::cap_std::fs::{Dir, Metadata, OpenOptions, OpenOptionsExt};
 use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
@@ -193,6 +188,7 @@ struct Row {
 
 #[derive(Deserialize)]
 struct Manifest {
+    content_type: String,
     description: Option<String>,
     msfs_downscale_resized_sha256: Option<String>,
     package_version: String,
@@ -208,6 +204,20 @@ struct Dependency {
     package_version: String,
 }
 
+struct ManifestObject;
+
+impl<'de> Visitor<'de> for ManifestObject {
+    type Value = Manifest;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a manifest object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Manifest, A::Error> {
+        Manifest::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+    }
+}
+
 fn verify_manifest(
     output: &Dir,
     mut dependencies: BTreeMap<String, String>,
@@ -221,8 +231,11 @@ fn verify_manifest(
             .flat_map(|(id, version)| [id.as_str(), version.as_str()])
             .chain(minimum.as_deref()),
     );
-    let manifest: Manifest = bounded_json(output, "manifest.json", limit, |r| {
-        serde_json::from_reader(r)
+    let manifest = bounded_json(output, "manifest.json", limit, |r| {
+        let mut de = serde_json::Deserializer::from_reader(r);
+        let manifest = (&mut de).deserialize_map(ManifestObject)?;
+        de.end()?;
+        Ok(manifest)
     })?;
     if let Some((plan, resized)) = approved_plan {
         let expected = if resized.is_empty() {
@@ -248,6 +261,9 @@ fn verify_manifest(
                 ));
             }
         }
+    }
+    if manifest.content_type != "MISC" {
+        return Err(invalid("manifest.json: expected content_type MISC"));
     }
     if manifest.package_version != OVERLAY_PACKAGE_VERSION {
         return Err(invalid("manifest.json: incorrect package_version"));
@@ -410,7 +426,7 @@ fn verify_layout(
 }
 
 fn verify_bundle<T>(
-    sources: &[PathBuf],
+    sources: &[Root],
     plan: &Plan,
     inventory: &Inventory,
     bundle: &Dir,
@@ -438,8 +454,8 @@ fn verify_bundle<T>(
     let mut minimum = None;
     let mut ids = BTreeSet::new();
     for root in sources {
-        let absolute = std::path::absolute(root)?;
-        let id = absolute
+        let id = root
+            .spelling
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| invalid("invalid package ID"))?;
@@ -587,12 +603,12 @@ fn compare(
     compare().map_err(|e: io::Error| io::Error::new(e.kind(), format!("{path}: {e}")))
 }
 
-fn verify_guarded(
-    sources: &[PathBuf],
+fn verify_guarded<'a>(
+    sources: &'a [Root],
     plan: &Plan,
     output: &Dir,
     check: &impl Fn() -> io::Result<()>,
-) -> io::Result<GuardedScan> {
+) -> io::Result<GuardedScan<'a>> {
     // Compare using the very source handle being hashed and guarded through publication.
     let mut detail = None;
     let scan = inventory::scan_guarded(
@@ -616,13 +632,13 @@ fn verify_guarded(
     Ok(scan)
 }
 
-pub(crate) fn verify_stage(
-    sources: &[PathBuf],
+pub(crate) fn verify_stage<'a>(
+    sources: &'a [Root],
     plan: &Plan,
     inventory: &Inventory,
     output: &Dir,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<(BuildReport, GuardedScan)> {
+) -> io::Result<(BuildReport, GuardedScan<'a>)> {
     check()?;
     let (mut report, scan) = verify_bundle(sources, plan, inventory, output, false, |output| {
         verify_guarded(sources, plan, output, &check)
@@ -667,7 +683,15 @@ pub fn verify_completed_with_cancel(
         }
     };
     check()?;
-    inventory::validate_roots(sources, &[bundle.to_owned()]).map_err(local)?;
+    let bundle_root = Root::open(bundle, true).map_err(local)?;
+    if !bundle_root.missing.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "bundle directory not found",
+        ));
+    }
+    let sources =
+        inventory::checked_sources(sources, std::slice::from_ref(&bundle_root)).map_err(local)?;
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, &inventory.packages)?;
     if inventory.source_fingerprint != approved.source_fingerprint
@@ -675,7 +699,7 @@ pub fn verify_completed_with_cancel(
     {
         return Err(invalid("inventory differs from approved snapshot"));
     }
-    let bundle = Dir::open_ambient_dir(bundle, ambient_authority())?;
+    let bundle = &bundle_root.dir;
     let saved = match bundle.symlink_metadata("manifest.json") {
         Ok(_) => None,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -684,7 +708,7 @@ pub fn verify_completed_with_cancel(
                     matches!(row.action, TextureAction::Resize { .. }).then_some(path.as_str())
                 },
             ));
-            let report: BuildReport = bounded_json(&bundle, "build-report.json", limit, |r| {
+            let report: BuildReport = bounded_json(bundle, "build-report.json", limit, |r| {
                 serde_json::from_reader(r)
             })?;
             if report.source_fingerprint != approved.source_fingerprint {
@@ -706,18 +730,18 @@ pub fn verify_completed_with_cancel(
     }
     inventory::validate_overlay_mapping(inventory, &replacements).map_err(local)?;
     let (mut report, scan) = verify_bundle(
-        sources,
+        &sources,
         approved,
         inventory,
-        &bundle,
+        bundle,
         saved.is_some(),
         |output| {
             if full_source_hashes {
-                return verify_guarded(sources, approved, output, &check).map(Some);
+                return verify_guarded(&sources, approved, output, &check).map(Some);
             }
-            for root in sources {
-                let absolute = std::path::absolute(root)?;
-                let id = absolute
+            for root in &sources {
+                let id = root
+                    .spelling
                     .file_name()
                     .and_then(|s| s.to_str())
                     .ok_or_else(|| invalid("invalid package ID"))?;
@@ -734,7 +758,7 @@ pub fn verify_completed_with_cancel(
                             .ok_or_else(|| {
                                 invalid(format!("missing texture inventory for {id}/{path}"))
                             })?;
-                        let src = open_source_file(root, path).map_err(local)?;
+                        let src = root.source_file(path).map_err(local)?;
                         compare(output, path, &src, Some(expected), &row.action, &check)?;
                     }
                 }
@@ -747,13 +771,6 @@ pub fn verify_completed_with_cancel(
         report.validation.full_source_hashes = ValidationStatus::Passed;
     }
     if let Some(saved) = saved {
-        if !report.resized_sha256.is_empty() {
-            report.converter = Some(crate::converter::PIN.into());
-            #[cfg(test)]
-            if saved.converter.as_deref() == Some("synthetic-test-backend") {
-                report.converter.clone_from(&saved.converter);
-            }
-        }
         for (path, hash) in &report.resized_sha256 {
             if saved.resized_sha256.get(path) != Some(hash) {
                 return Err(invalid(format!(
@@ -761,13 +778,14 @@ pub fn verify_completed_with_cancel(
                 )));
             }
         }
-        let native_at_build = if report.converter.as_deref() == Some(crate::converter::PIN) {
-            ValidationStatus::Passed
+        // Check the legacy builder's recorded fields without treating them as provenance.
+        let (recorded_converter, native_at_build) = if report.resized_sha256.is_empty() {
+            (None, ValidationStatus::NotRun)
         } else {
-            ValidationStatus::NotRun
+            (Some(crate::converter::PIN), ValidationStatus::Passed)
         };
         if saved.resized_sha256.len() != report.resized_sha256.len()
-            || saved.converter != report.converter
+            || saved.converter.as_deref() != recorded_converter
             || saved.written_textures != report.written_textures
             || saved.written_texture_bytes != report.written_texture_bytes
             || saved.validation.native_converter != native_at_build
@@ -775,9 +793,8 @@ pub fn verify_completed_with_cancel(
         {
             return Err(invalid("build-report.json differs from verified output"));
         }
-    } else if !report.resized_sha256.is_empty() {
-        report.converter = Some(crate::converter::PIN.into());
     }
     check()?;
+    inventory::check_disjoint(&sources, std::slice::from_ref(&bundle_root)).map_err(local)?;
     Ok(report)
 }

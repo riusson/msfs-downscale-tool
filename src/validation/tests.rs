@@ -102,6 +102,55 @@ fn earlier_flat_mip_only_pack_verifies_with_its_original_plan_id() {
     overlay.verify(true).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn completed_verification_rejects_replaced_bundle_directory() {
+    for full in [false, true] {
+        let overlay = Overlay::new();
+        let entered = std::cell::Cell::new(false);
+        let moved = overlay.bundle.with_file_name("original");
+        let err = verify_completed_with_cancel(
+            &overlay.roots,
+            &overlay.plan,
+            &overlay.inventory,
+            &overlay.bundle,
+            full,
+            || {
+                // The first checkpoint precedes opening the bundle.
+                if entered.replace(true) && !moved.exists() {
+                    fs::rename(&overlay.bundle, &moved).unwrap();
+                    fs::create_dir(&overlay.bundle).unwrap();
+                }
+                false
+            },
+        )
+        .unwrap_err();
+        assert!(moved.join("manifest.json").is_file());
+        assert!(err.to_string().contains("directory changed"), "{err}");
+    }
+}
+
+#[test]
+fn flat_and_legacy_manifests_reject_positional_fields() {
+    for overlay in [Overlay::new(), Overlay::legacy()] {
+        edit(overlay.package.join("manifest.json"), |doc| {
+            *doc = json!([
+                doc["content_type"],
+                doc["description"],
+                doc["msfs_downscale_resized_sha256"],
+                doc["package_version"],
+                doc["dependencies"],
+                doc["package_order_hint"],
+                doc["minimum_game_version"],
+                doc["total_package_size"],
+            ]);
+        });
+        let err = overlay.verify(false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("manifest.json"), "{err}");
+    }
+}
+
 #[test]
 fn early_report_read_requires_a_regular_file_in_the_bundle() {
     let overlay = Overlay::legacy();

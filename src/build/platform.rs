@@ -1,19 +1,100 @@
-use super::Dir;
-use std::{ffi::OsStr, io, path::Path};
+use super::{Dir, Root};
+use std::{ffi::OsStr, io};
 
-pub(super) fn check_directory(dir: &Dir, path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
-        id(dir.try_clone()?.into_std_file().metadata()?) == id(std::fs::metadata(path)?)
-    };
-    #[cfg(windows)]
-    let same = {
-        use crate::inventory::windows::{directory, identity};
-        identity(&dir.try_clone()?.into_std_file())? == identity(&directory(path)?)?
-    };
-    if !same {
+// A Linux directory handle pins the inode, not its location. Check from the
+// filesystem root down so each checked parent protects its child's name.
+#[cfg(target_os = "linux")]
+pub(super) fn check_writable_ancestry(root: &Root) -> io::Result<()> {
+    use rustix::fs::{CWD, Mode, OFlags, openat};
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let ancestors = || crate::inventory::linux::Mounts::read()?.writable_ancestors(&root.existing);
+    let paths = ancestors().map_err(super::local)?;
+    for path in &paths {
+        let mut held = openat(CWD, "/", flags, Mode::empty())?;
+        check_writable_owner(&held)?;
+        for component in path.strip_prefix("/").map_err(io::Error::other)? {
+            held = openat(&held, component, flags, Mode::empty())?;
+            check_writable_owner(&held)?;
+        }
+        if path == &root.existing {
+            let dir = Dir::from_std_file(held.into());
+            if volume_id(&dir)? != volume_id(&root.dir)?
+                || rustix::fs::fstat(&dir)?.st_ino != rustix::fs::fstat(&root.dir)?.st_ino
+            {
+                return Err(io::Error::other(
+                    "writable directory changed during validation",
+                ));
+            }
+        }
+    }
+    // A subtree bind's backing parent could move while its ancestry was checked.
+    if paths.len() > 1 && ancestors().map_err(super::local)? != paths {
+        return Err(io::Error::other(
+            "writable bind mount changed during validation",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_writable_owner(fd: impl std::os::fd::AsFd) -> io::Result<()> {
+    let stat = rustix::fs::fstat(fd)?;
+    let trusted_owner = stat.st_uid == 0 || stat.st_uid == rustix::process::geteuid().as_raw();
+    // In a trusted sticky parent (e.g. /tmp), only a child's owner or the
+    // parent owner can rename it. Check the owner of every child we accept.
+    if !trusted_owner || (stat.st_mode & 0o022 != 0 && stat.st_mode & 0o1000 == 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "choose a writable path whose directories cannot be renamed by another user",
+        ));
+    }
+    Ok(())
+}
+
+// `name` is one validated, previously missing component. Concurrent builders may
+// create the same shared parent; never follow a link they leave in its place.
+#[cfg(unix)]
+pub(super) fn create_or_open_child(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    use rustix::fs::{Mode, OFlags, mkdirat};
+    use rustix::io::Errno;
+    match mkdirat(parent, name, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => (),
+        Err(e) => return Err(e.into()),
+    }
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let fd = rustix::fs::openat2(
+        parent,
+        name,
+        flags | OFlags::PATH,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_XDEV | rustix::fs::ResolveFlags::BENEATH,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let fd = rustix::fs::openat(parent, name, flags | OFlags::RDONLY, Mode::empty())?;
+    #[cfg(target_os = "linux")]
+    check_writable_owner(&fd)?;
+    Ok(Dir::from_std_file(fd.into()))
+}
+
+#[cfg(windows)]
+pub(super) fn create_or_open_child(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    use windows_sys::Wdk::Storage::FileSystem::{FILE_DIRECTORY_FILE, FILE_OPEN_IF};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    crate::inventory::windows::open_relative(
+        parent,
+        name,
+        FILE_OPEN_IF,
+        FILE_DIRECTORY_FILE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
+    .map(Dir::from_std_file)
+}
+
+pub(super) fn check_directory(dir: &Dir, root: &Root) -> io::Result<()> {
+    if std::fs::canonicalize(&root.spelling)? != root.existing.join(&root.missing)
+        || !crate::inventory::same_directory(dir, &root.spelling)?
+    {
         return Err(io::Error::other("writable directory changed during build"));
     }
     Ok(())

@@ -48,14 +48,15 @@ pub fn discover_packages(selected: &Path) -> Result<Vec<PathBuf>> {
     Ok(members.into_values().collect())
 }
 
-pub(super) fn is_family(roots: &[(PathBuf, PathBuf)]) -> bool {
-    let Some((first, _)) = roots.first() else {
+pub(super) fn is_family(roots: &[super::paths::Root]) -> bool {
+    let Some(first) = roots.first() else {
         return false;
     };
     let mut base = false;
     let mut common = false;
-    for (path, _) in roots {
-        if path.parent() != first.parent() {
+    for root in roots {
+        let path = &root.spelling;
+        if path.parent() != first.spelling.parent() {
             return false;
         }
         match path

@@ -1,19 +1,17 @@
 use crate::formats::{dds::Surface, ktx2::Ktx2};
 use cap_tempfile::{TempDir, cap_std::fs::Dir};
-use std::{
-    fs::File,
-    io,
-    path::{Path, PathBuf},
-};
+use std::{fs::File, io, path::Path};
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::private_temp_dir;
 
 pub(crate) const PIN: &str = "dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06";
 
 pub(crate) enum ConverterInput {
     #[cfg(windows)]
-    Installed(windows::Executable),
+    Installed(File),
     #[cfg(all(windows, feature = "bundled-texconv"))]
     Bundled,
     #[cfg(test)]
@@ -44,7 +42,7 @@ impl ConverterInput {
         #[cfg(windows)]
         {
             match path {
-                Some(path) => windows::Executable::open(path)
+                Some(path) => windows::open_override(path)
                     .map(Self::Installed)
                     .map_err(|e| {
                         io::Error::new(e.kind(), format!("open texconv {}: {e}", path.display()))
@@ -64,7 +62,7 @@ impl ConverterInput {
 
     pub fn prepare(
         self,
-        _sources: &[PathBuf],
+        _sources: &[crate::inventory::Root],
         _work: &Dir,
         _space: impl FnOnce(&Dir, u64) -> io::Result<()>,
     ) -> io::Result<Converter> {
@@ -75,17 +73,14 @@ impl ConverterInput {
                 Ok(Converter::Fake(fake))
             }
             #[cfg(windows)]
-            Self::Installed(executable) => Converter::prepare_native(_sources, |workspace| {
-                _space(&workspace.dir, 0)?;
-                Ok(executable)
+            Self::Installed(file) => Converter::prepare_native(_sources, |workspace| {
+                _space(&workspace.dir, file.metadata()?.len())?;
+                workspace.install(file)
             }),
             #[cfg(all(windows, feature = "bundled-texconv"))]
             Self::Bundled => Converter::prepare_native(_sources, |workspace| {
-                use std::io::Write;
                 _space(&workspace.dir, windows::IMAGE.len() as u64)?;
-                let path = workspace.path().join("texconv.exe");
-                File::create_new(&path)?.write_all(windows::IMAGE)?;
-                windows::Executable::open(&path)
+                workspace.install(windows::IMAGE)
             }),
         }
     }
@@ -94,7 +89,7 @@ impl ConverterInput {
 impl Converter {
     #[cfg(windows)]
     fn prepare_native(
-        sources: &[PathBuf],
+        sources: &[crate::inventory::Root],
         open: impl FnOnce(&windows::Workspace) -> io::Result<windows::Executable>,
     ) -> io::Result<Self> {
         let workspace = windows::Workspace::new(sources)?;
