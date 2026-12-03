@@ -7,10 +7,7 @@ use crate::inventory::{self, InventoryError, Root, open_source_file, validate_ro
 use crate::models::{BuildReport, Inventory, Plan, SourceFile, TextureAction};
 use crate::planning::aggressive_snapshot;
 use crate::validation;
-use cap_tempfile::{
-    TempDir,
-    cap_std::fs::{Dir, OpenOptions},
-};
+use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -57,8 +54,12 @@ fn write_json(dir: &Dir, path: &str, value: &impl Serialize) -> io::Result<()> {
     file.get_ref().sync_all()
 }
 
-fn private_temp_dir(parent: &Dir) -> io::Result<TempDir> {
-    let dir = TempDir::new_in(parent)?;
+#[cfg(windows)]
+use crate::converter::private_temp_dir;
+
+#[cfg(not(windows))]
+fn private_temp_dir(parent: &Dir) -> io::Result<cap_tempfile::TempDir> {
+    let dir = cap_tempfile::TempDir::new_in(parent)?;
     #[cfg(unix)]
     rustix::fs::chmodat(
         &*dir,
@@ -610,7 +611,10 @@ fn build(
         )
     })?;
     drop(verified_sources);
+    #[cfg(not(windows))]
     records.into_dir()?;
+    #[cfg(windows)]
+    records.persist();
     Ok(report)
 }
 
