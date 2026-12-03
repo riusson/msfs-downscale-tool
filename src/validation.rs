@@ -209,6 +209,20 @@ struct Dependency {
     package_version: String,
 }
 
+struct ManifestObject;
+
+impl<'de> Visitor<'de> for ManifestObject {
+    type Value = Manifest;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a manifest object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Manifest, A::Error> {
+        Manifest::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+    }
+}
+
 fn verify_manifest(
     output: &Dir,
     mut dependencies: BTreeMap<String, String>,
@@ -222,8 +236,11 @@ fn verify_manifest(
             .flat_map(|(id, version)| [id.as_str(), version.as_str()])
             .chain(minimum.as_deref()),
     );
-    let manifest: Manifest = bounded_json(output, "manifest.json", limit, |r| {
-        serde_json::from_reader(r)
+    let manifest = bounded_json(output, "manifest.json", limit, |r| {
+        let mut de = serde_json::Deserializer::from_reader(r);
+        let manifest = (&mut de).deserialize_map(ManifestObject)?;
+        de.end()?;
+        Ok(manifest)
     })?;
     if let Some((plan, resized)) = approved_plan {
         let expected = if resized.is_empty() {

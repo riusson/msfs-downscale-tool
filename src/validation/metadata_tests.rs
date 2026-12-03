@@ -29,6 +29,7 @@ fn generated_manifest_requires_exact_package_version_and_content_type() {
     let dir = Dir::open_ambient_dir(&temp.0, ambient_authority()).unwrap();
     let mut doc = json!({
         "content_type": "MISC",
+        "notes": {"content_type": "MISC"},
         "package_version": OVERLAY_PACKAGE_VERSION,
         "dependencies": [{"name": "base", "package_version": OVERLAY_PACKAGE_VERSION}],
         "package_order_hint": "CUSTOM_SIMOBJECTS_PATCH",
