@@ -48,33 +48,42 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         build_aggressive(sources, &plan, &dest, &root.join("disjoint/work"), || false).unwrap();
         assert!(dest.join("manifest.json").is_file());
 
-        // Change just the mount of the preflight work prefix before materialization.
+        // Change only the mount of the work prefix or selected source after preflight.
         let prefix = root.join("work prefix");
         fs::create_dir(&prefix).unwrap();
         let work = prefix.join("work");
         let out = root.join("new/output");
-        let bound = std::cell::Cell::new(false);
-        let error = build_aggressive(sources, &plan, &out, &work, || {
-            if !bound.replace(true) {
-                let before = fs::metadata(&prefix).unwrap();
-                let status = Command::new("mount")
-                    .arg("--bind")
-                    .arg(&prefix)
-                    .arg(&prefix)
+        for selected in [&prefix, &source] {
+            let bound = std::cell::Cell::new(false);
+            let error = build_aggressive(sources, &plan, &out, &work, || {
+                if !bound.replace(true) {
+                    let before = fs::metadata(selected).unwrap();
+                    let status = Command::new("mount")
+                        .arg("--bind")
+                        .arg(selected)
+                        .arg(selected)
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                    let after = fs::metadata(selected).unwrap();
+                    assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+                }
+                false
+            })
+            .unwrap_err();
+            assert!(
+                bound.get() && error.to_string().contains("directory changed"),
+                "{selected:?}: {error}"
+            );
+            assert!(!work.exists() && !root.join("new").exists());
+            assert!(
+                Command::new("umount")
+                    .arg(selected)
                     .status()
-                    .unwrap();
-                assert!(status.success());
-                let after = fs::metadata(&prefix).unwrap();
-                assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
-            }
-            false
-        })
-        .unwrap_err();
-        assert!(
-            bound.get() && error.to_string().contains("directory changed"),
-            "{error}"
-        );
-        assert!(!work.exists() && !root.join("new").exists());
+                    .unwrap()
+                    .success()
+            );
+        }
         return;
     }
 
