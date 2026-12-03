@@ -3,19 +3,16 @@ mod platform;
 
 use crate::converter::{Converter, ConverterInput};
 use crate::formats::ktx2::{Ktx2, mip_payload_bytes};
-use crate::inventory::{self, InventoryError, open_source_file, validate_roots};
+use crate::inventory::{self, InventoryError, Root};
 use crate::models::{BuildReport, Inventory, Plan, TextureAction};
-use crate::planning::aggressive_snapshot;
+use crate::planning::snapshot_from_roots;
 use crate::validation;
-use cap_tempfile::{
-    ambient_authority,
-    cap_std::fs::{Dir, OpenOptions},
-};
+use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -102,13 +99,12 @@ pub(crate) fn filetime(meta: &cap_tempfile::cap_std::fs::Metadata) -> io::Result
 // Use the contributing manifests' highest declared minimum, comparing version
 // components numerically. Do not copy vendor metadata into the overlay.
 pub(crate) fn game_version(
-    root: &Path,
+    root: &Root,
     inventory: &crate::models::SourceFile,
 ) -> io::Result<Option<(Vec<u32>, String)>> {
+    let file = root.source_file("manifest.json").map_err(local)?;
     let mut bytes = Vec::new();
-    open_source_file(root, "manifest.json")
-        .map_err(local)?
-        .take(inventory.size.saturating_add(1))
+    file.take(inventory.size.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if format!("{:x}", Sha256::digest(&bytes)) != inventory.sha256 {
         return Err(invalid("manifest.json changed since preview"));
@@ -223,16 +219,13 @@ fn check_resize_space(
     }
 }
 
-// Anchor creation to the existing, resolved prefix. If a missing component
-// appears concurrently, fail instead of following a newly installed link.
-fn materialize(path: &Path) -> io::Result<Dir> {
-    let (existing, missing) = inventory::resolved_root(path, true).map_err(local)?;
-    let mut dir = Dir::open_ambient_dir(existing, ambient_authority())?;
-    for name in missing.iter() {
-        dir.create_dir(name)?;
-        dir = dir.open_dir(name)?;
+fn materialize(root: &Root) -> io::Result<Dir> {
+    root.check_location().map_err(local)?;
+    let mut dir = root.dir.try_clone()?;
+    for name in root.missing.iter() {
+        dir = platform::create_or_open_child(&dir, name)?;
     }
-    platform::check_directory(&dir, path)?;
+    platform::check_directory(&dir, root)?;
     Ok(dir)
 }
 
@@ -264,12 +257,21 @@ pub fn log_directory() -> io::Result<PathBuf> {
 
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
-    validate_roots(
-        sources,
-        &[destination.to_owned(), work.to_owned(), log_directory()?],
-    )
-    .map_err(|e| invalid_input(e.local_detail()))?;
-    let absolute = std::path::absolute(destination)?;
+    prepare_roots(sources, destination, work, &log_directory()?).map(|_| ())
+}
+
+fn prepare_roots(
+    sources: &[PathBuf],
+    destination: &Path,
+    work: &Path,
+    logs: &Path,
+) -> io::Result<(Vec<Root>, [Root; 3])> {
+    let open = |p| Root::open(p, true).map_err(|e| invalid_input(e.local_detail()));
+    let writable = [open(destination)?, open(work)?, open(logs)?];
+    let held_sources = inventory::checked_sources(sources, &writable)
+        .map_err(|e| invalid_input(e.local_detail()))?;
+    let [output, work, _] = &writable;
+    let absolute = &output.spelling;
     if sources.iter().filter_map(|s| s.file_name()).any(|source| {
         absolute
             .file_name()
@@ -279,8 +281,7 @@ pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> 
             "choose an output package name different from the source packages",
         ));
     }
-    let (existing, suffix) = inventory::resolved_root(&absolute, true).map_err(local)?;
-    for path in [&absolute, &existing.join(suffix)] {
+    for path in [absolute, &output.existing.join(&output.missing)] {
         if path
             .ancestors()
             .skip(1)
@@ -302,25 +303,30 @@ pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> 
             ));
         }
     }
-    match fs::symlink_metadata(destination) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "output already exists: {}; choose a new bundle directory",
-                    destination.display()
-                ),
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
+    if output.missing.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "output already exists: {}; choose a new bundle directory",
+                destination.display()
+            ),
+        ));
     }
-    let ancestor = |path: &Path| {
-        let absolute = std::path::absolute(path)?;
-        let (existing, _) = inventory::resolved_root(&absolute, true).map_err(local)?;
-        Dir::open_ambient_dir(existing, ambient_authority())
-    };
-    check_publish_volume(&ancestor(work)?, &ancestor(destination)?)
+    check_publish_volume(&work.dir, &output.dir)?;
+    // Publication creates the last output component with a no-replace rename.
+    let [mut parent, work, logs] = writable;
+    parent.spelling.pop();
+    parent.missing.pop();
+    #[cfg(target_os = "linux")]
+    for root in [&parent, &work, &logs] {
+        platform::check_writable_ancestry(root).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("check writable path {}: {e}", root.spelling.display()),
+            )
+        })?;
+    }
+    Ok((held_sources, [parent, work, logs]))
 }
 
 /// SHA-256 of the compact, deterministically ordered plan JSON used by preview.
@@ -446,16 +452,15 @@ fn build(
     cancelled: impl Fn(BuildPhase) -> bool,
     available: impl Fn(&Dir) -> io::Result<u64>,
 ) -> io::Result<BuildReport> {
-    preflight_build(sources, destination, work)?;
     let log_path = log_directory()?;
+    let (held_sources, [parent_root, work_root, logs_root]) =
+        prepare_roots(sources, destination, work, &log_path)?;
     let writable = [destination.to_owned(), work.to_owned(), log_path.clone()];
-    let destination = std::path::absolute(destination)?;
     let name = destination
         .file_name()
         .ok_or_else(|| invalid("missing destination name"))?;
-    let parent_path = destination
-        .parent()
-        .ok_or_else(|| invalid("missing destination parent"))?;
+    let recheck_roots =
+        || inventory::check_disjoint(&held_sources, &inventory::writable_roots(&writable)?);
     let check = |checkpoint| {
         if cancelled(checkpoint) {
             Err(io::Error::other("build cancelled"))
@@ -473,7 +478,7 @@ fn build(
 
     check(BuildPhase::CheckingPlan)?;
     let (fresh, inventory) =
-        aggressive_snapshot(sources, max_dimension, on_chunk).map_err(|e| match e {
+        snapshot_from_roots(&held_sources, max_dimension, on_chunk).map_err(|e| match e {
             crate::planning::PlanError::Scan(e) => invalid_input(e.local_detail()),
             _ => invalid_input(e.to_string()),
         })?;
@@ -494,10 +499,10 @@ fn build(
             Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
     check(BuildPhase::Staging)?;
-    validate_roots(sources, &writable).map_err(local)?;
-    let work = materialize(&std::path::absolute(work)?)?;
-    let parent = materialize(parent_path)?;
-    validate_roots(sources, &writable).map_err(local)?;
+    recheck_roots().map_err(local)?;
+    let work = materialize(&work_root)?;
+    let parent = materialize(&parent_root)?;
+    recheck_roots().map_err(local)?;
     check_publish_volume(&work, &parent)?;
     let output_space = Space {
         path: &writable[1],
@@ -505,7 +510,7 @@ fn build(
         available: available(&work)?,
     };
     let converter = if let Some(input) = converter {
-        Some(input.prepare(sources, &work, |dir, exe| {
+        Some(input.prepare(&held_sources, &work, |dir, exe| {
             #[cfg(windows)]
             let path = crate::inventory::windows::final_path(
                 &dir.try_clone()?.into_std_file(),
@@ -538,7 +543,7 @@ fn build(
         stage.create_dir("package")?;
         let output = stage.open_dir("package")?;
         let resized = write_package(
-            sources,
+            &held_sources,
             &fresh,
             &inventory,
             &output,
@@ -555,7 +560,7 @@ fn build(
     })?;
     cleanup?;
     let (mut report, verified_sources) =
-        validation::verify_stage(sources, &fresh, &inventory, &output, || {
+        validation::verify_stage(&held_sources, &fresh, &inventory, &output, || {
             check(BuildPhase::Verifying)
         })?;
     if report.resized_sha256 != resized {
@@ -566,39 +571,30 @@ fn build(
         report.validation.native_converter = crate::models::ValidationStatus::Passed;
     }
     let save_records = || -> io::Result<_> {
-        validate_roots(sources, &writable).map_err(local)?;
-        let logs = materialize(&log_path)?;
-        validate_roots(sources, &writable).map_err(local)?;
+        recheck_roots().map_err(local)?;
+        let logs = materialize(&logs_root)?;
+        recheck_roots().map_err(local)?;
         let records = private_temp_dir(&logs)?;
         write_json(&records, "plan.json", &fresh)?;
         write_json(&records, "build-report.json", &report)?;
         Ok((logs, records))
     };
-    let (logs, records) = save_records()
-        .or_else(|error| {
-            // Another build may have just created the shared log root.
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                save_records()
-            } else {
-                Err(error)
-            }
-        })
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("save build records in {}: {e}", log_path.display()),
-            )
-        })?;
+    let (logs, records) = save_records().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("save build records in {}: {e}", log_path.display()),
+        )
+    })?;
     check(BuildPhase::Verifying)?;
     verified_sources
         .check_stamps(|| cancelled(BuildPhase::CheckingSourceStamp))
         .map_err(local)?;
     platform::publish(&stage, output, &parent, name, || {
         check(BuildPhase::BeforePublish)?;
-        validate_roots(sources, &writable).map_err(local)?;
-        platform::check_directory(&work, &writable[1])?;
-        platform::check_directory(&logs, &log_path)?;
-        platform::check_directory(&parent, parent_path)
+        platform::check_directory(&work, &work_root)?;
+        platform::check_directory(&logs, &logs_root)?;
+        platform::check_directory(&parent, &parent_root)?;
+        recheck_roots().map_err(local)
     })
     .map_err(|e| {
         io::Error::new(
@@ -615,12 +611,12 @@ fn build(
 }
 
 fn stage_file<'a>(
-    source: &Path,
+    source: &Root,
     output: &Dir,
     path: &'a str,
     write: impl FnOnce(File, &mut File) -> io::Result<()>,
 ) -> io::Result<LayoutEntry<'a>> {
-    let input = open_source_file(source, path).map_err(local)?;
+    let input = source.source_file(path).map_err(local)?;
     let stage = || {
         let mut file = new_file(output, path)?;
         write(input, &mut file)?;
@@ -632,7 +628,7 @@ fn stage_file<'a>(
 }
 
 fn write_package(
-    sources: &[PathBuf],
+    sources: &[Root],
     fresh: &Plan,
     inventory: &Inventory,
     output: &Dir,
@@ -645,8 +641,8 @@ fn write_package(
     let mut dependencies = BTreeMap::new();
     let mut minimum = None;
     for source in sources {
-        let absolute = std::path::absolute(source)?;
-        let id = absolute
+        let id = source
+            .spelling
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| invalid("missing package identifier"))?;
