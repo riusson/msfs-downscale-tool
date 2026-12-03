@@ -129,9 +129,13 @@ fn read_game_version(
     ) -> Result<Option<String>, D::Error> {
         String::deserialize(de).map(Some)
     }
-    let manifest: Manifest =
-        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
-            .map_err(|_| invalid("manifest.json: invalid JSON or invalid minimum_game_version"))?;
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid("manifest.json: invalid UTF-8"))?;
+    if !text.trim_start().starts_with('{') {
+        return Err(invalid("manifest.json: expected a JSON object"));
+    }
+    let manifest: Manifest = serde_json::from_str(text)
+        .map_err(|_| invalid("manifest.json: invalid JSON or invalid minimum_game_version"))?;
     let Some(text) = manifest.minimum_game_version else {
         return Ok(None);
     };

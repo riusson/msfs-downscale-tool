@@ -358,17 +358,24 @@ fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declaration
     let read = |fields: &str| {
         fs::write(
             root.join("manifest.json"),
-            format!("\u{feff}{{\"package_version\":\"1.0\"{fields}}}"),
+            format!("\u{feff}\r\n {{\"package_version\":\"1.0\"{fields}}}"),
         )
         .unwrap();
         let inventory = inventory::scan_packages(std::slice::from_ref(&root), None).unwrap();
         game_version(&root, &inventory.packages["source"].files["manifest.json"])
     };
     // Deeper than a serde_json::Value can deserialize with the default recursion limit.
-    let unrelated = format!(",\"notes\":{}0{}", "[".repeat(256), "]".repeat(256));
+    let unrelated = format!(
+        r#","notes":{}{{"minimum_game_version":"99"}}{}"#,
+        "[".repeat(256),
+        "]".repeat(256)
+    );
     assert_eq!(read(&unrelated).unwrap(), None);
     assert_eq!(
-        read(&format!("{unrelated},\"minimum_game_version\":\"01.10.2\"")).unwrap(),
+        read(&format!(
+            r#"{unrelated},"minimum_game_versi\u006fn":"01.10.2""#
+        ))
+        .unwrap(),
         Some((vec![1, 10, 2], "01.10.2".into()))
     );
     for bad in [
@@ -383,6 +390,31 @@ fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declaration
         let err = read(&format!(",\"minimum_game_version\":{bad}")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("minimum_game_version"));
+    }
+}
+
+#[test]
+fn source_minimum_version_requires_utf8_and_named_fields() {
+    let f = Fixture::new();
+    let root = f.package("source", &[]);
+    for (bytes, reason) in [
+        (
+            &b"\xef\xbb\xbf{\"notes\":\"\xff\",\"minimum_game_version\":\"1.0\"}"[..],
+            "UTF-8",
+        ),
+        (&b"\r\n [\"1.0\"]"[..], "object"),
+    ] {
+        fs::write(root.join("manifest.json"), bytes).unwrap();
+        let record = crate::models::SourceFile {
+            kind: crate::models::FileKind::Manifest,
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sidecar: None,
+        };
+        let err = game_version(&root, &record).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(err.to_string().contains("manifest.json"), "{err}");
     }
 }
 
