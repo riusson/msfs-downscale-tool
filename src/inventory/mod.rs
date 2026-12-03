@@ -524,10 +524,16 @@ impl GuardedScan<'_> {
     }
 
     pub(crate) fn check_roots(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let mounts = linux::Mounts::read()?;
         for (id, package) in &self.selected {
             package
                 .root
                 .check_location()
+                .map_err(|e| e.in_package(id))?;
+            #[cfg(target_os = "linux")]
+            mounts
+                .check_source_mounts(package.root)
                 .map_err(|e| e.in_package(id))?;
         }
         Ok(())

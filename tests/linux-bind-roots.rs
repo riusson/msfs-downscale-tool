@@ -7,9 +7,10 @@ mod package;
 
 use msfs_downscale::inventory::validate_roots;
 use msfs_downscale::{
-    build::{build_aggressive, preflight_build},
+    build::{BuildPhase, build_aggressive, plan_id, preflight_build},
     planning::preview_aggressive,
     validation::verify_completed,
+    workflow::Selection,
 };
 use std::{fs, io::ErrorKind, os::unix::fs::MetadataExt, path::PathBuf, process::Command};
 
@@ -86,6 +87,42 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         .unwrap_err();
         assert!(err.to_string().contains("source mount changed"), "{err}");
         rustix::mount::unmount(&textures, rustix::mount::UnmountFlags::empty()).unwrap();
+
+        let selection = Selection {
+            source: source.clone(),
+            output: root.join("late"),
+            cap: 512,
+        };
+        let work = root.join("disjoint/work");
+        let reviewed = plan_id(&plan).unwrap();
+        // Start with an approved bind; then test a replacement, its removal,
+        // and a new mount where the verified texture was previously unmounted.
+        for change in ["replace", "remove", "add"] {
+            let reached = std::cell::Cell::new(false);
+            let err = selection
+                .build(&work, &reviewed, None, |phase| {
+                    if phase == BuildPhase::BeforePublish {
+                        reached.set(true);
+                        if change == "remove" {
+                            rustix::mount::unmount(&textures, rustix::mount::UnmountFlags::DETACH)
+                                .unwrap();
+                        } else {
+                            rustix::mount::mount_bind(&textures, &textures).unwrap();
+                        }
+                    }
+                    false
+                })
+                .unwrap_err();
+            assert!(
+                reached.get() && err.to_string().contains("source mount changed"),
+                "{change}: {err}"
+            );
+            assert!(!selection.output.exists());
+            assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+            if change == "replace" {
+                rustix::mount::unmount(&textures, rustix::mount::UnmountFlags::empty()).unwrap();
+            }
+        }
 
         rustix::mount::mount_bind(root.join("external"), &textures).unwrap();
         assert!(preview_aggressive(sources, 512, || false).is_err());

@@ -591,11 +591,10 @@ fn build(
         .map_err(local)?;
     platform::publish(&stage, output, &parent, name, || {
         check(BuildPhase::BeforePublish)?;
-        recheck_roots().map_err(local)?;
         platform::check_directory(&work, &work_root)?;
         platform::check_directory(&logs, &logs_root)?;
         platform::check_directory(&parent, &parent_root)?;
-        verified_sources.check_roots().map_err(local)
+        recheck_roots().map_err(local)
     })
     .map_err(|e| {
         io::Error::new(

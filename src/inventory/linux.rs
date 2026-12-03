@@ -16,6 +16,7 @@ fn unknown() -> InventoryError {
     InventoryError::new("cannot establish that roots are disjoint in this mount namespace")
 }
 
+#[derive(PartialEq, Eq)]
 struct Mount {
     parent: u64,
     device: String,
@@ -46,8 +47,12 @@ fn mount_path(field: &[u8]) -> Result<PathBuf> {
 
 pub(crate) struct Mounts(BTreeMap<u64, Mount>);
 
-// Pin each approved mount so its mount ID cannot be recycled during a scan.
-pub(super) type SourceMounts = BTreeMap<PathBuf, (u64, fs::File)>;
+#[derive(Default)]
+pub(super) struct SourceMounts {
+    layout: BTreeMap<u64, Mount>,
+    // Pin each approved mount so its mount ID cannot be recycled during a scan.
+    allowed: BTreeMap<PathBuf, (u64, fs::File)>,
+}
 
 fn mount_id(fd: impl AsFd) -> Result<u64> {
     let stat = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map_err(|_| unknown())?;
@@ -179,7 +184,10 @@ impl Mounts {
         Ok((&mount.device, mount.root.join(relative)))
     }
 
-    pub(super) fn source_mounts(&self, root: &Root) -> Result<SourceMounts> {
+    pub(super) fn source_mounts(mut self, root: &Root) -> Result<SourceMounts> {
+        let package_id = mount_id(&root.dir)?;
+        self.0
+            .retain(|id, m| *id == package_id || m.point.starts_with(&root.existing));
         let (device, backing) = self.package_backing(root)?;
         let mut allowed = BTreeMap::new();
         for (&id, mount) in &self.0 {
@@ -199,7 +207,28 @@ impl Mounts {
                 allowed.insert(relative.to_owned(), (id, handle));
             }
         }
-        Ok(allowed)
+        Ok(SourceMounts {
+            layout: self.0,
+            allowed,
+        })
+    }
+
+    pub(super) fn check_source_mounts(&self, root: &Root) -> Result<()> {
+        let package_id = mount_id(&root.dir)?;
+        let live = self
+            .0
+            .iter()
+            .filter(|(id, m)| **id == package_id || m.point.starts_with(&root.existing));
+        if !live.eq(root.source_mounts.layout.iter()) {
+            return Err(InventoryError::new("source mount changed during inventory"));
+        }
+        for (point, (id, _)) in &root.source_mounts.allowed {
+            let current = open_path(&root.dir, point, BENEATH).map_err(|_| unknown())?;
+            if mount_id(&current)? != *id {
+                return Err(InventoryError::new("source mount changed during inventory"));
+            }
+        }
+        Ok(())
     }
 
     // The parent of a bind-mounted directory can still rename it through
@@ -255,7 +284,7 @@ pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs
     let open_error = |_| InventoryError::at("cannot open source file beneath package root", path);
     let file = if let Some((point, (id, held))) = relative
         .ancestors()
-        .find_map(|p| root.source_mounts.get(p).map(|mount| (p, mount)))
+        .find_map(|p| root.source_mounts.allowed.get(p).map(|mount| (p, mount)))
     {
         let current = open_path(&root.dir, point, BENEATH).map_err(open_error)?;
         let mounts = Mounts::read()?;

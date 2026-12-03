@@ -302,6 +302,12 @@ pub(crate) fn check_disjoint(sources: &[Root], writable: &[Root]) -> Result<()> 
         }
         seen.extend(names);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(mounts) = &mounts {
+        for source in sources {
+            mounts.check_source_mounts(source)?;
+        }
+    }
     Ok(())
 }
 

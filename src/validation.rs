@@ -782,9 +782,6 @@ pub fn verify_completed_with_cancel(
         report.converter = Some(crate::converter::PIN.into());
     }
     check()?;
-    for root in &sources {
-        root.check_location().map_err(local)?;
-    }
-    bundle_root.check_location().map_err(local)?;
+    inventory::check_disjoint(&sources, std::slice::from_ref(&bundle_root)).map_err(local)?;
     Ok(report)
 }
