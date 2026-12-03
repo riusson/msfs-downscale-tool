@@ -58,6 +58,6 @@ With stable Rust installed, run `cargo run --locked -- --help` from the reposito
 
 ## Licence
 
-No project licence has been selected yet. Do not assume this repository or third-party tools are MIT-licensed. Choosing a source-code licence and reviewing third-party notices are release tasks. No licence granted here covers aircraft assets.
+The [MIT licence](LICENSE) covers this project's independently written code and accompanying documentation. It grants no rights to aircraft assets or generated packs. Third-party components, including the bundled converter and fonts, retain their own licences. See the [release checklist and audited Windows build](docs/release-checklist.md).
 
 Independent community project; not affiliated with Fenix Simulations, iniBuilds, Microsoft or Asobo.

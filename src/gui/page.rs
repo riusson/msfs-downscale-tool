@@ -63,10 +63,13 @@ impl Desktop {
             ui.set_width(ui.available_width());
             ui.heading(RichText::new("Aircraft texture pack").size(28.0).strong());
             ui.label("Create a separate pack for use in MSFS 2024. Nothing is enabled automatically.");
-            #[cfg(all(windows, feature = "bundled-texconv"))]
-            ui.collapsing("Microsoft DirectXTex licence", |ui| {
-                ui.label(include_str!("../../target/directxtex-may2026/LICENSE"));
+            ui.collapsing("MSFS Downscale Tool licence", |ui| {
+                ui.label(include_str!("../../LICENSE"));
             });
+            #[cfg(all(windows, feature = "bundled-texconv"))]
+            if ui.link("Third-party notices").clicked() {
+                self.notices = Some(super::notices::Notices::new(super::THIRD_PARTY_NOTICES));
+            }
             let busy = self.worker.is_some();
             section(ui, "Aircraft", |ui| {
                 ui.strong("Which aircraft?");

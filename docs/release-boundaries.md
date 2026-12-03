@@ -18,4 +18,4 @@ Official reference material:
 - https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html
 - https://github.com/microsoft/DirectXTex/wiki/texconv
 
-Repository visibility and licensing remain owner decisions. No public release or repository-visibility change is authorized by the initial project setup task.
+The owner selected [MIT](../LICENSE) for the project's independently written code. It does not relicense third-party components, aircraft files or generated packs. See the [release checklist](release-checklist.md) for the candidate audit, terms review and open decisions. Only the owner decides whether to publish a release or change repository visibility.

@@ -6,12 +6,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(all(windows, feature = "bundled-texconv"))]
+const LICENCES: &str = concat!(
+    include_str!("../LICENSE"),
+    "\nBundled Microsoft DirectXTex (may2026):\n",
+    include_str!("../target/directxtex-may2026/LICENSE")
+);
+#[cfg(not(all(windows, feature = "bundled-texconv")))]
+const LICENCES: &str = include_str!("../LICENSE");
+
 #[derive(Parser)]
 #[command(
     version,
+    after_long_help = LICENCES,
     about = "Build inactive aircraft texture overlays with a resolution cap"
 )]
-#[cfg_attr(all(windows, feature = "bundled-texconv"), command(after_long_help = concat!("Bundled Microsoft DirectXTex (may2026):\n", include_str!("../target/directxtex-may2026/LICENSE"))))]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,

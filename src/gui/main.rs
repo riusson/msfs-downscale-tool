@@ -1,7 +1,13 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod job;
+#[cfg(any(test, all(windows, feature = "bundled-texconv")))]
+mod notices;
 mod page;
+
+#[cfg(all(windows, feature = "bundled-texconv"))]
+const THIRD_PARTY_NOTICES: &str =
+    include_str!("../../target/windows-notices/THIRD-PARTY-NOTICES.txt");
 
 #[cfg(test)]
 #[path = "../../tests/support/ktx2.rs"]
@@ -66,6 +72,8 @@ struct Worker {
 }
 
 struct Desktop {
+    #[cfg(all(windows, feature = "bundled-texconv"))]
+    notices: Option<notices::Notices>,
     source: PathBuf,
     aircraft: Option<Aircraft>,
     output_parent: Option<PathBuf>,
@@ -95,6 +103,8 @@ impl Desktop {
                 egui::Stroke::new(2.0_f32, accent(style.visuals.dark_mode));
         });
         Self {
+            #[cfg(all(windows, feature = "bundled-texconv"))]
+            notices: None,
             source: PathBuf::new(),
             aircraft: None,
             output_parent: None,
@@ -248,6 +258,13 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         egui::CentralPanel::default().show(ctx, |ui| {
+            #[cfg(all(windows, feature = "bundled-texconv"))]
+            if let Some(notices) = &mut self.notices {
+                if notices.show(ui, THIRD_PARTY_NOTICES) {
+                    self.notices = None;
+                }
+                return;
+            }
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
                 .show(ui, |ui| self.page(ui));
