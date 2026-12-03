@@ -373,15 +373,50 @@ fn resolves_links_and_rejects_escape_case_only_siblings_and_dangling_roots() {
 }
 
 #[cfg(windows)]
-fn junction(alias: &Path, target: &Path) {
-    let status = std::process::Command::new("pwsh.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-            "New-Item -ErrorAction Stop -ItemType Junction -Path $env:TEST_ALIAS -Target $env:TEST_TARGET | Out-Null"])
-        .env("TEST_ALIAS", alias)
-        .env("TEST_TARGET", target)
-        .status()
+use windows::junction;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn source_open_uses_the_held_root_and_refuses_a_replaced_component() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let base = f.package("base", &[("subdir/file.cfg", b"inside")]);
+    let outside = f.package("outside", &[("file.cfg", b"outside")]);
+    let root = Root::open(&base, false).unwrap();
+    symlink(base.join("subdir"), base.join("absolute-link")).unwrap();
+    let path = "absolute-link/file.cfg";
+    let mut bytes = vec![];
+    root.source_file(path)
+        .unwrap()
+        .read_to_end(&mut bytes)
         .unwrap();
-    assert!(status.success());
+    assert_eq!(bytes, b"inside");
+    let resolved = paths::resolve_file(&root.existing, path).unwrap();
+    fs::rename(base.join("subdir"), base.join("original")).unwrap();
+    symlink(&outside, base.join("subdir")).unwrap();
+    assert!(linux::source_file(&root, &resolved, path).is_err());
+    fs::rename(&base, f.0.join("old-root")).unwrap();
+    fs::create_dir_all(base.join("subdir")).unwrap();
+    fs::write(base.join("subdir/file.cfg"), b"replacement").unwrap();
+    assert!(root.source_file("subdir/file.cfg").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fifo_source_entry_is_rejected_without_waiting_for_a_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::sync::mpsc;
+    let f = Fixture::new();
+    let base = f.package("base", &[]);
+    mkfifoat(CWD, base.join("pipe"), Mode::RWXU).unwrap();
+    let (result, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = result.send(open_source_file(&base, "pipe").unwrap_err().to_string());
+    });
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "source entry is not a regular file"
+    );
 }
 
 #[cfg(windows)]
@@ -476,7 +511,7 @@ fn large_payload_is_hashed_in_bounded_chunks_without_retaining_it() {
         .unwrap()
         .set_len(size as u64)
         .unwrap();
-    let root = fs::canonicalize(root).unwrap();
+    let root = Root::open(&root, false).unwrap();
     let stamp = Stamp::read(&root, "large.ktx2").unwrap();
     let mut sizes = Vec::new();
     let (file, captured) = read_file(&root, "large.ktx2", &stamp, FileKind::Ktx2, &mut |_, n| {

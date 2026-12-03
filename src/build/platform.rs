@@ -1,19 +1,105 @@
 use super::Dir;
 use std::{ffi::OsStr, io, path::Path};
 
+// `name` is one validated, previously missing component. Concurrent builders may
+// create the same shared parent; never follow a link they leave in its place.
+#[cfg(unix)]
+pub(super) fn create_or_open_child(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    use rustix::fs::{Mode, OFlags, mkdirat};
+    use rustix::io::Errno;
+    match mkdirat(parent, name, Mode::from_bits_truncate(0o777)) {
+        Ok(()) | Err(Errno::EXIST) => (),
+        Err(e) => return Err(e.into()),
+    }
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    let fd = rustix::fs::openat2(
+        parent,
+        name,
+        flags | OFlags::PATH,
+        Mode::empty(),
+        rustix::fs::ResolveFlags::NO_XDEV | rustix::fs::ResolveFlags::BENEATH,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let fd = rustix::fs::openat(parent, name, flags | OFlags::RDONLY, Mode::empty())?;
+    Ok(Dir::from_std_file(fd.into()))
+}
+
+#[cfg(windows)]
+pub(super) fn create_or_open_child(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle},
+    };
+    use windows_sys::{
+        Wdk::{
+            Foundation::OBJECT_ATTRIBUTES,
+            Storage::FileSystem::{
+                FILE_DIRECTORY_FILE, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
+                FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            },
+        },
+        Win32::{
+            Foundation::{
+                OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING,
+            },
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            },
+            System::IO::IO_STATUS_BLOCK,
+        },
+    };
+    let mut wide: Vec<_> = name.encode_wide().collect();
+    let bytes = u16::try_from(size_of_val(wide.as_slice()))
+        .map_err(|_| io::Error::other("directory name too long"))?;
+    let name = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle(),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..Default::default()
+    };
+    let mut handle = std::ptr::null_mut();
+    // NT accepts a single component relative to a live directory handle. Keep the
+    // counted name and outputs live through this synchronous create/open.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_GENERIC_READ,
+            &attributes,
+            &mut IO_STATUS_BLOCK::default(),
+            std::ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN_IF,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    // NtCreateFile returned a new owned handle.
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(
+            "writable directory replaced with a reparse point",
+        ));
+    }
+    Ok(Dir::from_std_file(file))
+}
+
 pub(super) fn check_directory(dir: &Dir, path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
-        id(dir.try_clone()?.into_std_file().metadata()?) == id(std::fs::metadata(path)?)
-    };
-    #[cfg(windows)]
-    let same = {
-        use crate::inventory::windows::{directory, identity};
-        identity(&dir.try_clone()?.into_std_file())? == identity(&directory(path)?)?
-    };
-    if !same {
+    if !crate::inventory::same_directory(dir, path)? {
         return Err(io::Error::other("writable directory changed during build"));
     }
     Ok(())

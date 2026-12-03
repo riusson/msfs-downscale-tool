@@ -108,8 +108,8 @@ pub(super) struct LocalRoot {
 }
 
 impl LocalRoot {
-    pub(super) fn new(spelling: &Path, existing: &Path, missing: &Path) -> Result<Self> {
-        let Some(Component::Prefix(prefix)) = spelling.components().next() else {
+    pub(super) fn new(root: &super::paths::Root) -> Result<Self> {
+        let Some(Component::Prefix(prefix)) = root.spelling.components().next() else {
             return Err(unknown_roots());
         };
         let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
@@ -123,7 +123,11 @@ impl LocalRoot {
             return Err(unknown_roots());
         }
 
-        let handle = directory(existing).map_err(|_| unknown_roots())?;
+        let handle = root
+            .dir
+            .try_clone()
+            .map_err(|_| unknown_roots())?
+            .into_std_file();
         let path = final_path(&handle, VOLUME_NAME_GUID).map_err(|_| unknown_roots())?;
         // A local spelling can still traverse a reparse point to an SMB share,
         // which has no local volume GUID path.
@@ -151,7 +155,7 @@ impl LocalRoot {
                 return Err(unknown_roots());
             }
         }
-        components.extend(missing.iter().map(OsStr::to_owned));
+        components.extend(root.missing.iter().map(OsStr::to_owned));
         Ok(Self {
             directories,
             components,
@@ -186,4 +190,16 @@ fn same_name(left: &OsStr, right: &OsStr) -> Result<bool> {
         return Err(unknown_roots());
     }
     Ok(result == CSTR_EQUAL)
+}
+
+#[cfg(test)]
+pub(crate) fn junction(alias: &Path, target: &Path) {
+    let status = std::process::Command::new("pwsh.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ErrorAction Stop -ItemType Junction -Path $env:TEST_ALIAS -Target $env:TEST_TARGET | Out-Null"])
+        .env("TEST_ALIAS", alias)
+        .env("TEST_TARGET", target)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
