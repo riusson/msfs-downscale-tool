@@ -1,7 +1,9 @@
 use super::*;
 use crate::planning::plan_aggressive;
+use cap_tempfile::ambient_authority;
 use serde_json::Value;
 use std::cell::Cell;
+use std::fs;
 
 use crate::synthetic_ktx2 as ktx2;
 use crate::synthetic_package::Fixture;
@@ -599,6 +601,51 @@ fn rejects_overlapping_roots_before_writing() {
         );
         assert!(!out.exists());
         assert!(!work.exists());
+    }
+}
+
+#[test]
+fn root_creation_never_follows_a_redirect_after_disjointness_validation() {
+    #[cfg(unix)]
+    let link = |alias: &Path, target: &Path| std::os::unix::fs::symlink(target, alias).unwrap();
+    #[cfg(windows)]
+    let link = crate::inventory::windows::junction;
+    let f = Fixture::new();
+    let source = base(&f);
+    let alias = f.0.join("alias");
+    let safe = f.0.join("safe");
+    fs::create_dir(&safe).unwrap();
+    link(&alias, &safe);
+    let output = alias.join("output/pack");
+    let work = alias.join("work");
+    let logs = safe.join("state/logs");
+    let (_, writable) =
+        prepare_roots(std::slice::from_ref(&source), &output, &work, &logs).unwrap();
+    // Retarget an existing ancestor and install a link at a formerly absent component.
+    #[cfg(unix)]
+    fs::remove_file(&alias).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&alias).unwrap();
+    link(&alias, &source);
+    link(&safe.join("state"), &source);
+    for root in &writable {
+        assert!(materialize(root).is_err());
+    }
+    for name in ["output", "work", "logs"] {
+        assert!(
+            !source.join(name).exists(),
+            "{name} was created inside source"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(safe.join("state")).unwrap();
+        let moved = source.join("moved");
+        fs::rename(&safe, &moved).unwrap();
+        link(&safe, &moved);
+        assert!(materialize(&writable[2]).is_err());
+        assert!(!moved.join("state").exists());
     }
 }
 

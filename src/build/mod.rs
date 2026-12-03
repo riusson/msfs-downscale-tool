@@ -3,19 +3,19 @@ mod platform;
 
 use crate::converter::{Converter, ConverterInput};
 use crate::formats::ktx2::{Ktx2, mip_payload_bytes};
-use crate::inventory::{self, InventoryError, open_source_file, validate_roots};
+use crate::inventory::{self, InventoryError, Root, open_source_file, validate_roots};
 use crate::models::{BuildReport, Inventory, Plan, SourceFile, TextureAction};
 use crate::planning::aggressive_snapshot;
 use crate::validation;
 use cap_tempfile::{
-    TempDir, ambient_authority,
+    TempDir,
     cap_std::fs::{Dir, OpenOptions},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -101,10 +101,18 @@ pub(crate) fn game_version(
     root: &Path,
     inventory: &crate::models::SourceFile,
 ) -> io::Result<Option<(Vec<u32>, String)>> {
+    read_game_version(
+        open_source_file(root, "manifest.json").map_err(local)?,
+        inventory,
+    )
+}
+
+fn read_game_version(
+    file: File,
+    inventory: &crate::models::SourceFile,
+) -> io::Result<Option<(Vec<u32>, String)>> {
     let mut bytes = Vec::new();
-    open_source_file(root, "manifest.json")
-        .map_err(local)?
-        .take(inventory.size.saturating_add(1))
+    file.take(inventory.size.saturating_add(1))
         .read_to_end(&mut bytes)?;
     if format!("{:x}", Sha256::digest(&bytes)) != inventory.sha256 {
         return Err(invalid("manifest.json changed since preview"));
@@ -228,16 +236,13 @@ fn check_resize_space(
     }
 }
 
-// Anchor creation to the existing, resolved prefix. If a missing component
-// appears concurrently, fail instead of following a newly installed link.
-fn materialize(path: &Path) -> io::Result<Dir> {
-    let (existing, missing) = inventory::resolved_root(path, true).map_err(local)?;
-    let mut dir = Dir::open_ambient_dir(existing, ambient_authority())?;
-    for name in missing.iter() {
-        dir.create_dir(name)?;
-        dir = dir.open_dir(name)?;
+fn materialize(root: &Root) -> io::Result<Dir> {
+    root.check_location().map_err(local)?;
+    let mut dir = root.dir.try_clone()?;
+    for name in root.missing.iter() {
+        dir = platform::create_or_open_child(&dir, name)?;
     }
-    platform::check_directory(&dir, path)?;
+    platform::check_directory(&dir, &root.spelling)?;
     Ok(dir)
 }
 
@@ -269,12 +274,21 @@ pub fn log_directory() -> io::Result<PathBuf> {
 
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
-    validate_roots(
-        sources,
-        &[destination.to_owned(), work.to_owned(), log_directory()?],
-    )
-    .map_err(|e| invalid_input(e.local_detail()))?;
-    let absolute = std::path::absolute(destination)?;
+    prepare_roots(sources, destination, work, &log_directory()?).map(|_| ())
+}
+
+fn prepare_roots(
+    sources: &[PathBuf],
+    destination: &Path,
+    work: &Path,
+    logs: &Path,
+) -> io::Result<(Vec<Root>, [Root; 3])> {
+    let open = |p| Root::open(p, true).map_err(|e| invalid_input(e.local_detail()));
+    let writable = [open(destination)?, open(work)?, open(logs)?];
+    let held_sources = inventory::checked_sources(sources, &writable)
+        .map_err(|e| invalid_input(e.local_detail()))?;
+    let [output, work, _] = &writable;
+    let absolute = &output.spelling;
     if sources.iter().filter_map(|s| s.file_name()).any(|source| {
         absolute
             .file_name()
@@ -284,8 +298,7 @@ pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> 
             "choose an output package name different from the source packages",
         ));
     }
-    let (existing, suffix) = inventory::resolved_root(&absolute, true).map_err(local)?;
-    for path in [&absolute, &existing.join(suffix)] {
+    for path in [absolute, &output.existing.join(&output.missing)] {
         if path
             .ancestors()
             .skip(1)
@@ -307,25 +320,21 @@ pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> 
             ));
         }
     }
-    match fs::symlink_metadata(destination) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "output already exists: {}; choose a new bundle directory",
-                    destination.display()
-                ),
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
+    if output.missing.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "output already exists: {}; choose a new bundle directory",
+                destination.display()
+            ),
+        ));
     }
-    let ancestor = |path: &Path| {
-        let absolute = std::path::absolute(path)?;
-        let (existing, _) = inventory::resolved_root(&absolute, true).map_err(local)?;
-        Dir::open_ambient_dir(existing, ambient_authority())
-    };
-    check_publish_volume(&ancestor(work)?, &ancestor(destination)?)
+    check_publish_volume(&work.dir, &output.dir)?;
+    // Publication creates the last output component with a no-replace rename.
+    let [mut parent, work, logs] = writable;
+    parent.spelling.pop();
+    parent.missing.pop();
+    Ok((held_sources, [parent, work, logs]))
 }
 
 /// SHA-256 of the compact, deterministically ordered plan JSON used by preview.
@@ -451,16 +460,14 @@ fn build(
     cancelled: impl Fn(BuildPhase) -> bool,
     available: impl Fn(&Dir) -> io::Result<u64>,
 ) -> io::Result<BuildReport> {
-    preflight_build(sources, destination, work)?;
     let log_path = log_directory()?;
+    let (held_sources, [parent_root, work_root, logs_root]) =
+        prepare_roots(sources, destination, work, &log_path)?;
     let writable = [destination.to_owned(), work.to_owned(), log_path.clone()];
-    let destination = std::path::absolute(destination)?;
     let name = destination
         .file_name()
         .ok_or_else(|| invalid("missing destination name"))?;
-    let parent_path = destination
-        .parent()
-        .ok_or_else(|| invalid("missing destination parent"))?;
+    let parent_path = &parent_root.spelling;
     let check = |checkpoint| {
         if cancelled(checkpoint) {
             Err(io::Error::other("build cancelled"))
@@ -500,8 +507,8 @@ fn build(
     }
     check(BuildPhase::Staging)?;
     validate_roots(sources, &writable).map_err(local)?;
-    let work = materialize(&std::path::absolute(work)?)?;
-    let parent = materialize(parent_path)?;
+    let work = materialize(&work_root)?;
+    let parent = materialize(&parent_root)?;
     validate_roots(sources, &writable).map_err(local)?;
     check_publish_volume(&work, &parent)?;
     let output_space = Space {
@@ -543,7 +550,7 @@ fn build(
         stage.create_dir("package")?;
         let output = stage.open_dir("package")?;
         let resized = write_package(
-            sources,
+            &held_sources,
             &fresh,
             &inventory,
             &output,
@@ -572,28 +579,19 @@ fn build(
     }
     let save_records = || -> io::Result<_> {
         validate_roots(sources, &writable).map_err(local)?;
-        let logs = materialize(&log_path)?;
+        let logs = materialize(&logs_root)?;
         validate_roots(sources, &writable).map_err(local)?;
         let records = private_temp_dir(&logs)?;
         write_json(&records, "plan.json", &fresh)?;
         write_json(&records, "build-report.json", &report)?;
         Ok((logs, records))
     };
-    let (logs, records) = save_records()
-        .or_else(|error| {
-            // Another build may have just created the shared log root.
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                save_records()
-            } else {
-                Err(error)
-            }
-        })
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("save build records in {}: {e}", log_path.display()),
-            )
-        })?;
+    let (logs, records) = save_records().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("save build records in {}: {e}", log_path.display()),
+        )
+    })?;
     check(BuildPhase::Verifying)?;
     verified_sources
         .check_stamps(|| cancelled(BuildPhase::CheckingSourceStamp))
@@ -617,12 +615,12 @@ fn build(
 }
 
 fn stage_file<'a>(
-    source: &Path,
+    source: &Root,
     output: &Dir,
     path: &'a str,
     write: impl FnOnce(File, &mut File) -> io::Result<()>,
 ) -> io::Result<LayoutEntry<'a>> {
-    let input = open_source_file(source, path).map_err(local)?;
+    let input = source.source_file(path).map_err(local)?;
     let stage = || {
         let mut file = new_file(output, path)?;
         write(input, &mut file)?;
@@ -660,7 +658,7 @@ fn read_resize_source(
 }
 
 fn write_package(
-    sources: &[PathBuf],
+    sources: &[Root],
     fresh: &Plan,
     inventory: &Inventory,
     output: &Dir,
@@ -673,8 +671,8 @@ fn write_package(
     let mut dependencies = BTreeMap::new();
     let mut minimum = None;
     for source in sources {
-        let absolute = std::path::absolute(source)?;
-        let id = absolute
+        let id = source
+            .spelling
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| invalid("missing package identifier"))?;
@@ -720,7 +718,10 @@ fn write_package(
         }
         if package.required_dependency || layout.len() != previous_count {
             dependencies.insert(id.to_owned(), &package.package_version);
-            minimum = minimum.max(game_version(source, &package.files["manifest.json"])?);
+            minimum = minimum.max(read_game_version(
+                source.source_file("manifest.json").map_err(local)?,
+                &package.files["manifest.json"],
+            )?);
         }
     }
     layout.sort_unstable_by_key(|e| e.path);

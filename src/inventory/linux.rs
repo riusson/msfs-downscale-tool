@@ -1,4 +1,7 @@
-use super::{InventoryError, Result, paths::folded_root};
+use super::{
+    InventoryError, Result,
+    paths::{Root, folded_root},
+};
 use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 use std::{
     collections::BTreeMap,
@@ -85,13 +88,17 @@ impl Mounts {
 
     /// Project paths below bind mounts into the underlying filesystem's namespace.
     /// Include nested mounts: a source can contain an alias of a writable root too.
-    pub(super) fn backing_paths(
-        &self,
-        existing: &Path,
-        missing: &Path,
-    ) -> Result<Vec<(&str, PathBuf)>> {
-        let root_id = self.visible_id(existing)?;
-        let mount = &self.0[&root_id];
+    pub(super) fn backing_paths(&self, held: &Root) -> Result<Vec<(&str, PathBuf)>> {
+        let existing = &held.existing;
+        let missing = &held.missing;
+        let stat =
+            statx(&held.dir, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID).map_err(|_| unknown())?;
+        let root_id = stat.stx_mnt_id;
+        let mount = self
+            .0
+            .get(&root_id)
+            .filter(|_| stat.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+            .ok_or_else(unknown)?;
         let relative = existing.strip_prefix(&mount.point).map_err(|_| unknown())?;
         let root = existing.join(missing);
         let mut paths = vec![(
@@ -126,4 +133,33 @@ impl Mounts {
         }
         Ok(paths)
     }
+}
+
+/// Canonicalization supports absolute as well as relative in-package links.
+/// Only this lookup below the held root authorizes the actual read.
+pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    let relative = resolved
+        .strip_prefix(&root.existing)
+        .map_err(|_| InventoryError::at("source file resolves outside package", path))?;
+    let fd = openat2(
+        &root.dir,
+        relative,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )
+    .map_err(|_| InventoryError::at("cannot open source file beneath package root", path))?;
+    let file = fs::File::from(fd);
+    if !file
+        .metadata()
+        .map_err(|_| InventoryError::at("cannot inspect open source file", path))?
+        .is_file()
+    {
+        return Err(InventoryError::at(
+            "source entry is not a regular file",
+            path,
+        ));
+    }
+    Ok(file)
 }
