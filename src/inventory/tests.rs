@@ -15,6 +15,48 @@ fn header() -> [u8; 80] {
 }
 
 #[test]
+fn display_title_bounds_normalized_unicode_and_skips_non_strings() {
+    let f = Fixture::new();
+    let root = f.package("source", &[]);
+    let read = |manifest: &str| {
+        fs::write(root.join("manifest.json"), format!("\u{feff}{manifest}")).unwrap();
+        package_title(&root)
+    };
+    let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+    assert_eq!(
+        read(&format!(
+            r#"{{"other":{deep},"title":"  \tAir\u00a0  été\n "}}"#
+        ))
+        .unwrap(),
+        Some("Air été".into())
+    );
+    let many_words = r"飛 \t ".repeat(10_000);
+    let title = read(&format!(r#"{{"title":"{many_words}"}}"#))
+        .unwrap()
+        .unwrap();
+    assert_eq!(title, "飛 ".repeat(TITLE_LIMIT_CHARS / 2).trim_end());
+    let long_word = "飛".repeat(TITLE_LIMIT_CHARS + 1);
+    assert_eq!(
+        read(&format!(r#"{{"title":"{long_word}"}}"#)).unwrap(),
+        Some("飛".repeat(TITLE_LIMIT_CHARS))
+    );
+    assert_eq!(read("{}").unwrap(), None);
+    for value in [
+        "null",
+        "true",
+        "-1",
+        "1",
+        "2.5",
+        "\" \\n \"",
+        &deep,
+        &format!("{{\"nested\":{deep}}}"),
+    ] {
+        assert_eq!(read(&format!(r#"{{"title":{value}}}"#)).unwrap(), None);
+    }
+    assert!(read(r#"{"title":{"bad":[1,]}}"#).is_err());
+}
+
+#[test]
 fn selected_layout_is_the_namespace_and_snapshot_is_repeatable() {
     let f = Fixture::new();
     let texture = "Liveries/Bleu été/T.KtX2";

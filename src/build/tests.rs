@@ -1,6 +1,7 @@
 use super::*;
 use crate::planning::plan_aggressive;
 use cap_tempfile::ambient_authority;
+use serde_json::Value;
 use std::cell::Cell;
 use std::fs;
 
@@ -286,6 +287,75 @@ fn bundled_resize_charges_private_storage_and_cleans_up_on_error_and_cancel() {
         assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
         assert!(!dest.exists());
         assert_eq!(plan_aggressive(&sources, 8).unwrap(), plan);
+    }
+}
+
+#[test]
+fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declarations() {
+    let f = Fixture::new();
+    let root = f.package("source", &[]);
+    let held = Root::open(&root, false).unwrap();
+    let read = |fields: &str| {
+        fs::write(
+            root.join("manifest.json"),
+            format!("\u{feff}\r\n {{\"package_version\":\"1.0\"{fields}}}"),
+        )
+        .unwrap();
+        let inventory = inventory::scan_packages(std::slice::from_ref(&root), None).unwrap();
+        game_version(&held, &inventory.packages["source"].files["manifest.json"])
+    };
+    // Deeper than a serde_json::Value can deserialize with the default recursion limit.
+    let unrelated = format!(
+        r#","notes":{}{{"minimum_game_version":"99"}}{}"#,
+        "[".repeat(256),
+        "]".repeat(256)
+    );
+    assert_eq!(read(&unrelated).unwrap(), None);
+    assert_eq!(
+        read(&format!(
+            r#"{unrelated},"minimum_game_versi\u006fn":"01.10.2""#
+        ))
+        .unwrap(),
+        Some((vec![1, 10, 2], "01.10.2".into()))
+    );
+    for bad in [
+        "null",
+        "3",
+        "[]",
+        "{}",
+        "\"\"",
+        "\"1..2\"",
+        "\"1.4294967296\"",
+    ] {
+        let err = read(&format!(",\"minimum_game_version\":{bad}")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("minimum_game_version"));
+    }
+}
+
+#[test]
+fn source_minimum_version_requires_utf8_and_named_fields() {
+    let f = Fixture::new();
+    let root = f.package("source", &[]);
+    let held = Root::open(&root, false).unwrap();
+    for (bytes, reason) in [
+        (
+            &b"\xef\xbb\xbf{\"notes\":\"\xff\",\"minimum_game_version\":\"1.0\"}"[..],
+            "UTF-8",
+        ),
+        (&b"\r\n [\"1.0\"]"[..], "object"),
+    ] {
+        fs::write(root.join("manifest.json"), bytes).unwrap();
+        let record = crate::models::SourceFile {
+            kind: crate::models::FileKind::Manifest,
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sidecar: None,
+        };
+        let err = game_version(&held, &record).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(err.to_string().contains("manifest.json"), "{err}");
     }
 }
 

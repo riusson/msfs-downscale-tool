@@ -1,4 +1,4 @@
-use super::{InventoryError, Result, parse_metadata, paths::root_spelling};
+use super::{InventoryError, Result, parse_manifest_fields, paths::root_spelling};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,14 +73,14 @@ pub(super) fn is_family(roots: &[super::paths::Root]) -> bool {
     base && common
 }
 
-pub(super) fn validate_manifest(id: &str, bytes: &[u8], version: &str) -> Result<()> {
+pub(super) fn validate_manifest(id: &str, text: &str, version: &str) -> Result<()> {
     #[derive(Deserialize)]
     struct Identity {
         creator: String,
         content_type: String,
         title: String,
     }
-    let manifest: Identity = parse_metadata(bytes, "manifest.json")?;
+    let manifest: Identity = parse_manifest_fields(text)?;
     let title_has = |word: &str| {
         manifest
             .title
