@@ -61,7 +61,7 @@ impl Desktop {
     pub(super) fn page(&mut self, ui: &mut Ui) {
         egui::Frame::NONE.inner_margin(14).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading(RichText::new("Aircraft texture pack").size(28.0).strong());
+            ui.heading(RichText::new("MSFS texture pack").size(28.0).strong());
             ui.label("Create a separate pack for use in MSFS 2024. Nothing is enabled automatically.");
             ui.collapsing("MSFS Downscale Tool licence", |ui| {
                 ui.label(include_str!("../../LICENSE"));
@@ -71,11 +71,11 @@ impl Desktop {
                 self.notices = Some(super::notices::Notices::new(super::THIRD_PARTY_NOTICES));
             }
             let busy = self.worker.is_some();
-            section(ui, "Aircraft", |ui| {
-                ui.strong("Which aircraft?");
-                ui.label("Choose the installed aircraft folder containing manifest.json and layout.json.");
-                if ui.add_enabled(!busy, egui::Button::new("Choose aircraft folder…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().set_title("Choose aircraft folder").pick_folder() {
+            section(ui, "Add-on", |ui| {
+                ui.strong("Which package?");
+                ui.label("Choose the installed add-on folder containing manifest.json and layout.json.");
+                if ui.add_enabled(!busy, egui::Button::new("Choose package folder…")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().set_title("Choose package folder").pick_folder() {
                     self.source = path;
                     self.aircraft = None;
                     self.output_parent = None;
@@ -142,7 +142,7 @@ impl Desktop {
                     });
                 } else if self.verified {
                     ui.strong("Enable this pack");
-                    ui.label("Close MSFS. Keep the aircraft enabled and disable competing texture packs. Enable the overlay folder containing manifest.json, then restart MSFS.");
+                    ui.label("Close MSFS. Keep the original add-on enabled and disable competing texture packs. Enable the overlay folder containing manifest.json, then restart MSFS.");
                     ui.strong("Return to original textures");
                     ui.label("Close MSFS, disable this texture pack and restart. Verification checks the files on disk; it does not check what MSFS loaded.");
                     if primary(ui, true, "Verify this pack again") { self.start(ui.ctx(), Task::Verify); }
@@ -150,7 +150,7 @@ impl Desktop {
                     let create = ui.horizontal_wrapped(|ui| {
                         let clicked = primary(ui, true, "Create texture pack");
                         ui.vertical(|ui| {
-                            ui.label("Your original aircraft files stay unchanged.");
+                            ui.label("Your original add-on files stay unchanged.");
                             ui.label("The pack stays inactive until you enable it.");
                         });
                         clicked
@@ -160,7 +160,7 @@ impl Desktop {
                     self.start(ui.ctx(), Task::Preview);
                 }
                 ui.separator();
-                ui.label("Already have a pack? Choose its original aircraft and texture size, then select the pack to check.");
+                ui.label("Already have a pack? Choose its original add-on and texture size, then select the pack to check.");
                 if ui.add_enabled(!busy && self.aircraft.is_some(), egui::Button::new("Verify an existing pack…")).clicked()
                     && let Some(path) = rfd::FileDialog::new().set_title("Choose existing pack to verify").pick_folder() {
                     self.output = path;

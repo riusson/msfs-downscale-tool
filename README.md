@@ -1,6 +1,6 @@
 # MSFS Downscale Tool
 
-A **Rust desktop app for Windows and Linux** for downscaling aircraft textures in Microsoft Flight Simulator 2024. Pick an installed aircraft, choose a resolution cap, preview the changes and build a local texture pack. If you enable the pack in MSFS, disable it to return to the original textures.
+A **Rust desktop app for Windows and Linux** for downscaling standalone KTX2 and DDS textures in Microsoft Flight Simulator 2024 add-ons. Pick an installed package, choose a resolution cap, preview the changes and build a local texture pack. If you enable the pack in MSFS, disable it to return to the original textures.
 
 ## What we want to achieve
 
@@ -10,18 +10,18 @@ This is a **code-only tool**: no aircraft textures, paintkits, extracted configu
 
 ## Planned behaviour
 
-1. Select a detected local aircraft installation or browse to its package folder.
+1. Select the add-on folder containing `manifest.json` and `layout.json`.
 2. Inventory package versions, static textures, formats, dimensions, mip chains and sidecars.
 3. Choose a resolution cap. Preview changed files, exclusions, processing method and estimated file sizes. If the package metadata does not establish where to put replacements, show the inventory and explain why an overlay cannot be built.
-4. Build a separate overlay in a folder named for the aircraft and resolution cap. The folder itself is the MSFS package; build logs are saved separately. Choose another save location if the aircraft is in a simulator-managed folder.
+4. Build a separate overlay in a folder named for the package and resolution cap. The folder itself is the MSFS package; build logs are saved separately. Choose another save location if the add-on is in a simulator-managed folder.
 5. Validate its files, metadata, package layout and source integrity.
 6. Explain how to enable exactly one overlay and roll back.
 
 Resolution caps: **4K, 2K, 1K and 512**. No upscaling and no stretching rectangular textures into squares.
 
-- **Resolution cap** is the only v1 policy. Downscale every supported static aircraft texture whose longest side exceeds the cap. Leave smaller and exact-cap textures unchanged. Cockpit lettering gets the same cap as exterior paint and may become harder to read.
+- **Resolution cap** is the only v1 policy. Downscale every supported static texture whose longest side exceeds the cap. Leave smaller and exact-cap textures unchanged. Cockpit lettering gets the same cap as exterior paint and may become harder to read.
 - Prefer existing compressed mip levels without re-encoding.
-- If an above-cap texture lacks a suitable mip, the packaged Windows GUI resizes it with its pinned DirectXTex converter. Linux can preview the resize and verify the resulting pack.
+- If an above-cap texture lacks a suitable mip and its format and metadata support resizing, the packaged Windows GUI resizes it with its pinned DirectXTex converter. Linux can preview the resize and verify the resulting pack.
 - Live instrument displays, browser UI and menu thumbnails are outside the initial static-texture scope.
 
 Smaller files and estimated texture payload reductions are **not measured resident VRAM savings**. No guaranteed FPS improvement is claimed. Earlier experiments were single-scene observations, not controlled benchmarks for a general tool.
@@ -30,7 +30,7 @@ Smaller files and estimated texture payload reductions are **not measured reside
 
 **Windows x64 test build:** Open [Rust CI](https://github.com/riusson/msfs-downscale-tool/actions/workflows/ci.yml). Choose **Run workflow** and the branch to build, or open a successful run from the last seven days. Download the `msfs-downscale-gui-…-windows-x64-…` artifact, extract the ZIP and open the versioned executable (for example, `msfs-downscale-gui-v0.1.0-windows-x64.exe`). No installer, terminal or separate converter is needed. See [runtime requirements, checksum and removal](docs/development.md#portable-windows-build).
 
-Run `cargo run --locked --features gui --bin msfs-downscale-gui` on Windows or a Linux Wayland desktop. Choose the aircraft, preview which textures will change and where the pack will go, then create the inactive pack. The [desktop and CLI workflows](docs/development.md#desktop-interface) use existing mips without MSFS installed or a converter. Both automatically discover related Fenix packages. The default cap is 2K; your original aircraft files stay unchanged. The scripts in [reference/](reference/README.md) remain experimental; there is no supported release yet.
+Run `cargo run --locked --features gui --bin msfs-downscale-gui` on Windows or a Linux Wayland desktop. Choose the add-on, preview which textures will change and where the pack will go, then create the inactive pack. The [desktop and CLI workflows](docs/development.md#desktop-interface) use existing mips without MSFS installed or a converter. Both automatically discover related Fenix packages. The default cap is 2K; your original files stay unchanged. The scripts in [reference/](reference/README.md) remain experimental; there is no supported release yet.
 
 The [first milestone](docs/roadmap.md) is a 2K A350 overlay built from existing mip levels. It is complete when MSFS loads a replacement texture and disabling the overlay restores the original.
 
@@ -40,9 +40,15 @@ The shared engine, planners, adapters and synthetic tests must run on Linux and 
 
 See [architecture](docs/architecture.md), [agent instructions](AGENTS.md), [development and validation](docs/development.md), and [release boundaries](docs/release-boundaries.md).
 
-## Initial aircraft scope
+## Supported textures and package scope
 
-Native MSFS 2024 packages normally use KTX2 for compiled textures; legacy packages used in MSFS 2024 can contain DDS (see the [SDK release notes](https://docs.flightsimulator.com/msfs2024/retail/introduction/sdk-release-notes/)). The first build target is supported 2D KTX2 textures. A file extension alone cannot tell us whether a texture is fuselage paint, a normal map or small cockpit lettering, or whether an overlay will load at the right path.
+Preview scans textures listed individually in the selected package layout, including scenery textures. Supported 2D DDS inputs include legacy DXT1, DXT5, ATI1/BC4U and BC5S, and DX10 BC1, BC3, BC4 UNORM, BC5 SNORM and BC7 (including sRGB variants for BC1/3/7). DDS overlays preserve the source header dialect and virtual path. Arrays, cubemaps, volume textures and textures embedded inside other assets are outside this scope.
+
+For a DDS replacement, both dimensions of the new top mip must be multiples of four so it can load on Direct3D devices that require block alignment. Preview blocks a trim or resize that would produce an unaligned top mip. Smaller mips and textures left in the source package do not have this restriction.
+
+Legacy DXT1 and DXT5 can be kept or trimmed without knowing their color space. Resizing requires an explicit color space: DX10 identifies it in the format, and NVIDIA Texture Tools (NVTT) can tag a legacy color texture as sRGB. Untagged legacy color textures and custom channel layouts cannot be resized.
+
+Use stored mips for `AEXP`, `YCG1` and `YCG2` color transforms, NVTT-tagged normal maps (including DX10 files from NVIDIA Texture Tools Exporter), and premultiplied or custom-alpha DDS. Resizing these textures could change how their channels are interpreted, so preview blocks it. Check the effective texture path and rollback in MSFS before assuming a particular add-on supports loose texture overrides.
 
 - Fenix family: selecting the A320 includes the base aircraft and its shared textures. The tool automatically includes the A319/A321 expansion if installed. An A320-only installation does not require the expansion.
 - iniBuilds A350: adapters must validate actual local manifests and fingerprints; do not infer compatibility from the aircraft name alone.

@@ -29,6 +29,43 @@ fn json_file(path: PathBuf) -> Value {
 }
 
 #[test]
+fn legacy_dds_resize_uses_dx10_scratch_and_preserves_fourcc() {
+    let f = Fixture::new();
+    let bytes = crate::synthetic_dds::texture(b"BC5S", 32, 16, 1);
+    let sources = [f.package("scenery", &[("normal.DDS", &bytes)])];
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let dest = f.0.join("out");
+    let report = build(
+        &sources,
+        (8, &plan_id(&plan).unwrap()),
+        &dest,
+        &f.0.join("work"),
+        || {
+            Ok(ConverterInput::Fake(|dir, surface| {
+                let input = dir.read("source.dds")?;
+                assert_eq!(&input[84..88], b"DX10");
+                assert_eq!(input[128], 84);
+                assert_eq!(surface.name, "BC5_SNORM");
+                let mut out = dir.create("source_resized.dds")?;
+                surface.write_header(&mut out)?;
+                assert_eq!(surface.lengths()?, [32]);
+                out.write_all(&[0x5a; 32])
+            }))
+        },
+        |_| false,
+        platform::available,
+    )
+    .unwrap();
+    assert_eq!(report.resized_sha256.len(), 1);
+    let out = fs::read(dest.join("normal.DDS")).unwrap();
+    assert_eq!(&out[84..88], b"BC5S");
+    assert_eq!(&out[128..], &[0x5a; 32]);
+    for full in [false, true] {
+        validation::verify_completed(&sources, &plan, &inventory, &dest, full).unwrap();
+    }
+}
+
+#[test]
 fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication() {
     use crate::formats::dds::Surface;
     use crate::models::ValidationStatus;
@@ -364,7 +401,12 @@ fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declaration
         )
         .unwrap();
         let inventory = inventory::scan_packages(std::slice::from_ref(&root), None).unwrap();
-        game_version(&held, &inventory.packages["source"].files["manifest.json"])
+        package_requirements(
+            &held,
+            &inventory.packages["source"].files["manifest.json"],
+            true,
+        )
+        .map(|requirements| requirements.minimum)
     };
     // Deeper than a serde_json::Value can deserialize with the default recursion limit.
     let unrelated = format!(
@@ -390,7 +432,6 @@ fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declaration
         "\"1.4294967296\"",
     ] {
         let err = read(&format!(",\"minimum_game_version\":{bad}")).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("minimum_game_version"));
     }
 }
@@ -406,6 +447,7 @@ fn source_minimum_version_requires_utf8_and_named_fields() {
             "UTF-8",
         ),
         (&b"\r\n [\"1.0\"]"[..], "object"),
+        (&br#"{"package_order_hint":null}"#[..], "package_order_hint"),
     ] {
         fs::write(root.join("manifest.json"), bytes).unwrap();
         let record = crate::models::SourceFile {
@@ -414,11 +456,193 @@ fn source_minimum_version_requires_utf8_and_named_fields() {
             sha256: format!("{:x}", Sha256::digest(bytes)),
             sidecar: None,
         };
-        let err = game_version(&held, &record).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let err = package_requirements(&held, &record, true).unwrap_err();
         assert!(err.to_string().contains(reason), "{err}");
-        assert!(err.to_string().contains("manifest.json"), "{err}");
+        assert!(err.local_detail().contains("manifest.json"));
     }
+}
+
+#[test]
+fn source_order_hint_controls_emitted_and_verified_patch_hint() {
+    let aircraft = "CUSTOM_SIMOBJECTS_PATCH";
+    let library = "CUSTOM_TEXTURELIB_PATCH";
+    for (hint, content_type, expected) in [
+        (Some("CUSTOM_TEXTURELIB"), Some("SCENERY"), Some(library)),
+        (Some("CUSTOM_TEXTURELIB"), None, Some(library)),
+        (
+            Some("CUSTOM_MATERIAL_LIB"),
+            None,
+            Some("CUSTOM_MATERIAL_LIB_PATCH"),
+        ),
+        (
+            Some("CUSTOM_WORLD_SCENERY"),
+            None,
+            Some("CUSTOM_SCENERY_PATCH"),
+        ),
+        (Some("UI"), None, Some("UI PATCH")),
+        (Some("UNKNOWN"), Some("AIRCRAFT"), None),
+        (Some("UNKNOWN"), None, None),
+        (Some("GENERIC_TEXTURELIB"), None, None),
+        (Some("INSTRUMENT"), None, None),
+        (None, Some(" Aircraft "), Some(aircraft)),
+        (None, None, Some(aircraft)),
+        (None, Some("SCENERY"), None),
+    ] {
+        let f = Fixture::new();
+        let sources = [base(&f)];
+        let mut source = json!({"package_version": "1.0"});
+        if let Some(hint) = hint {
+            source["package_order_hint"] = hint.into();
+        }
+        if let Some(content_type) = content_type {
+            source["content_type"] = content_type.into();
+        }
+        fs::write(sources[0].join("manifest.json"), source.to_string()).unwrap();
+
+        let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+        let dest = f.0.join("out");
+        build_aggressive(&sources, &plan, &dest, &f.0.join("work"), || false).unwrap();
+        let path = dest.join("manifest.json");
+        let mut manifest = json_file(path.clone());
+        assert_eq!(
+            manifest.get("package_order_hint"),
+            expected.map(Value::from).as_ref(),
+            "source: {source}"
+        );
+        let verify = || validation::verify_completed(&sources, &plan, &inventory, &dest, true);
+        verify().unwrap();
+
+        if expected.is_none() {
+            manifest["package_order_hint"] = Value::Null;
+            fs::write(&path, manifest.to_string()).unwrap();
+            let err = verify().unwrap_err();
+            assert!(err.to_string().contains("manifest.json"), "{err}");
+        }
+        manifest["package_order_hint"] = if expected == Some(aircraft) {
+            library
+        } else {
+            aircraft
+        }
+        .into();
+        fs::write(path, manifest.to_string()).unwrap();
+        let err = verify().unwrap_err();
+        assert!(
+            err.to_string().contains("incorrect package_order_hint"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn invalid_manifest_priority_keeps_package_context_local() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    for (field, invalid_value) in [
+        ("content_type", Value::Null),
+        ("package_order_hint", json!({"private-metadata": 1})),
+    ] {
+        let manifest = json!({"package_version": "1", field: invalid_value});
+        fs::write(sources[0].join("manifest.json"), manifest.to_string()).unwrap();
+
+        let err = plan_aggressive(&sources, 8).unwrap_err();
+        for public in [err.to_string(), format!("{err:?}")] {
+            assert!(public.contains(field), "{public}");
+            for private in ["synthetic-base", "manifest.json", "private-metadata"] {
+                assert!(!public.contains(private), "{public}");
+            }
+        }
+        assert_eq!(
+            err.local_detail(),
+            format!("synthetic-base/manifest.json: invalid {field}")
+        );
+    }
+}
+
+#[test]
+fn invalid_contributor_priority_stops_build_before_converter_or_staging() {
+    let f = Fixture::new();
+    let sources = [f.package(
+        "source",
+        &[("resize.ktx2", &ktx2::texture(142, 32, 16, 1, &[]))],
+    )];
+    fs::write(
+        sources[0].join("manifest.json"),
+        br#"{"package_version":"1","package_order_hint":null}"#,
+    )
+    .unwrap();
+    // Simulate a caller with a matching ID issued before preview validated priority.
+    let (plan, _) = crate::planning::verification_snapshot(&sources, 8, || false).unwrap();
+    assert!(matches!(
+        plan.packages["source"]["resize.ktx2"].action,
+        TextureAction::Resize { .. }
+    ));
+    let work = f.0.join("work");
+    let output = f.0.join("output");
+    let err = build(
+        &sources,
+        (8, &plan_id(&plan).unwrap()),
+        &output,
+        &work,
+        || panic!("loaded converter"),
+        |phase| {
+            assert!(phase == BuildPhase::CheckingPlan);
+            false
+        },
+        |_| panic!("checked staging space"),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("source/manifest.json: invalid package_order_hint"),
+        "{err}"
+    );
+    assert!(!work.exists() && !output.exists());
+}
+
+#[test]
+fn dependency_only_family_members_set_requirements_but_not_patch_priority() {
+    let f = Fixture::new();
+    let base_id = "fnx-aircraft-320";
+    let common_id = "fnx-aircraft-a32x-common";
+    let expansion_id = "fnx-aircraft-319-321";
+    let sources = [
+        f.package(base_id, &[("base.cfg", b"base")]),
+        f.package(common_id, &[(TEXTURE, &ktx2::texture(142, 32, 16, 4, &[]))]),
+        f.package(expansion_id, &[("expansion.cfg", b"expansion")]),
+    ];
+    for (root, title, minimum, hint) in [
+        (&sources[0], "A320", "1.20", json!("CUSTOM_SIMOBJECTS")),
+        (
+            &sources[1],
+            "A32X Common",
+            "1.9",
+            json!("CUSTOM_TEXTURELIB"),
+        ),
+        (&sources[2], "A319 A321", "1.1", Value::Null),
+    ] {
+        fs::write(
+            root.join("manifest.json"),
+            json!({"title": title, "creator": "Fenix Simulations", "content_type": "AIRCRAFT",
+                   "package_version": "1.0", "minimum_game_version": minimum, "package_order_hint": hint})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let dest = f.0.join("out");
+    build_aggressive(&sources, &plan, &dest, &f.0.join("work"), || false).unwrap();
+    let manifest = json_file(dest.join("manifest.json"));
+    assert_eq!(
+        manifest["dependencies"],
+        json!([
+            {"name": expansion_id, "package_version": "1.0"},
+            {"name": base_id, "package_version": "1.0"},
+            {"name": common_id, "package_version": "1.0"}
+        ])
+    );
+    assert_eq!(manifest["minimum_game_version"], "1.20");
+    assert_eq!(manifest["package_order_hint"], "CUSTOM_TEXTURELIB_PATCH");
+    validation::verify_completed(&sources, &plan, &inventory, &dest, true).unwrap();
 }
 
 #[test]
@@ -438,7 +662,13 @@ fn completed_bundle_matches_layout_and_only_depends_on_contributors() {
     }
     let sources = [
         base.clone(),
-        f.package("unchanged", &[("small.dds", b"DDS ")]),
+        f.package(
+            "unchanged",
+            &[(
+                "small.dds",
+                &crate::synthetic_dds::texture(b"DXT1", 8, 4, 1),
+            )],
+        ),
         extra,
     ];
     let plan = plan_aggressive(&sources, 8).unwrap();

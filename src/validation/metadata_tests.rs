@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    build::build_aggressive, planning::aggressive_snapshot, synthetic_ktx2,
+    build::build_aggressive, planning::preview_aggressive, synthetic_ktx2,
     synthetic_package::Fixture,
 };
 use cap_tempfile::ambient_authority;
@@ -47,7 +47,14 @@ fn generated_manifest_requires_exact_package_version_and_content_type() {
             }
             dir.write("manifest.json", doc.to_string()).unwrap();
             let dependencies = BTreeMap::from([("base".into(), OVERLAY_PACKAGE_VERSION.into())]);
-            let result = verify_manifest(&dir, dependencies, None, 1, None);
+            let result = verify_manifest(
+                &dir,
+                dependencies,
+                None,
+                Some("CUSTOM_SIMOBJECTS_PATCH"),
+                1,
+                None,
+            );
             if value == Some(valid) {
                 result.unwrap();
             } else {
@@ -76,7 +83,7 @@ fn completed_bundle_enforces_byte_limits_and_stops_before_decoding_an_excess_row
         json!({"package_version": "v".repeat(4096)}).to_string(),
     )
     .unwrap();
-    let (plan, inventory) = aggressive_snapshot(&roots, 8, |_, _| Ok(())).unwrap();
+    let (plan, inventory) = preview_aggressive(&roots, 8, || false).unwrap();
     let bundle = temp.0.join("out");
     build_aggressive(&roots, &plan, &bundle, &temp.0.join("work"), || false).unwrap();
     let package = &bundle;

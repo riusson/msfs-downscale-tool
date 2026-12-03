@@ -1,10 +1,11 @@
 //! Build an inactive local bundle from an approved Aggressive preview.
 mod platform;
 
-use crate::converter::{Converter, ConverterInput};
-use crate::formats::ktx2::{Ktx2, mip_payload_bytes};
+use crate::converter::{Converter, ConverterInput, ResizeSource};
+use crate::formats::dds::Dds;
+use crate::formats::ktx2::Ktx2;
 use crate::inventory::{self, InventoryError, Root};
-use crate::models::{BuildReport, Inventory, Plan, SourceFile, TextureAction};
+use crate::models::{BuildReport, FileKind, Inventory, Plan, SourceFile, TextureAction};
 use crate::planning::snapshot_from_roots;
 use crate::validation;
 use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
@@ -13,7 +14,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -96,42 +97,124 @@ pub(crate) fn filetime(meta: &cap_tempfile::cap_std::fs::Metadata) -> io::Result
         .map_err(|_| invalid("layout FILETIME out of range"))
 }
 
-// Use the contributing manifests' highest declared minimum, comparing version
-// components numerically. Do not copy vendor metadata into the overlay.
-pub(crate) fn game_version(
+#[derive(Debug)]
+pub(crate) struct PackageRequirements {
+    pub minimum: Option<(Vec<u32>, String)>,
+    pub order_hint: Option<&'static str>,
+}
+
+// An optional manifest field can be absent, but a present value must be a string.
+pub(crate) fn present_string<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+fn invalid_manifest(reason: &'static str) -> InventoryError {
+    InventoryError::at(reason, "manifest.json")
+}
+
+pub(crate) fn package_requirements(
     root: &Root,
     inventory: &crate::models::SourceFile,
-) -> io::Result<Option<(Vec<u32>, String)>> {
-    let file = root.source_file("manifest.json").map_err(local)?;
+    read_order_hint: bool,
+) -> inventory::Result<PackageRequirements> {
+    let file = root.source_file("manifest.json")?;
     let mut bytes = Vec::new();
     file.take(inventory.size.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid_manifest("cannot read source manifest"))?;
     if format!("{:x}", Sha256::digest(&bytes)) != inventory.sha256 {
-        return Err(invalid("manifest.json changed since preview"));
+        return Err(invalid_manifest("manifest.json changed since preview"));
     }
     #[derive(Deserialize)]
     struct Manifest {
-        #[serde(default, deserialize_with = "present_version")]
+        #[serde(default, deserialize_with = "present_string")]
         minimum_game_version: Option<String>,
     }
-    // Only an absent field is optional. A present null must fail like any other non-string.
-    fn present_version<'de, D: serde::Deserializer<'de>>(
-        de: D,
-    ) -> Result<Option<String>, D::Error> {
-        String::deserialize(de).map(Some)
-    }
-    let text = inventory::source_manifest_text(&bytes).map_err(local)?;
+    let text = inventory::source_manifest_text(&bytes)?;
     let manifest: Manifest = serde_json::from_str(text)
-        .map_err(|_| invalid("manifest.json: invalid JSON or invalid minimum_game_version"))?;
-    let Some(text) = manifest.minimum_game_version else {
-        return Ok(None);
+        .map_err(|_| invalid_manifest("invalid JSON or invalid minimum_game_version"))?;
+    let minimum = manifest
+        .minimum_game_version
+        .map(|text| {
+            text.split('.')
+                .map(str::parse)
+                .collect::<Result<Vec<u32>, _>>()
+                .map(|numbers| (numbers, text))
+                .map_err(|_| invalid_manifest("invalid minimum_game_version"))
+        })
+        .transpose()?;
+    let order_hint = if read_order_hint {
+        source_order_hint(text)?
+    } else {
+        None
     };
-    let numbers = text
-        .split('.')
-        .map(str::parse)
-        .collect::<Result<Vec<u32>, _>>()
-        .map_err(|_| invalid("manifest.json: invalid minimum_game_version"))?;
-    Ok(Some((numbers, text)))
+    Ok(PackageRequirements {
+        minimum,
+        order_hint,
+    })
+}
+
+fn source_order_hint(text: &str) -> inventory::Result<Option<&'static str>> {
+    #[derive(Deserialize)]
+    struct ContentType {
+        #[serde(default, deserialize_with = "present_string")]
+        content_type: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct OrderHint {
+        #[serde(default, deserialize_with = "present_string")]
+        package_order_hint: Option<String>,
+    }
+    let content: ContentType =
+        serde_json::from_str(text).map_err(|_| invalid_manifest("invalid content_type"))?;
+    let hint: OrderHint =
+        serde_json::from_str(text).map_err(|_| invalid_manifest("invalid package_order_hint"))?;
+    // SDK Package Tool XML Properties: use only patch hints flagged for third parties.
+    Ok(match hint.package_order_hint.as_deref() {
+        Some("BESPOKE_AIRPORT") => Some("BESPOKE_AIRPORT_PATCH"),
+        Some("CUSTOM_AIRPORT") => Some("CUSTOM_AIRPORT_PATCH"),
+        Some("CUSTOM_INSTRUMENT") => Some("CUSTOM_INSTRUMENT_PATCH"),
+        Some("CUSTOM_MATERIAL_LIB") => Some("CUSTOM_MATERIAL_LIB_PATCH"),
+        Some("CUSTOM_MODELLIB") => Some("CUSTOM_MODELLIB_PATCH"),
+        Some("CUSTOM_NAVDATA") => Some("CUSTOM_NAVDATA_PATCH"),
+        Some("CUSTOM_POI") => Some("CUSTOM_POI_PATCH"),
+        Some("CUSTOM_WORLD_SCENERY" | "CUSTOM_LOCAL_SCENERY") => Some("CUSTOM_SCENERY_PATCH"),
+        Some("CUSTOM_SIMATTACHMENT_LIB") => Some("CUSTOM_SIMATTACHMENT_LIB_PATCH"),
+        Some("CUSTOM_SIMOBJECTS") => Some("CUSTOM_SIMOBJECTS_PATCH"),
+        Some("CUSTOM_SIMPROPCONTAINER_LIB") => Some("CUSTOM_SIMPROPCONTAINER_LIB_PATCH"),
+        Some("CUSTOM_TEXTURELIB") => Some("CUSTOM_TEXTURELIB_PATCH"),
+        Some("GENERIC_AIRPORT") => Some("GENERIC_AIRPORT_PATCH"),
+        Some("GENERIC_MODELLIB") => Some("GENERIC_MODELLIB_PATCH"),
+        Some("GENERIC_NAVDATA") => Some("GENERIC_NAVDATA_PATCH"),
+        Some("GENERIC_SCENERY") => Some("GENERIC_SCENERY_PATCH"),
+        Some("MATERIAL_LIB") => Some("MATERIAL_LIB_PATCH"),
+        Some("PANEL") => Some("PANEL_PATCH"),
+        Some("POI") => Some("POI_PATCH"),
+        Some("SIMATTACHMENT_LIB") => Some("SIMATTACHMENT_LIB_PATCH"),
+        Some("SIMOBJECTS") => Some("SIMOBJECTS_PATCH"),
+        Some("SIMPROPCONTAINER_LIB") => Some("SIMPROPCONTAINER_LIB_PATCH"),
+        Some("UI") => Some("UI PATCH"),
+        None if content
+            .content_type
+            .as_deref()
+            .is_none_or(|t| t.trim().eq_ignore_ascii_case("AIRCRAFT")) =>
+        {
+            Some("CUSTOM_SIMOBJECTS_PATCH")
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn common_order_hint(
+    hints: &std::collections::BTreeSet<Option<&'static str>>,
+) -> Option<&'static str> {
+    if hints.len() == 1 {
+        hints.first().copied().flatten()
+    } else {
+        None
+    }
 }
 
 fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<(u64, u64)> {
@@ -157,16 +240,14 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<(u64, u64)> 
                 .payload_estimate
                 .as_ref()
                 .ok_or_else(|| invalid("missing mip estimate"))?;
-            if let TextureAction::Resize {
-                mip_count,
-                source_level,
-                ..
-            } = row.action
-            {
+            if let TextureAction::Resize { mip_count, .. } = row.action {
                 bytes = bytes.saturating_add(u64::from(mip_count) * 24 + 16);
                 // One source level and all result levels coexist in two DX10 DDS files.
+                let input_bytes = payload
+                    .resize_input_bytes
+                    .ok_or_else(|| invalid("missing resize source mip estimate"))?;
                 scratch = scratch.max(
-                    mip_payload_bytes(&package.textures[path], source_level)?
+                    input_bytes
                         .saturating_add(payload.result_payload_bytes)
                         .saturating_add(2 * crate::formats::dds::HEADER_BYTES as u64 + 8192),
                 );
@@ -486,17 +567,17 @@ fn build(
     };
 
     check(BuildPhase::CheckingPlan)?;
-    let (fresh, inventory) =
-        snapshot_from_roots(&held_sources, max_dimension, on_chunk).map_err(|e| match e {
-            crate::planning::PlanError::Scan(e) => invalid_input(e.local_detail()),
-            _ => invalid_input(e.to_string()),
-        })?;
+    let (fresh, inventory) = snapshot_from_roots(&held_sources, max_dimension, on_chunk)
+        .map_err(|e| invalid_input(e.local_detail()))?;
     let (required, scratch) = required_space(&fresh, &inventory)?;
     if plan_id(&fresh)? != expected_id {
         return Err(invalid_input(
             "plan ID differs; run preview again and review its changes",
         ));
     }
+    let mut manifest = planned_manifest(&held_sources, &fresh, &inventory)
+        .map_err(|e| invalid_input(e.local_detail()))?;
+    manifest["description"] = manifest_description(&fresh)?.into();
     let mut converter = None;
     if let Some((path, _)) = fresh
         .packages
@@ -551,7 +632,7 @@ fn build(
         write_bytes(&stage, "INCOMPLETE", b"Staging only. Do not install.\n")?;
         stage.create_dir("package")?;
         let output = stage.open_dir("package")?;
-        let resized = write_package(
+        let (total, resized) = write_textures(
             &held_sources,
             &fresh,
             &inventory,
@@ -560,6 +641,11 @@ fn build(
             converter.as_ref(),
             || check(BuildPhase::Staging),
         )?;
+        manifest["total_package_size"] = total.to_string().into();
+        if !resized.is_empty() {
+            manifest["msfs_downscale_resized_sha256"] = resized_digest(&resized)?.into();
+        }
+        write_json(&output, "manifest.json", &manifest)?;
         Ok((stage, output, resized))
     })();
     let cleanup = converter.map_or(Ok(()), Converter::close);
@@ -640,29 +726,25 @@ fn read_resize_source(
     mut input: File,
     expected: &SourceFile,
     check: &impl Fn() -> io::Result<()>,
-) -> io::Result<Ktx2<File>> {
-    if input.metadata()?.len() != expected.size {
-        return Err(invalid("resize source size changed since preview"));
+) -> io::Result<ResizeSource> {
+    validation::check_source_content(&mut input, expected, check)?;
+    // Both readers retain the verified handle through conversion.
+    match expected.kind {
+        FileKind::Dds => Dds::read(input).map(ResizeSource::Dds),
+        FileKind::Ktx2 => Ktx2::read(input).map(ResizeSource::Ktx2),
+        _ => Err(invalid("unexpected resize source kind")),
     }
-    input.rewind()?;
-    let mut hash = Sha256::new();
-    let mut remaining = expected.size;
-    let mut buf = [0; 64 * 1024];
-    while remaining > 0 {
-        check()?;
-        let len = remaining.min(buf.len() as u64) as usize;
-        input.read_exact(&mut buf[..len])?;
-        hash.update(&buf[..len]);
-        remaining -= len as u64;
-    }
-    if input.read(&mut buf[..1])? != 0 || format!("{:x}", hash.finalize()) != expected.sha256 {
-        return Err(invalid("resize source SHA-256 changed since preview"));
-    }
-    // Ktx2 rewinds and owns this handle, retaining its Windows lock through DDS export.
-    Ktx2::read(input)
 }
 
-fn write_package(
+fn source_id(source: &Root) -> inventory::Result<&str> {
+    source
+        .spelling
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| InventoryError::new("missing package identifier"))
+}
+
+fn write_textures(
     sources: &[Root],
     fresh: &Plan,
     inventory: &Inventory,
@@ -670,22 +752,15 @@ fn write_package(
     stage: &Dir,
     converter: Option<&Converter>,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<BTreeMap<String, String>> {
+) -> io::Result<(u64, BTreeMap<String, String>)> {
     let mut resized = BTreeMap::new();
     let mut layout = Vec::new();
-    let mut dependencies = BTreeMap::new();
-    let mut minimum = None;
     for source in sources {
-        let id = source
-            .spelling
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| invalid("missing package identifier"))?;
+        let id = source_id(source).map_err(local)?;
         let package = inventory
             .packages
             .get(id)
             .ok_or_else(|| invalid("selected package changed"))?;
-        let previous_count = layout.len();
         for (path, row) in &fresh.packages[id] {
             if !row.action.writes_texture() {
                 continue;
@@ -693,7 +768,11 @@ fn write_package(
             check()?;
             let item = stage_file(source, output, path, |input, file| match row.action {
                 TextureAction::RetainMipTail { first_level, .. } => {
-                    Ktx2::read(input)?.write_mip_tail(first_level, file)
+                    if package.files[path].kind == FileKind::Dds {
+                        Dds::read(input)?.write_mip_tail(first_level, file)
+                    } else {
+                        Ktx2::read(input)?.write_mip_tail(first_level, file)
+                    }
                 }
                 TextureAction::Resize {
                     source_level,
@@ -721,33 +800,54 @@ fn write_package(
                 })?);
             }
         }
-        if package.required_dependency || layout.len() != previous_count {
-            dependencies.insert(id.to_owned(), &package.package_version);
-            minimum = minimum.max(game_version(source, &package.files["manifest.json"])?);
-        }
     }
     layout.sort_unstable_by_key(|e| e.path);
-    let total: u64 = layout.iter().map(|e| e.size).sum();
+    let total = layout.iter().map(|e| e.size).sum();
     write_json(output, "layout.json", &json!({ "content": layout }))?;
+    Ok((total, resized))
+}
+
+pub(crate) fn planned_manifest(
+    sources: &[Root],
+    plan: &Plan,
+    inventory: &Inventory,
+) -> inventory::Result<serde_json::Value> {
+    let mut dependencies = BTreeMap::new();
+    let mut minimum = None;
+    let mut hints = std::collections::BTreeSet::new();
+    for source in sources {
+        let id = source_id(source)?;
+        let package = &inventory.packages[id];
+        let contributes = plan.packages[id]
+            .values()
+            .any(|row| row.action.writes_texture());
+        if package.required_dependency || contributes {
+            dependencies.insert(id.to_owned(), &package.package_version);
+            let requirements =
+                package_requirements(source, &package.files["manifest.json"], contributes)
+                    .map_err(|e| e.in_package(id))?;
+            minimum = minimum.max(requirements.minimum);
+            if contributes {
+                hints.insert(requirements.order_hint);
+            }
+        }
+    }
     let deps: Vec<_> = dependencies
         .into_iter()
         .map(|(name, version)| json!({"name": name, "package_version": version}))
         .collect();
     let mut manifest = json!({
         "dependencies": deps, "content_type": "MISC", "package_version": validation::OVERLAY_PACKAGE_VERSION,
-        "title": format!("Local texture overlay ({} px resolution cap)", fresh.max_dimension),
-        "description": manifest_description(fresh)?,
-        "creator": "MSFS Downscale Tool", "package_order_hint": "CUSTOM_SIMOBJECTS_PATCH",
-        "total_package_size": total.to_string()
+        "title": format!("Local texture overlay ({} px resolution cap)", plan.max_dimension),
+        "creator": "MSFS Downscale Tool",
     });
+    if let Some(hint) = common_order_hint(&hints) {
+        manifest["package_order_hint"] = hint.into();
+    }
     if let Some((_, version)) = minimum {
         manifest["minimum_game_version"] = version.into();
     }
-    if !resized.is_empty() {
-        manifest["msfs_downscale_resized_sha256"] = resized_digest(&resized)?.into();
-    }
-    write_json(output, "manifest.json", &manifest)?;
-    Ok(resized)
+    Ok(manifest)
 }
 
 #[cfg(test)]

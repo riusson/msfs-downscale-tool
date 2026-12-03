@@ -116,6 +116,9 @@ pub struct PayloadEstimate {
     pub result_payload_bytes: u64,
     /// Zero for a kept texture; equals the result payload for a replacement.
     pub overlay_payload_bytes: u64,
+    /// Only the selected source mip is exported to converter scratch space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_input_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
