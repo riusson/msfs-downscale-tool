@@ -1,25 +1,28 @@
 # Code-only Windows release checklist
 
-**Decision: hold public release.** The owner selected MIT for the project's own code. The original #13 Windows build predates that choice. The standalone notices check passed on the later #37 test build. The final candidate audit, comparative simulator checks in [#18](https://github.com/riusson/msfs-downscale-tool/issues/18) and owner sign-off remain open.
+**Decision: the Windows ZIP passed the technical artifact audit on 3 December 2026. Hold public release.** The result applies only to the download identified below. Comparative simulator validation in [#18](https://github.com/riusson/msfs-downscale-tool/issues/18) and the owner's terms and publication decisions remain open.
 
-## What was in the tested download?
+## Final candidate: Windows x64 GUI v0.1.0
 
-Audit of the [Windows CI run](https://github.com/riusson/msfs-downscale-tool/actions/runs/46988106110) used in [#13's desktop smoke test](https://github.com/riusson/msfs-downscale-tool/issues/13#issuecomment-7361473311):
+This is the [artifact](https://github.com/riusson/msfs-downscale-tool/actions/runs/46994048659/artifacts/15666417592) supplied for the tester's offline notices check. It is an unsigned test executable from PR #37, not a published release.
 
 | Item | Observed value |
 | --- | --- |
-| Commit | `a1209b0ffc88a15d3e520bcbb6b042d6403f239f` |
-| Actions artifact | `15662064037` · `msfs-downscale-gui-v0.1.0-windows-x64-a1209b0ffc88-1` |
-| Downloaded ZIP SHA-256 | `d363d52ba332d1b21eb36fa473e93ad866444c7cc8338798877809b6431b9abb` (matched Actions digest) |
-| ZIP entries, complete list | `msfs-downscale-gui-v0.1.0-windows-x64.exe` (8,371,200 bytes) and its `.exe.sha256` file (109 bytes) |
-| Executable SHA-256 | `f3c3e8035cc6adb038e2e3149caba00f4433764c94f92417c1389826814db4e4` (matched the checksum file and tester report) |
+| Source | PR head `19bcfa09dddc92a9cbeb371f719de4dcb5940bad`; CI checked out `06f90adb6cb085ae15952c7e48a45048a9fcd0e5` (same Git tree) |
+| Build | [Run 46994048659](https://github.com/riusson/msfs-downscale-tool/actions/runs/46994048659), attempt 1; Rust 1.100.1, `x86_64-pc-windows-msvc`, `--locked --release --features gui,bundled-texconv` |
+| Actions artifact | `15666417592` · `msfs-downscale-gui-v0.1.0-windows-x64-06f90adb6cb0-1` |
+| Downloaded ZIP | 3,619,084 bytes; SHA-256 `c74f272b0e9cf92bd244edb99c2e7bf4d7106bbc8812de8ad60f54e9a9300560` matched the Actions digest |
+| ZIP entries, complete list | `msfs-downscale-gui-v0.1.0-windows-x64.exe` (10,071,552 bytes) and `msfs-downscale-gui-v0.1.0-windows-x64.exe.sha256` (109 bytes); both CRCs passed |
+| Executable SHA-256 | `9c7f086f56ba9afd95ab0f1d1c3c94e04583a662ceb8c9d304f89bbc35b36181` matched the checksum file and the download recorded for the Windows test |
 
-Compared with the [release boundaries](release-boundaries.md): no aircraft assets, configurations, sidecars, inventories, generated packs, logs, work directories or credentials appeared as archive entries. The [build job at that commit](https://github.com/riusson/msfs-downscale-tool/blob/a1209b0ffc88a15d3e520bcbb6b042d6403f239f/.github/workflows/ci.yml) used a sparse checkout, disabled credential persistence and uploaded only the GUI and checksum. Its project embed inputs were the pinned converter and licence; the GUI dependencies also supplied fonts. A byte scan of the EXE found no KTX2 header or common GitHub/Slack token, AWS access-key ID or private-key header. These checks cover known inputs and patterns; they cannot rule out every possible embedded secret.
+**Content and credentials:** Compared the ZIP, embed sites and [build job](https://github.com/riusson/msfs-downscale-tool/blob/06f90adb6cb085ae15952c7e48a45048a9fcd0e5/.github/workflows/ci.yml) against the [release boundaries](release-boundaries.md). The sparse checkout excluded `vendor/` and local outputs, disabled credential persistence, and uploaded only the EXE and checksum. No aircraft assets, configurations, sidecars, inventories, generated packs, logs or credentials were identified. The EXE had no KTX2 header. One DDS signature matched the [DDS writer's three header constants](../src/formats/dds.rs), followed by an unrelated string rather than a valid DDS pixel format. Scans for GitHub, GitLab and Slack tokens, AWS access-key IDs, private-key headers and credential-bearing URLs had no matches in ASCII or UTF-16LE. This is evidence about the reviewed inputs and detectable patterns, not proof against every possible secret.
+
+**Other builds:** The [#13 smoke test](https://github.com/riusson/msfs-downscale-tool/issues/13#issuecomment-7361473311) used an older executable. The [later #37 run](https://github.com/riusson/msfs-downscale-tool/actions/runs/47001028760) also produced different bytes (EXE SHA-256 `bd0f8d352463c01b964783686eec5c5af226744473f382d7591cf4a71ef59389`) after a documentation-only change. Neither substitutes for this candidate. Re-audit any rebuilt, signed or repackaged download; a source archive or public repository is outside this ZIP audit.
 
 To repeat the byte checks while the Actions artifact is retained, run in an empty scratch directory:
 
 ```sh
-gh api repos/riusson/msfs-downscale-tool/actions/artifacts/15662064037/zip > candidate.zip
+gh api repos/riusson/msfs-downscale-tool/actions/artifacts/15666417592/zip > candidate.zip
 sha256sum candidate.zip
 unzip -lv candidate.zip
 unzip -p candidate.zip msfs-downscale-gui-v0.1.0-windows-x64.exe | sha256sum
@@ -28,12 +31,12 @@ unzip -p candidate.zip msfs-downscale-gui-v0.1.0-windows-x64.exe.sha256
 
 ## What notices must travel with the executable?
 
-| Component | Review result | Release action |
+| Component | Review result | Verified in candidate |
 | --- | --- | --- |
-| Original project code | Owner chose [MIT](../LICENSE). The audited executable predates the project notice. | Build a new candidate and verify the full copyright, permission and warranty text in the GUI. |
-| Microsoft DirectXTex `may2026` | Found byte-identical copies of the [official x64 texconv](https://github.com/microsoft/DirectXTex/releases/tag/may2026) and [MIT notice](https://github.com/microsoft/DirectXTex/blob/may2026/LICENSE) inside the audited EXE. Both SHA-256 values match the [packaging pins](../scripts/package-windows.ps1). | Check Microsoft's full notice in **Third-party notices** in the new candidate. The x64 Visual C++ runtime is a system prerequisite; the audited ZIP ships no installer or runtime DLL. |
-| Rust code and data | The [reviewed list](../scripts/windows-notices.tsv) names the notice files for the locked Windows GUI dependencies, including build dependencies that generate code. Examples include `dpi`'s Apache and libm MIT texts, AccessKit's Chromium attribution and Unicode data notices. | Check these entries and the pinned compiler's standard-library copyright report in the delivered EXE. The report includes upstream components for multiple platforms. |
-| Embedded fonts | All four `epaint_default_fonts` 0.33.3 font files were found byte-for-byte in the audited executable. | Check the Hack/Bitstream notices, Noto Emoji OFL, Ubuntu Font Licence and emoji-icon MIT notice, with their credits, in the new candidate. |
+| Original project code | Owner chose [MIT](../LICENSE) for independently written code. | The complete project notice matched the EXE with Windows line endings. |
+| Microsoft DirectXTex `may2026` | All seven downloaded packaging inputs matched their [SHA-256 pins](../scripts/package-windows.ps1). The converter pin also matched the [upstream release digest](https://github.com/microsoft/DirectXTex/releases/tag/may2026). | The embedded converter matched the pinned EXE byte-for-byte. The complete [Microsoft MIT notice](https://github.com/microsoft/DirectXTex/blob/may2026/LICENSE) matched the embedded document after line-ending normalization. The GUI imports `VCRUNTIME140.dll`; no runtime DLL or installer is in the ZIP. |
+| Rust code and data | The [reviewed list](../scripts/windows-notices.tsv) contains 164 crate/version pairs, including build dependencies. | Regenerated the notices offline from the locked inputs and Rust 1.100.1. The entire document, including the standard-library report, matched inside the downloaded EXE (SHA-256 `f465202eb5fa98f3abdbd1c2cdb0f7b927d82b4e40f2e564bed98fab2d5b362f`). |
+| Embedded fonts | Compared all four fonts from `epaint_default_fonts` 0.33.3 against the EXE. | All four matched byte-for-byte. The embedded document includes the Hack/Bitstream, Noto Emoji OFL, Ubuntu Font Licence and emoji-icon MIT notices and credits. |
 
 To reproduce the dependency review at the candidate commit:
 
@@ -56,17 +59,17 @@ Before publication, the owner records whether the available terms suffice for th
 
 | Evidence | Scope |
 | --- | --- |
-| Technical and native Windows | Linux and Windows CI passed on the recorded commit, including native Windows CLI conversion with synthetic inputs. The physical Windows GUI test in #13 covered preview, build and verify without a development toolchain. This is packaging evidence. |
+| Technical and native Windows | All three CI jobs passed for the candidate, including native Windows conversion with synthetic inputs. The physical Windows test of these bytes covered the offline notices workflow. The separate #13 test covered preview, build and verify without a development toolchain on the earlier executable. |
 | [A350 load and rollback](https://github.com/riusson/msfs-downscale-tool/issues/14#issuecomment-7330866572) | Tester confirmed base → 2K overlay → base for iniBuilds A350 **1.2.8**, MSFS 2024 **1.9.24.0**. Exact texture path was not recorded. Do not extend this observation to other versions, caps or all materials. |
 | [Fenix load and rollback](https://github.com/riusson/msfs-downscale-tool/issues/16#issuecomment-7360151793) | Tester observed base → overlay → base and rougher cockpit lettering. Versions, cap and variant were not recorded; no version-specific support claim. |
 | Visual quality and performance | #18 remains pending. Describe file sizes and estimated texture payload as such. No measured resident VRAM savings, guaranteed FPS improvement or universal compatibility claim. |
 
 ## Sign-off for the actual release
 
-- [ ] Record the final commit, target, features, CI run/attempt, artifact ID, filenames and hashes. Repeat the checks even for a rebuild of the same version; a modified ZIP or EXE is a new candidate.
-- [ ] Download the **actual ZIP**, compare its SHA-256 to the Actions digest, list **every** entry before extraction, then hash the EXE and compare it to the checksum file and native test record. Allow only the intended executable, checksum and reviewed notices.
-- [ ] Review the build inputs, embed sites and packaged bytes against the exclusions above. Scan for credentials without printing matches. Resolve any unexpected file, asset, path or secret before distributing.
-- [ ] Verify all project, converter, Rust dependency and font notices in the delivered artifact. Recheck the pinned converter and notice bytes; account for any new bundled runtime.
+- [x] Candidate commit, target, features, CI run/attempt, artifact ID, filenames and hashes recorded above.
+- [x] Actual ZIP and EXE hashes, all entries and the supplied Windows test artifact identity checked.
+- [x] Build inputs, embed sites, packaged bytes and credential scan reviewed against the exclusions above.
+- [x] Project, converter, Rust dependency and font notices verified in the download; no added runtime distribution.
 - [x] **Standalone Windows notices check (tester report, 3 December 2026):** the tester confirmed the offline notices workflow worked on their PC. The check covered opening **Third-party notices** by keyboard, finding `Source Foundry` and `DirectXTex`, and returning to the existing preview. The [#37 artifact](https://github.com/riusson/msfs-downscale-tool/actions/runs/46994048659/artifacts/15666417592) supplied for this check contained an EXE with SHA-256 `9c7f086f56ba9afd95ab0f1d1c3c94e04583a662ceb8c9d304f89bbc35b36181` (verified against the download).
 - [ ] Link native validation for those bytes, record the exact aircraft/simulator versions tested and review #18 results before making visual or performance claims. Keep untested combinations pending.
 - [ ] Owner records the terms decision and reviews the proposed release text against the evidence. Only the owner authorizes publication of the identified bytes.
