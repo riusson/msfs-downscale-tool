@@ -189,6 +189,10 @@ impl Desktop {
                                 report.written_textures,
                                 self.output.display()
                             );
+                            if let Some(summary) = report.resize_summary() {
+                                self.status.push('\n');
+                                self.status.push_str(&summary);
+                            }
                             if created && let Ok(logs) = msfs_downscale::build::log_directory() {
                                 self.status
                                     .push_str(&format!("\nBuild logs: {}", logs.display()));
