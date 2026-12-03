@@ -215,13 +215,18 @@ fn locked_windows_target_is_recoverable_and_nested_junctions_block_backup() {
     let junction = s.source.join("unlisted/junction");
     let target = f.0.join("elsewhere");
     fs::create_dir(&target).unwrap();
-    let made = Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .arg(&junction)
-        .arg(target)
-        .status()
+    let made = Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ItemType Junction -Path $env:MSFS_TEST_JUNCTION -Target $env:MSFS_TEST_TARGET -ErrorAction Stop | Out-Null"])
+        .env("MSFS_TEST_JUNCTION", &junction)
+        .env("MSFS_TEST_TARGET", target)
+        .output()
         .unwrap();
-    assert!(made.success());
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
     assert!(preview(&s, || false).is_err());
     fs::remove_dir(junction).unwrap();
     let p = preview(&s, || false).unwrap();
