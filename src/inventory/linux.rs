@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
+    io::{BufRead, BufReader},
     os::fd::AsFd,
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
@@ -18,6 +19,8 @@ fn unknown() -> InventoryError {
 
 #[derive(PartialEq, Eq)]
 struct Mount {
+    // Exact, space-terminated mountinfo fields: ID, parent, device, root and mount point.
+    identity: Vec<u8>,
     parent: u64,
     device: String,
     root: PathBuf,
@@ -83,7 +86,7 @@ impl Mounts {
         let data = fs::read("/proc/self/mountinfo").map_err(|_| unknown())?;
         let mut mounts = BTreeMap::new();
         for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            let mut fields = line.split(|&b| b == b' ');
+            let mut fields = line.splitn(6, |&b| b == b' ');
             let mut next_id = || {
                 fields
                     .next()
@@ -99,6 +102,9 @@ impl Mounts {
                 .ok_or_else(unknown)?;
             let root = mount_path(fields.next().ok_or_else(unknown)?)?;
             let point = mount_path(fields.next().ok_or_else(unknown)?)?;
+            let remainder = fields.next().ok_or_else(unknown)?;
+            let identity = line[..line.len() - remainder.len()].to_vec();
+            let mut fields = remainder.split(|&b| b == b' ');
             fields.find(|f| *f == b"-").ok_or_else(unknown)?;
             let btrfs = fields.next() == Some(b"btrfs");
             let options = fields.nth(1).ok_or_else(unknown)?;
@@ -112,6 +118,7 @@ impl Mounts {
             mounts.insert(
                 id,
                 Mount {
+                    identity,
                     parent,
                     device: device.into(),
                     root,
@@ -273,6 +280,26 @@ impl Mounts {
     }
 }
 
+impl SourceMounts {
+    fn backing_unchanged(&self, package: u64, nested: u64) -> Result<bool> {
+        let package = &self.layout.get(&package).ok_or_else(unknown)?.identity;
+        let nested = &self.layout.get(&nested).ok_or_else(unknown)?.identity;
+        let mut table =
+            BufReader::new(fs::File::open("/proc/self/mountinfo").map_err(|_| unknown())?);
+        let mut line = Vec::new();
+        let (mut found_package, mut found_nested) = (false, false);
+        while table.read_until(b'\n', &mut line).map_err(|_| unknown())? != 0 {
+            found_package |= line.starts_with(package);
+            found_nested |= line.starts_with(nested);
+            if found_package && found_nested {
+                return Ok(true);
+            }
+            line.clear();
+        }
+        Ok(false)
+    }
+}
+
 /// Canonicalization supports absolute as well as relative in-package links.
 /// Only this lookup below the held root authorizes the actual read.
 pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs::File> {
@@ -287,14 +314,10 @@ pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs
         .find_map(|p| root.source_mounts.allowed.get(p).map(|mount| (p, mount)))
     {
         let current = open_path(&root.dir, point, BENEATH).map_err(open_error)?;
-        let mounts = Mounts::read()?;
-        let (device, backing) = mounts.package_backing(root)?;
         if mount_id(&current)? != *id
-            || !mounts.0.get(id).is_some_and(|m| {
-                m.device == device
-                    && m.point == root.existing.join(point)
-                    && m.root.starts_with(&backing)
-            })
+            || !root
+                .source_mounts
+                .backing_unchanged(mount_id(&root.dir)?, *id)?
         {
             return Err(InventoryError::at(
                 "source mount changed during inventory",

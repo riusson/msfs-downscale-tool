@@ -128,6 +128,26 @@ fn bind_aliases_are_checked_in_a_private_mount_namespace() {
         assert!(preview_aggressive(sources, 512, || false).is_err());
         rustix::mount::unmount(&textures, rustix::mount::UnmountFlags::empty()).unwrap();
 
+        // Moving the backing directory does not replace the mount or its open handle.
+        let backing = source.join("backing textures");
+        fs::create_dir(&backing).unwrap();
+        fs::copy(textures.join("example.ktx2"), backing.join("example.ktx2")).unwrap();
+        rustix::mount::mount_bind(&backing, &textures).unwrap();
+        let moved = std::cell::Cell::new(false);
+        let err = build_aggressive(sources, &plan, &selection.output, &work, || {
+            if !moved.replace(true) {
+                fs::rename(&backing, root.join("moved backing")).unwrap();
+            }
+            false
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("subdir/example.ktx2: source mount changed"),
+            "{err}"
+        );
+        rustix::mount::unmount(&textures, rustix::mount::UnmountFlags::empty()).unwrap();
+
         // Change only the mount of the work prefix or selected source after preflight.
         let prefix = root.join("work prefix");
         fs::create_dir(&prefix).unwrap();
