@@ -1736,7 +1736,7 @@ fn restore_reconciles_intent_before_exchange_and_before_cleanup() {
 
 #[test]
 fn preparation_cleanup_requires_the_recorded_copy_at_its_original_name() {
-    for case in ["extra", "substituted", "moved", "legacy"] {
+    for case in ["extra", "substituted", "moved", "legacy", "legacy-moved"] {
         let f = Fixture::new();
         let s = selection(&f);
         let state = f.0.join("state");
@@ -1774,12 +1774,18 @@ fn preparation_cleanup_requires_the_recorded_copy_at_its_original_name() {
                 fs::rename(&copy, &moved).unwrap();
                 moved
             }
-            "legacy" => {
+            "legacy" | "legacy-moved" => {
                 let mut legacy: serde_json::Value =
                     serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
                 legacy.as_object_mut().unwrap().remove("originals");
                 fs::write(&record, legacy.to_string()).unwrap();
-                copy.clone()
+                if case == "legacy-moved" {
+                    let moved = workspace.join("textures/renamed");
+                    fs::rename(&copy, &moved).unwrap();
+                    moved
+                } else {
+                    copy.clone()
+                }
             }
             _ => unreachable!(),
         };
@@ -1802,7 +1808,13 @@ fn preparation_cleanup_requires_the_recorded_copy_at_its_original_name() {
             assert_eq!(fs::read(&record).unwrap(), recorded);
         }
         let retained = f.0.join("retained");
-        fs::rename(&suspect, &retained).unwrap();
+        let kept = if case.starts_with("legacy") {
+            fs::rename(&workspace, &retained).unwrap();
+            retained.join(suspect.strip_prefix(&workspace).unwrap())
+        } else {
+            fs::rename(&suspect, &retained).unwrap();
+            retained
+        };
         if case == "substituted" {
             fs::rename(&saved, &copy).unwrap();
         }
@@ -1810,7 +1822,7 @@ fn preparation_cleanup_requires_the_recorded_copy_at_its_original_name() {
             restore_with_state(&s.source, || false, &state).unwrap(),
             RestoreOutcome::CleanedPreparation
         ));
-        assert_eq!(fs::read(retained.join("note")).unwrap(), b"preserve");
+        assert_eq!(fs::read(kept.join("note")).unwrap(), b"preserve");
         assert!(!workspace.exists() && !record.exists() && !s.output.exists());
     }
 }

@@ -343,6 +343,12 @@ impl Preparation {
         crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&work))?;
         match self.open_child(&work.dir) {
             Ok(dir) => {
+                if self.originals.is_none() {
+                    return Err(invalid(format!(
+                        "legacy preparation cannot identify its staged copies; move the entire workspace {} to a safe location and retry Restore originals",
+                        self.parent.join(&self.child).display()
+                    )));
+                }
                 let published = matches!(
                     name.extension().and_then(|s| s.to_str()),
                     Some("publishing" | "published" | "cleanup")
