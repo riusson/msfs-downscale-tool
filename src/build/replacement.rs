@@ -252,7 +252,11 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
     })
 }
 
-fn paths(
+fn paths(selection: &Selection, state: &Path) -> io::Result<(Vec<Root>, [Root; 3])> {
+    paths_with_protected_sources(selection, state, None)
+}
+
+fn paths_with_protected_sources(
     selection: &Selection,
     state: &Path,
     protected: Option<&[Root]>,
@@ -311,7 +315,7 @@ pub fn preview(
     selection: &Selection,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<ReplacementPreview> {
-    let (roots, [parent, _, _]) = paths(selection, &state_path()?, None)?;
+    let (roots, [parent, _, _]) = paths(selection, &state_path()?)?;
     let backup = parent.existing.join(parent.missing).join(
         selection
             .output
@@ -447,7 +451,7 @@ fn apply_with_state(
     available: impl Fn(&Dir) -> io::Result<u64>,
 ) -> io::Result<()> {
     let check = checked(&cancelled);
-    let (roots, writable) = paths(selection, state_path, None)?;
+    let (roots, writable) = paths(selection, state_path)?;
     let state = materialize(&writable[2])?;
     let _lock = lock(&state, false)?;
     let prepared = prepare(
@@ -591,7 +595,7 @@ pub fn apply_collection(
         let result = check()
             .and_then(|_| guard.collection.check_group(selection))
             .and_then(|_| {
-                let held = paths(selection, &state_path, Some(protected))?;
+                let held = paths_with_protected_sources(selection, &state_path, Some(protected))?;
                 prepare(
                     (selection, id),
                     held,

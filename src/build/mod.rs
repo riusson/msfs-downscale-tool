@@ -541,7 +541,7 @@ pub(crate) fn build_with_progress(
     texconv: Option<&Path>,
     checkpoint: impl Fn(BuildPhase) -> bool,
 ) -> io::Result<BuildReport> {
-    build(
+    build_with_protected_sources(
         (sources, None),
         (max_dimension, expected_id),
         destination,
@@ -560,7 +560,7 @@ pub(crate) fn build_in_collection(
     work: &Path,
     checkpoint: impl Fn(BuildPhase) -> bool,
 ) -> io::Result<BuildReport> {
-    build(
+    build_with_protected_sources(
         (sources, Some(protected)),
         approved,
         destination,
@@ -580,7 +580,7 @@ pub enum BuildPhase {
     BeforePublish,
 }
 
-fn build(
+fn build_with_protected_sources(
     (sources, protected): (&[PathBuf], Option<&[Root]>),
     (max_dimension, expected_id): (u32, &str),
     destination: &Path,

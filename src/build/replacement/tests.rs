@@ -320,7 +320,7 @@ fn active_backup_is_not_an_installation_or_output_workspace() {
         cap: 2048,
     };
     assert!(
-        matches!(paths(&bad, &state, None), Err(e) if e.to_string().contains("protect active backup"))
+        matches!(paths(&bad, &state), Err(e) if e.to_string().contains("protect active backup"))
     );
     let dir = Root::open(&state, false).unwrap();
     #[cfg(unix)]
