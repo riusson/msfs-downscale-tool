@@ -291,6 +291,7 @@ impl Journal<'_> {
                 // ReplaceFileW can move the old file aside and then fail to install
                 // the new one. Fill only a still-empty target name.
                 let saved = displaced.as_ref().ok_or_else(conflict)?;
+                files::single_link(&regular(&scratch, saved)?)?;
                 #[cfg(windows)]
                 {
                     use windows_sys::Win32::Storage::FileSystem::{
@@ -313,6 +314,26 @@ impl Journal<'_> {
             }
             sync_dir(&parent)?;
             check()?;
+            if let Some(saved) = displaced.as_ref().filter(|n| verified.contains(n)) {
+                let count = files::link_count(&regular(&scratch, saved)?)?;
+                // Older Linux recovery code itself made one named retention link.
+                #[cfg(target_os = "linux")]
+                let legacy_link = !pending.external
+                    && count == 2
+                    && optional(regular(&retention(root)?, &pending.scratch))?
+                        .map(|f| file_identity(&f))
+                        .transpose()?
+                        .as_ref()
+                        == Some(&pending.before_id);
+                #[cfg(not(target_os = "linux"))]
+                let legacy_link = false;
+                if count != 1 && !legacy_link {
+                    return Err(invalid(format!(
+                        "{}; displaced file has {count} hard links",
+                        conflict()
+                    )));
+                }
+            }
             #[cfg(target_os = "linux")]
             if displaced.is_some() {
                 // Open writers can still change this inode after the hash above.
@@ -380,6 +401,7 @@ impl Journal<'_> {
         let scratch = private_temp_dir(&workspace)?;
         let mut new = new_file(&scratch, NEW)?;
         let file = regular(&parent, name)?;
+        files::single_link(&file)?;
         let before_id = file_identity(&file)?;
         let mut pending = Pending {
             package: job.package.into(),
@@ -421,6 +443,7 @@ impl Journal<'_> {
         }
         check()?;
         check_backup()?;
+        files::single_link(&regular(&parent, name)?)?;
         exchange(&parent, name, &scratch)?;
         sync_dir(&scratch)?;
         sync_dir(&parent)?;

@@ -200,12 +200,27 @@ impl Task {
                 progress(
                     "Checking the full backup and installed files before restoring originals…",
                 );
-                let backup =
-                    msfs_downscale::build::replacement::restore(&selection.source, cancelled)?;
-                Ok(Outcome::FinishedReplacement(format!(
-                    "Original files restored. Backup retained at {}.",
-                    backup.display()
-                )))
+                use msfs_downscale::build::replacement::{RestoreOutcome, restore_with_report};
+                let message = match restore_with_report(&selection.source, cancelled)? {
+                    RestoreOutcome::CleanedPreparation => {
+                        "Interrupted preparation cleaned up. No installed files needed restoring."
+                            .into()
+                    }
+                    RestoreOutcome::Restored {
+                        backup,
+                        cleanup_pending,
+                    } => {
+                        let mut text = format!(
+                            "Original files restored. Backup retained at {}.",
+                            backup.display()
+                        );
+                        if let Some(warning) = cleanup_pending {
+                            text.push_str(&format!("\nStaging cleanup pending: {warning}"));
+                        }
+                        text
+                    }
+                };
+                Ok(Outcome::FinishedReplacement(message))
             }
             Self::Aircraft => {
                 progress("Finding the selected add-on and its related packages…");

@@ -28,6 +28,43 @@ pub(super) fn file_identity(file: &File) -> io::Result<String> {
     }
 }
 
+pub(super) fn link_count(file: &File) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(file.metadata()?.nlink())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+        };
+        let mut info = FILE_STANDARD_INFO::default();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileStandardInfo,
+                (&mut info as *mut FILE_STANDARD_INFO).cast(),
+                size_of_val(&info) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(u64::from(info.NumberOfLinks))
+    }
+}
+
+pub(super) fn single_link(file: &File) -> io::Result<()> {
+    if link_count(file)? != 1 {
+        return Err(invalid(
+            "replacement requires a file with exactly one hard link",
+        ));
+    }
+    Ok(())
+}
+
 /// Never follow a nested link, junction or bind mount when descending a package.
 fn open_entry(parent: &Dir, name: &OsStr, directory: bool) -> io::Result<File> {
     #[cfg(target_os = "linux")]

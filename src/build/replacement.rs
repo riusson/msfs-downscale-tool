@@ -117,6 +117,14 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
     let mut target_roots = Vec::new();
     for root in roots {
         let id = source_id(root).map_err(local)?;
+        let check_target = |path: &str| {
+            context(
+                root.source_file(path)
+                    .map_err(local)
+                    .and_then(|f| files::single_link(&f)),
+                &format!("{id}/{path}"),
+            )
+        };
         target_roots.push((&root.spelling, &root.existing, identity(&root.dir)?));
         let mut affected = false;
         for (path, row) in &plan.packages[id] {
@@ -129,6 +137,7 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
                 continue;
             }
             affected = true;
+            check_target(path)?;
             preview
                 .rows
                 .push(format!("Replace {id}/{path} — {}", row.reason));
@@ -142,6 +151,7 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
         #[cfg(target_os = "linux")]
         platform::check_writable_ancestry(root)?;
         preview.packages.push(id.to_owned());
+        check_target("layout.json")?;
         preview.rows.push(format!("Update {id}/layout.json"));
         let manifest = read_json(
             root,
@@ -149,6 +159,7 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
             &inventory.packages[id].files["manifest.json"],
         )?;
         if manifest.get("total_package_size").is_some() {
+            check_target("manifest.json")?;
             preview
                 .rows
                 .push(format!("Update {id}/manifest.json (package size)"));
@@ -427,13 +438,13 @@ fn apply_with_state(
     let state_root = state;
     let state = materialize(&state_root)?;
     let _lock = lock(&state, false)?;
-    staging::recover(&state, &roots)?;
     protect_backups(&state, &replacement_paths(&roots, selection))?;
     if active(&state, &roots)?.is_some() {
         return Err(invalid(
             "restore the existing replacement before starting another",
         ));
     }
+    staging::recover(&state, &roots)?;
     let name = selection
         .output
         .file_name()
@@ -464,9 +475,10 @@ fn apply_with_state(
     }
     .check("full backups and staging")?;
     progress("Backing up every file in the affected package folders…");
+    let prep_name = format!("{}.preparing", preview.id);
     staging::run(
         &state,
-        &format!("{}.preparing", preview.id),
+        &prep_name,
         &roots,
         &work,
         work_root.existing.join(&work_root.missing),
@@ -585,29 +597,30 @@ fn apply_with_state(
             }
             check()?;
             transaction.backup_identity = Some(identity(&backup)?);
-            platform::publish(pending, backup, &parent, name, || {
-                check()?;
-                for root in &roots {
-                    root.check_location().map_err(local)?;
-                }
-                platform::check_directory(&work, &work_root)?;
-                platform::check_directory(&state, &state_root)?;
-                platform::check_directory(&parent, &parent_root)
+            staging::publish(&state, Path::new(&prep_name), || {
+                platform::publish(pending, backup, &parent, name, || {
+                    check()?;
+                    for root in &roots {
+                        root.check_location().map_err(local)?;
+                    }
+                    platform::check_directory(&work, &work_root)?;
+                    platform::check_directory(&state, &state_root)?;
+                    platform::check_directory(&parent, &parent_root)
+                })
             })?;
             sync_dir(&parent)?;
             let record_name = format!("{}.json", preview.id);
-            write_record(&state, &record_name, &transaction)?;
             let published = directory(
                 &parent,
                 name.to_str()
                     .ok_or_else(|| invalid("invalid backup name"))?,
             )?;
-            progress("Applying verified files. If interrupted, use Restore originals.");
+            progress("Checking the published backup and installed targets…");
             install(
                 &roots,
                 &transaction,
                 &published,
-                Some(&stage),
+                Some((&stage, &progress)),
                 &check,
                 &state,
                 &record_name,
@@ -787,7 +800,7 @@ fn install(
     roots: &[Root],
     record: &Transaction,
     backups: &Dir,
-    stage: Option<&Dir>,
+    stage: Option<(&Dir, &dyn Fn(&'static str))>,
     check: &Check<'_>,
     state: &Dir,
     record_name: &str,
@@ -821,7 +834,9 @@ fn install(
             id,
         )?;
     }
-    journal.recover(roots, record, check)?;
+    if stage.is_none() {
+        journal.recover(roots, record, check)?;
+    }
     for (id, pkg) in &record.packages {
         let root = installed_root(roots, id, pkg)?;
         let original_names: BTreeMap<_, _> = pkg
@@ -864,7 +879,10 @@ fn install(
             let current = context(
                 directory(&root.dir, parent)
                     .and_then(|dir| regular(&dir, name))
-                    .and_then(|file| copy_hash(file, io::sink(), check)),
+                    .and_then(|file| {
+                        files::single_link(&file)?;
+                        copy_hash(file, io::sink(), check)
+                    }),
                 &format!("{id}/{path}"),
             )?;
             if current == *after {
@@ -908,6 +926,14 @@ fn install(
         };
         *used = used.saturating_add(growth);
     }
+    if let Some((_, progress)) = stage {
+        progress("Preflight passed. Recording the replacement before installed writes…");
+        check()?;
+        check_backup()?;
+        write_record(state, record_name, record)?;
+        progress("Applying verified files. If interrupted, use Restore originals.");
+    }
+    check()?;
     for root in roots {
         if jobs.iter().any(|j| std::ptr::eq(j.root, root)) {
             #[cfg(target_os = "linux")]
@@ -923,7 +949,7 @@ fn install(
             .rsplit_once('/')
             .unwrap_or(("", job.installed_path));
         let input = match stage {
-            Some(stage) => stage
+            Some((stage, _)) => stage
                 .open_dir(job.package)?
                 .open(job.staged_path)?
                 .into_std(),
@@ -941,6 +967,27 @@ fn install(
 }
 
 pub fn restore(source: &Path, cancelled: impl Fn() -> bool) -> io::Result<PathBuf> {
+    match restore_with_report(source, cancelled)? {
+        RestoreOutcome::Restored { backup, .. } => Ok(backup),
+        RestoreOutcome::CleanedPreparation => Err(invalid(
+            "interrupted preparation cleaned up; no installed files to restore",
+        )),
+    }
+}
+
+#[derive(Debug)]
+pub enum RestoreOutcome {
+    Restored {
+        backup: PathBuf,
+        cleanup_pending: Option<String>,
+    },
+    CleanedPreparation,
+}
+
+pub fn restore_with_report(
+    source: &Path,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<RestoreOutcome> {
     restore_with_state(source, cancelled, &state_path()?)
 }
 
@@ -948,8 +995,15 @@ fn restore_with_state(
     source: &Path,
     cancelled: impl Fn() -> bool,
     state_path: &Path,
-) -> io::Result<PathBuf> {
-    with_active(source, state_path, |roots, state, name, record| {
+) -> io::Result<RestoreOutcome> {
+    with_recovery_state(source, state_path, |roots, state, active| {
+        let Some((name, record)) = active else {
+            return if staging::recover(state, roots)? {
+                Ok(RestoreOutcome::CleanedPreparation)
+            } else {
+                Err(invalid("no active replacement for this package"))
+            };
+        };
         #[cfg(target_os = "linux")]
         protect_backups(state, &retention_paths(roots))?;
         let backups = Root::open(&record.backup, false).map_err(local)?;
@@ -960,18 +1014,23 @@ fn restore_with_state(
             None,
             &checked(&cancelled),
             state,
-            name,
+            &name,
         )?;
-        state.remove_file(name)?;
+        staging::preserve_legacy_backup(state, &name)?;
+        state.remove_file(&name)?;
         sync_dir(state)?;
-        Ok(record.backup)
+        let cleanup_pending = staging::recover(state, roots).err().map(|e| e.to_string());
+        Ok(RestoreOutcome::Restored {
+            backup: record.backup,
+            cleanup_pending,
+        })
     })
 }
 
-fn with_active<T>(
+fn with_recovery_state<T>(
     source: &Path,
     state_path: &Path,
-    run: impl FnOnce(&[Root], &Dir, &str, Transaction) -> io::Result<T>,
+    run: impl FnOnce(&[Root], &Dir, Option<(String, Transaction)>) -> io::Result<T>,
 ) -> io::Result<T> {
     let sources = inventory::discover_packages(source).map_err(local)?;
     let state = Root::open(state_path, true).map_err(local)?;
@@ -983,17 +1042,12 @@ fn with_active<T>(
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state)?;
     let _lock = lock(&state.dir, false)?;
-    let cleaned = staging::recover(&state.dir, &roots)?;
-    let (name, record) = active(&state.dir, &roots)?.ok_or_else(|| {
-        invalid(if cleaned {
-            "interrupted preparation cleaned up; no installed files to restore"
-        } else {
-            "no active replacement for this package"
-        })
-    })?;
-    inventory::validate_roots(&sources, &[state.spelling.clone(), record.backup.clone()])
-        .map_err(local)?;
-    #[cfg(target_os = "linux")]
-    validate_retention(&roots, &[state.spelling.clone(), record.backup.clone()])?;
-    run(&roots, &state.dir, &name, record)
+    let active = active(&state.dir, &roots)?;
+    if let Some((_, record)) = &active {
+        inventory::validate_roots(&sources, &[state.spelling.clone(), record.backup.clone()])
+            .map_err(local)?;
+        #[cfg(target_os = "linux")]
+        validate_retention(&roots, &[state.spelling.clone(), record.backup.clone()])?;
+    }
+    run(&roots, &state.dir, active)
 }

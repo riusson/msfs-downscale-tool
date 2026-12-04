@@ -116,7 +116,10 @@ pub(super) fn retirement(
     reviewed: Option<&str>,
     check: &Check<'_>,
 ) -> io::Result<Retirement> {
-    with_active(source, state_path, |roots, state, name, mut record| {
+    with_recovery_state(source, state_path, |roots, state, active| {
+        let (name, mut record) =
+            active.ok_or_else(|| invalid("no active replacement for this package"))?;
+        let name = name.as_str();
         let swap = format!("{name}.swap");
         let pending: Option<serde_json::Value> = match state.open(&swap) {
             Ok(file) => Some(serde_json::from_reader(file)?),
@@ -217,6 +220,7 @@ pub(super) fn retirement(
             // Archive first. After a crash either the original or the reduced
             // active record remains, and no interrupted swap metadata is lost.
             write_record(state, &format!("{id}.retired"), &archive)?;
+            staging::preserve_legacy_backup(state, name)?;
             if archive_swap {
                 state.remove_file(swap)?;
                 sync_dir(state)?;

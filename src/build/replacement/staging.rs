@@ -43,8 +43,53 @@ pub(super) fn run<T>(
     #[cfg(not(windows))]
     drop(temp.into_dir()?);
     let result = record.open_child(work).and_then(|dir| operation(&dir));
-    record.cleanup(state, name, roots)?;
+    let published = Path::new(name).with_extension("published");
+    let name = if dir_entry_exists(state, &published)? {
+        published.as_path()
+    } else {
+        Path::new(name)
+    };
+    if let Err(cleanup) = record.cleanup(state, name, roots) {
+        let location = record.parent.join(&record.child);
+        let warning = format!(
+            "staging cleanup pending at {}: {cleanup}",
+            location.display()
+        );
+        return match result {
+            Err(error) => Err(io::Error::new(error.kind(), format!("{error}; {warning}"))),
+            Ok(_) => Err(io::Error::other(format!(
+                "installed replacement completed; {warning}"
+            ))),
+        };
+    }
     result
+}
+
+// Relinquish cleanup authority for `package` before it leaves staging. This
+// remains true even when no active transaction exists (yet, or after restore).
+pub(super) fn publish(
+    state: &Dir,
+    name: &Path,
+    operation: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let published = name.with_extension("published");
+    state.rename(name, state, &published)?;
+    sync_dir(state)?;
+    if let Err(e) = operation() {
+        state.rename(&published, state, name)?;
+        sync_dir(state)?;
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub(super) fn preserve_legacy_backup(state: &Dir, active: &str) -> io::Result<()> {
+    let prep = Path::new(active).with_extension("preparing");
+    if dir_entry_exists(state, &prep)? {
+        state.rename(&prep, state, prep.with_extension("published"))?;
+        sync_dir(state)?;
+    }
+    Ok(())
 }
 
 impl Preparation {
@@ -62,7 +107,7 @@ impl Preparation {
         Ok(dir)
     }
 
-    fn cleanup(&self, state: &Dir, name: &str, roots: &[Root]) -> io::Result<()> {
+    fn cleanup(&self, state: &Dir, name: &Path, roots: &[Root]) -> io::Result<()> {
         let work = Root::open(&self.parent, true).map_err(local)?;
         inventory::check_disjoint(roots, std::slice::from_ref(&work)).map_err(local)?;
         if !work.missing.as_os_str().is_empty() || identity(&work.dir)? != self.parent_id {
@@ -72,8 +117,8 @@ impl Preparation {
         platform::check_writable_ancestry(&work)?;
         match self.open_child(&work.dir) {
             Ok(dir) => {
-                let active_name = Path::new(name).with_extension("json");
-                let published = dir_entry_exists(state, &active_name)?;
+                let published = name.extension().is_some_and(|ext| ext == "published")
+                    || dir_entry_exists(state, &name.with_extension("json"))?;
                 for (child, expected) in [
                     ("textures", &self.textures_id),
                     ("package", &self.backup_id),
@@ -153,12 +198,22 @@ pub(super) fn recover(state: &Dir, roots: &[Root]) -> io::Result<bool> {
     let mut cleaned = false;
     for entry in state.entries()? {
         let name = entry?.file_name();
-        let Some(name) = name.to_str().filter(|n| n.ends_with(".preparing")) else {
+        let name = Path::new(&name);
+        if !matches!(
+            name.extension().and_then(|s| s.to_str()),
+            Some("preparing" | "published")
+        ) {
             continue;
-        };
-        let record: Preparation = serde_json::from_reader(state.open(name)?)?;
+        }
+        let record: Preparation = context(
+            serde_json::from_reader(state.open(name)?).map_err(io::Error::from),
+            &name.display().to_string(),
+        )?;
         if roots.iter().any(|r| record.sources.contains(&r.existing)) {
-            record.cleanup(state, name, roots)?;
+            context(
+                record.cleanup(state, name, roots),
+                &record.parent.join(&record.child).display().to_string(),
+            )?;
             cleaned = true;
         }
     }
