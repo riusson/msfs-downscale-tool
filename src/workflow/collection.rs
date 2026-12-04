@@ -35,7 +35,11 @@ fn directory_id(path: &Path) -> io::Result<DirectoryId> {
 }
 
 fn has_marker(path: &Path, name: &str) -> io::Result<bool> {
-    match fs::symlink_metadata(path.join(name)) {
+    entry_exists(&path.join(name))
+}
+
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -348,7 +352,7 @@ impl Guard<'_> {
             self.collection.check_group(selection)?;
             // The common output parent was checked by Collection::guard; only
             // an existing destination can redirect its last component.
-            if selection.output.try_exists()? {
+            if entry_exists(&selection.output)? {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("output already exists: {}", selection.output.display()),

@@ -73,6 +73,7 @@ enum Event {
 struct Worker {
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    updates_installed_files: bool,
 }
 
 struct Desktop {
@@ -143,6 +144,7 @@ impl Desktop {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let ctx = ctx.clone();
+        let updates_installed_files = matches!(task, Task::Replace(_) | Task::Restore);
         self.invalidate();
         self.status = "Checking package selection…".into();
         let spawn = std::thread::Builder::new()
@@ -160,7 +162,13 @@ impl Desktop {
                 ctx.request_repaint();
             });
         match spawn {
-            Ok(_) => self.worker = Some(Worker { events, cancel }),
+            Ok(_) => {
+                self.worker = Some(Worker {
+                    events,
+                    cancel,
+                    updates_installed_files,
+                })
+            }
             Err(error) => self.status = format!("Could not start worker: {error}"),
         }
     }
@@ -216,7 +224,7 @@ impl Desktop {
                             self.status = review.summary;
                             self.retirement = Some(review.id);
                         }
-                        Err(error) if self.replace => {
+                        Err(error) if worker.updates_installed_files => {
                             self.status = format!(
                                 "Could not finish: {error}. If replacement was interrupted, choose Restore originals."
                             );

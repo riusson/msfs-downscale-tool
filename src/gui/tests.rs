@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::fs;
 use std::time::Duration;
 
-fn directory_link(target: &std::path::Path, link: &std::path::Path, junction: bool) {
+pub(super) fn directory_link(target: &std::path::Path, link: &std::path::Path, junction: bool) {
     #[cfg(unix)]
     {
         let _ = junction;
@@ -343,6 +343,29 @@ fn packaged_notices_include_the_converter_library_and_font_credits() {
         "LICENSE-UNICODE",
     ] {
         assert!(THIRD_PARTY_NOTICES.contains(credit), "missing {credit}");
+    }
+}
+
+#[test]
+fn cancelled_preview_does_not_prompt_to_restore_installed_files() {
+    let mut desktop = Desktop::new(&egui::Context::default());
+    desktop.replace = true;
+    for updates_installed_files in [false, true] {
+        let (sender, events) = mpsc::channel();
+        desktop.worker = Some(Worker {
+            events,
+            cancel: Arc::new(AtomicBool::new(true)),
+            updates_installed_files,
+        });
+        sender
+            .send(Event::Finished(Err(std::io::ErrorKind::Interrupted.into())))
+            .unwrap();
+        desktop.receive();
+        if updates_installed_files {
+            assert!(desktop.status.contains("Restore originals"));
+        } else {
+            assert_eq!(desktop.status, "Cancelled.");
+        }
     }
 }
 

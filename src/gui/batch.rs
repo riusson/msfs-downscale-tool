@@ -210,7 +210,8 @@ mod tests {
 
         let batch = review();
         let first = batch.jobs[0].0.output.clone();
-        fs::create_dir_all(&batch.jobs[1].0.output).unwrap();
+        fs::create_dir_all(&library.output).unwrap();
+        crate::tests::directory_link(&fixture.0.join("absent"), &batch.jobs[1].0.output, false);
         let report = batch.run(&library, &|| false, &|_| {});
         assert!(
             report

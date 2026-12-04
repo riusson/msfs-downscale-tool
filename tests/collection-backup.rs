@@ -70,10 +70,9 @@ fn all_originals_and_complete_backups_must_match_before_installing() {
     )
     .unwrap();
     assert!(injected.get());
-    assert!(
-        reports.iter().any(|r| r.starts_with("Failed")),
-        "{reports:?}"
-    );
+    let failed = usize::from(case != "first-marker");
+    assert!(reports[failed].starts_with("Failed"), "{reports:?}");
+    assert!(reports[1 - failed].starts_with("Skipped"), "{reports:?}");
     for package in [first, later] {
         assert!(
             fs::read(package.join("panel.ktx2")).unwrap() == original,
