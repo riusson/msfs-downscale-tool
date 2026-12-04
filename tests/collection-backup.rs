@@ -14,7 +14,12 @@ fn all_originals_and_complete_backups_must_match_before_installing() {
     let fixture = package::Fixture::new();
     const CASE: &str = "MSFS_TEST_COLLECTION_BACKUP_CHANGE";
     let Ok(case) = std::env::var(CASE) else {
-        for case in ["later-source", "first-marker", "later-marker"] {
+        for case in [
+            "later-source",
+            "first-marker",
+            "later-marker",
+            "protected-staging",
+        ] {
             let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -62,6 +67,12 @@ fn all_originals_and_complete_backups_must_match_before_installing() {
                     "later-source" => fs::write(later.join("updater-note"), b"keep"),
                     "first-marker" => fs::remove_file(jobs[0].0.output.join("BACKUP-COMPLETE")),
                     "later-marker" => fs::remove_file(jobs[1].0.output.join("BACKUP-COMPLETE")),
+                    "protected-staging" => fs::write(
+                        library
+                            .output
+                            .join(".msfs-downscale-staging/BACKUP-COMPLETE"),
+                        b"retained",
+                    ),
                     _ => unreachable!(),
                 }
                 .unwrap();
@@ -70,7 +81,7 @@ fn all_originals_and_complete_backups_must_match_before_installing() {
     )
     .unwrap();
     assert!(injected.get());
-    let failed = usize::from(case != "first-marker");
+    let failed = usize::from(case.starts_with("later-"));
     assert!(reports[failed].starts_with("Failed"), "{reports:?}");
     assert!(reports[1 - failed].starts_with("Skipped"), "{reports:?}");
     for package in [first, later] {

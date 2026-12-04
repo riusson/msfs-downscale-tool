@@ -565,11 +565,11 @@ fn check_group_writes(
     ];
     #[cfg(target_os = "linux")]
     let writes = [writes.as_slice(), &retention_paths(_roots)].concat();
-    inventory::check_writes(
-        protected,
-        &inventory::writable_roots(&writes).map_err(local)?,
-    )
-    .map_err(local)
+    let writable = inventory::writable_roots(&writes).map_err(local)?;
+    // At activation the first path is the group's own published backup.
+    // Its identity and contents are checked separately before installation.
+    crate::workflow::collection::reject_backup_writes(&writable[1..])?;
+    inventory::check_writes(protected, &writable).map_err(local)
 }
 
 /// Prepare independent restore records under one lock. The first install's
@@ -585,6 +585,7 @@ pub fn apply_collection(
     let state_path = state_path()?;
     let state_root = Root::open(&state_path, true).map_err(local)?;
     let protected = guard.protected.as_slice();
+    crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&state_root))?;
     inventory::check_writes(protected, std::slice::from_ref(&state_root)).map_err(local)?;
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state_root.existing, &state_root.dir)?;
@@ -650,10 +651,7 @@ pub fn apply_collection(
         }
         let barrier_failure = std::cell::Cell::new(None);
         let result = {
-            let ready = guard.collection.check_group(selection).and_then(|_| {
-                platform::check_directory(&state, &state_root)?;
-                check_group_writes(protected, &group.roots, selection, &state_path)
-            });
+            let ready = guard.collection.check_group(selection);
             let barrier = |current: &Prepared| {
                 if i == 0 {
                     for (n, later) in &pending {
@@ -676,6 +674,8 @@ pub fn apply_collection(
                     }
                 }
                 guard.collection.check_group(selection)?;
+                platform::check_directory(&state, &state_root)?;
+                check_group_writes(protected, &current.roots, selection, &state_path)?;
                 current.check_originals(&check)
             };
             match ready {

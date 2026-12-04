@@ -47,28 +47,50 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
 }
 
 // A Community link can point directly inside a backup, bypassing its top directory.
-fn tool_directory(resolved: &Path) -> io::Result<Option<&Path>> {
-    for parent in resolved.ancestors() {
-        if parent.file_name().is_some_and(|s| {
-            s.eq_ignore_ascii_case(".msfs-downscale-staging")
-                || s.eq_ignore_ascii_case(".msfs-downscale-retained")
-        }) || has_marker(parent, "BACKUP-COMPLETE")?
-        {
-            return Ok(Some(parent));
+fn tool_directory(resolved: &Path) -> io::Result<Option<PathBuf>> {
+    reserved_ancestor(resolved, true)
+}
+
+fn reserved_ancestor(resolved: &Path, include_workspaces: bool) -> io::Result<Option<PathBuf>> {
+    #[cfg(target_os = "linux")]
+    let ancestry = || {
+        inventory::linux::Mounts::read()
+            .and_then(|mounts| mounts.backup_ancestors(resolved))
+            .map_err(local)
+    };
+    #[cfg(target_os = "linux")]
+    let paths = ancestry()?;
+    #[cfg(not(target_os = "linux"))]
+    let paths = [resolved];
+    for path in &paths {
+        for parent in path.ancestors() {
+            let private = include_workspaces
+                && parent.file_name().is_some_and(|s| {
+                    s.eq_ignore_ascii_case(".msfs-downscale-staging")
+                        || s.eq_ignore_ascii_case(".msfs-downscale-retained")
+                });
+            if private || has_marker(parent, "BACKUP-COMPLETE")? {
+                return Ok(Some(parent.to_owned()));
+            }
         }
+    }
+    // A bind stays readable if its backing directory moves during the marker lookup.
+    #[cfg(target_os = "linux")]
+    if paths.len() > 1 && ancestry()? != paths {
+        return Err(io::Error::other(
+            "bind mount ancestry changed during validation",
+        ));
     }
     Ok(None)
 }
 
 pub(crate) fn reject_backup_writes(writable: &[Root]) -> io::Result<()> {
     for root in writable {
-        for parent in root.existing.ancestors() {
-            if has_marker(parent, "BACKUP-COMPLETE")? {
-                return Err(io::Error::other(format!(
-                    "destination inside retained backup {}",
-                    parent.display()
-                )));
-            }
+        if let Some(parent) = reserved_ancestor(&root.existing, false)? {
+            return Err(io::Error::other(format!(
+                "destination inside retained backup {}",
+                parent.display()
+            )));
         }
     }
     Ok(())
@@ -205,7 +227,7 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
 impl Collection {
     fn check_discovered_path(&mut self, resolved: &Path) -> io::Result<()> {
         if let Some(reserved) = tool_directory(resolved)? {
-            if has_marker(reserved, "BACKUP-COMPLETE")? {
+            if has_marker(&reserved, "BACKUP-COMPLETE")? {
                 self.sources.insert(reserved.to_owned());
             }
             return Err(io::Error::other(format!(

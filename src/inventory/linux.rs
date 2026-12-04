@@ -50,6 +50,11 @@ fn mount_path(field: &[u8]) -> Result<PathBuf> {
 
 pub(crate) struct Mounts(BTreeMap<u64, Mount>);
 
+enum BindCheck {
+    WritableParent,
+    BackupDirectory,
+}
+
 #[derive(Default)]
 pub(super) struct SourceMounts {
     layout: BTreeMap<u64, Mount>,
@@ -241,39 +246,62 @@ impl Mounts {
     // The parent of a bind-mounted directory can still rename it through
     // its original location. Check that parent's ancestry in a visible volume.
     pub(crate) fn writable_ancestors(&self, path: &Path) -> Result<BTreeSet<PathBuf>> {
+        self.bind_ancestors(path, BindCheck::WritableParent)
+    }
+
+    pub(crate) fn backup_ancestors(&self, path: &Path) -> Result<BTreeSet<PathBuf>> {
+        self.bind_ancestors(path, BindCheck::BackupDirectory)
+    }
+
+    fn bind_ancestors(&self, path: &Path, check: BindCheck) -> Result<BTreeSet<PathBuf>> {
         let mut paths = BTreeSet::new();
         let mut pending = vec![path.to_owned()];
         while let Some(path) = pending.pop() {
             if !paths.insert(path.clone()) {
                 continue;
             }
+            self.visible_id(&path)?;
             for (&id, mount) in &self.0 {
                 if mount.volume_root
-                    || mount.point == Path::new("/")
+                    || (matches!(check, BindCheck::WritableParent) && mount.point == Path::new("/"))
                     || !path.starts_with(&mount.point)
                     || self.visible_id(&mount.point)? != id
                 {
                     continue;
                 }
                 let parent = mount.root.parent().ok_or_else(unknown)?;
-                let backing = self
-                    .0
-                    .iter()
-                    .find_map(|(&id, view)| {
-                        if view.device != mount.device
-                            || !(view.volume_root || view.point == Path::new("/"))
-                        {
-                            return None;
+                let mut views = self.0.iter().filter_map(|(&id, view)| {
+                    if view.device != mount.device
+                        || !(view.volume_root || view.point == Path::new("/"))
+                    {
+                        return None;
+                    }
+                    let path = view.point.join(parent.strip_prefix(&view.root).ok()?);
+                    let directory = open_path(CWD, &path, ResolveFlags::NO_SYMLINKS).ok()?;
+                    if mount_id(directory).ok() != Some(id) {
+                        return None;
+                    }
+                    match check {
+                        BindCheck::WritableParent => Some(path),
+                        BindCheck::BackupDirectory => {
+                            // The bind may rename the private directory itself.
+                            // Its original spelling must still name that directory.
+                            use std::os::unix::fs::MetadataExt;
+                            let original = path.join(mount.root.file_name()?);
+                            let here = fs::symlink_metadata(&mount.point).ok()?;
+                            let there = fs::symlink_metadata(&original).ok()?;
+                            ((here.dev(), here.ino()) == (there.dev(), there.ino()))
+                                .then_some(original)
                         }
-                        let path = view.point.join(parent.strip_prefix(&view.root).ok()?);
-                        (self.visible_id(&path).ok() == Some(id)).then_some(path)
-                    })
-                    .ok_or_else(|| {
-                        InventoryError::new(
-                            "cannot verify the backing parent of a writable bind mount",
-                        )
-                    })?;
-                pending.push(backing);
+                    }
+                });
+                pending.push(views.next().ok_or_else(|| {
+                    InventoryError::new("cannot verify bind mount backing ancestry")
+                })?);
+                if matches!(check, BindCheck::BackupDirectory) {
+                    // Any visible spelling can have a marked ancestor above its mount point.
+                    pending.extend(views);
+                }
             }
         }
         Ok(paths)
@@ -355,4 +383,70 @@ pub(crate) fn read_regular(file: fs::File, path: &str) -> Result<fs::File> {
     // Reopen the checked object for data, without another lookup in the package.
     fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
         .map_err(|_| InventoryError::at("cannot open regular source file for reading", path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{synthetic_package::Fixture, workflow::collection};
+    use rustix::mount::mount_bind;
+
+    #[test]
+    fn backup_ancestry_through_a_bind_mount() {
+        const CHILD: &str = "MSFS_TEST_BACKUP_BIND_ROOT";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let backup = root.join("backup");
+            let package = backup.join("originals/aircraft");
+            let alias = root.join("alias");
+            mount_bind(&package, &alias).unwrap();
+            let destination = [Root::open(&alias.join("new"), true).unwrap()];
+            let discover = || collection::discover(&alias, || false);
+            assert!(discover().is_ok());
+            assert!(collection::reject_backup_writes(&destination).is_ok());
+
+            fs::write(backup.join("BACKUP-COMPLETE"), b"").unwrap();
+            assert!(
+                discover()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("inside backup")
+            );
+            let error = collection::reject_backup_writes(&destination).unwrap_err();
+            assert!(error.to_string().contains("inside retained backup"));
+
+            // Cover the original spelling, leaving the bind readable.
+            mount_bind(root.join("empty"), &backup).unwrap();
+            assert!(discover().is_err());
+            assert!(collection::reject_backup_writes(&destination).is_err());
+            mount_bind(root.join(".msfs-downscale-retained"), &alias).unwrap();
+            let error = discover().unwrap_err().to_string();
+            assert!(error.contains(".msfs-downscale-retained"), "{error}");
+            return;
+        }
+
+        let fixture = Fixture::new();
+        fixture.package("backup/originals/aircraft", &[]);
+        fs::create_dir(fixture.0.join("alias")).unwrap();
+        fs::create_dir(fixture.0.join("empty")).unwrap();
+        fs::create_dir(fixture.0.join(".msfs-downscale-retained")).unwrap();
+        let output = std::process::Command::new("unshare")
+            .args(["-Urm", "--propagation=private"])
+            .arg(std::env::current_exe().unwrap())
+            .arg("backup_ancestry_through_a_bind_mount")
+            .env(CHILD, &fixture.0)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.starts_with("unshare:") && stderr.contains("Operation not permitted") {
+            eprintln!("SKIP: private mount namespace unavailable: {stderr}");
+            return;
+        }
+        assert!(
+            output.status.success(),
+            "{}\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
 }
