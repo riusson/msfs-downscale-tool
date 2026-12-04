@@ -399,11 +399,22 @@ mod tests {
             let backup = root.join("backup");
             let package = backup.join("originals/aircraft");
             let alias = root.join("alias");
+            mount_bind(root.join("ordinary"), &alias).unwrap();
+            assert!(collection::discover(&alias, || false).is_ok());
+            assert!(
+                collection::reject_backup_writes(&[Root::open(&alias.join("new"), true).unwrap()])
+                    .is_ok()
+            );
             mount_bind(&package, &alias).unwrap();
             let destination = [Root::open(&alias.join("new"), true).unwrap()];
             let discover = || collection::discover(&alias, || false);
-            assert!(discover().is_ok());
-            assert!(collection::reject_backup_writes(&destination).is_ok());
+            assert!(
+                discover()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("possible retained backup")
+            );
+            assert!(collection::reject_backup_writes(&destination).is_err());
 
             fs::write(backup.join("BACKUP-COMPLETE"), b"").unwrap();
             assert!(
@@ -426,6 +437,7 @@ mod tests {
         }
 
         let fixture = Fixture::new();
+        fixture.package("ordinary", &[]);
         fixture.package("backup/originals/aircraft", &[]);
         fs::create_dir(fixture.0.join("alias")).unwrap();
         fs::create_dir(fixture.0.join("empty")).unwrap();

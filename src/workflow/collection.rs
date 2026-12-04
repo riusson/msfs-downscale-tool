@@ -62,6 +62,7 @@ fn reserved_ancestor(resolved: &Path, include_workspaces: bool) -> io::Result<Op
     let paths = ancestry()?;
     #[cfg(not(target_os = "linux"))]
     let paths = [resolved];
+    let mut originals = BTreeSet::new();
     for path in &paths {
         for parent in path.ancestors() {
             let private = include_workspaces
@@ -70,6 +71,25 @@ fn reserved_ancestor(resolved: &Path, include_workspaces: bool) -> io::Result<Op
                         || s.eq_ignore_ascii_case(".msfs-downscale-retained")
                 });
             if private || has_marker(parent, "BACKUP-COMPLETE")? {
+                return Ok(Some(parent.to_owned()));
+            }
+            if parent
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("originals"))
+            {
+                originals.insert(parent);
+            }
+        }
+    }
+    // A markerless backup and an originals category containing package copies
+    // have the same layout. Protect that subtree, without excluding its siblings.
+    for parent in originals {
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && (has_marker(&entry.path(), "manifest.json")?
+                    || has_marker(&entry.path(), "layout.json")?)
+            {
                 return Ok(Some(parent.to_owned()));
             }
         }
@@ -228,7 +248,16 @@ impl Collection {
     fn check_discovered_path(&mut self, resolved: &Path) -> io::Result<()> {
         if let Some(reserved) = tool_directory(resolved)? {
             if has_marker(&reserved, "BACKUP-COMPLETE")? {
-                self.sources.insert(reserved.to_owned());
+                self.sources.insert(reserved.clone());
+            } else if reserved
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("originals"))
+            {
+                self.sources.insert(reserved.clone());
+                return Err(io::Error::other(format!(
+                    "possible retained backup: {} contains an originals package layout; if this is a user category, rename it before scanning",
+                    reserved.display()
+                )));
             }
             return Err(io::Error::other(format!(
                 "inside backup or private workspace {}",
