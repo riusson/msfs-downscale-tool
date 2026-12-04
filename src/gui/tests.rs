@@ -197,6 +197,16 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     });
     assert_eq!(report.matches("Completed — backup:").count(), 1, "{report}");
     assert!(report.contains("Cancelled"));
+    let remaining =
+        batch::preview(&sel(&community, "next-backups"), true, &|| false, &|_| {}).unwrap();
+    assert!(
+        remaining.summary.contains("1 eligible")
+            && remaining
+                .summary
+                .contains("restore the existing replacement"),
+        "{}",
+        remaining.summary
+    );
     let mut changed = 0;
     for root in [&first, &second] {
         if fs::read(root.join("same.ktx2")).unwrap() != bytes {

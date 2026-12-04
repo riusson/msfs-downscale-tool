@@ -493,8 +493,20 @@ impl Prepared {
             state,
             &self.record_name,
         );
+        let installed = result.is_ok();
         drop(self.stage);
-        self.cleanup.finish(result, state, &self.roots)
+        self.cleanup
+            .finish(result, state, &self.roots)
+            .map_err(|error| {
+                if installed {
+                    io::Error::new(
+                        error.kind(),
+                        format!("installed replacement completed; {error}"),
+                    )
+                } else {
+                    error
+                }
+            })
     }
 
     fn discard(self, state: &Dir, result: io::Result<()>) -> io::Result<()> {
@@ -505,7 +517,15 @@ impl Prepared {
 
 pub(crate) fn check_collection_paths(protected: &[Root], selection: &Selection) -> io::Result<()> {
     let roots = inventory::checked_sources(&selection.sources()?, &[]).map_err(local)?;
-    check_group_writes(protected, &roots, selection, &state_path()?)
+    let path = state_path()?;
+    check_group_writes(protected, &roots, selection, &path)?;
+    let state = Root::open(&path, true).map_err(local)?;
+    if state.missing.as_os_str().is_empty() && active(&state.dir, &roots)?.is_some() {
+        return Err(invalid(
+            "restore the existing replacement before starting another",
+        ));
+    }
+    Ok(())
 }
 
 fn check_group_writes(
@@ -1018,13 +1038,13 @@ fn installed_root<'a>(roots: &'a [Root], id: &str, pkg: &Package) -> io::Result<
 }
 
 fn check_backup(backups: &Dir, record: &Transaction) -> io::Result<()> {
-    if record
-        .backup_identity
-        .as_ref()
-        .is_some_and(|expected| identity(backups).as_ref().ok() != Some(expected))
-        || !inventory::same_directory(backups, &record.backup)?
+    if let Some(expected) = &record.backup_identity
+        && &identity(backups)? != expected
     {
-        return Err(invalid("published backup folder was replaced or moved"));
+        return Err(invalid("published backup folder was replaced"));
+    }
+    if !inventory::same_directory(backups, &record.backup)? {
+        return Err(invalid("published backup moved"));
     }
     Ok(())
 }
