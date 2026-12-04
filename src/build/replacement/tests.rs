@@ -135,6 +135,108 @@ fn recovery_never_publishes_a_backup_into_a_sibling_retention_directory() {
 }
 
 #[test]
+fn private_backup_destinations_are_rejected_before_staging() {
+    let f = Fixture::new();
+    let mut s = selection(&f);
+    let reviewed = preview(&s, || false).unwrap().id;
+    let state = f.0.join("state");
+    let external = f.0.join("external");
+    fs::create_dir_all(external.join(".msfs-downscale-staging")).unwrap();
+    for path in [
+        ".msfs-downscale-staging/backup",
+        "new/.msfs-downscale-retained/backup",
+        "new/.MSFS-DOWNSCALE-RETAINED",
+    ] {
+        s.output = external.join(path);
+        let error = preview(&s, || false).err().unwrap();
+        assert!(error.to_string().contains("private workspace"), "{error}");
+        let error = apply_with_state(&s, &reviewed, || false, |_| {}, &state, platform::available)
+            .unwrap_err();
+        assert!(error.to_string().contains("private workspace"), "{error}");
+        assert!(!state.exists() && !s.output.exists() && !external.join("new").exists());
+    }
+}
+
+#[test]
+fn live_publication_checks_the_destination_leaf_before_rename() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let id = preview(&s, || false).unwrap().id;
+    let intent = state.join(format!("{id}.publishing"));
+    let marker = s.output.join("BACKUP-COMPLETE");
+    let error = apply_with_state(
+        &s,
+        &id,
+        || {
+            if intent.is_file() && !s.output.exists() {
+                fs::create_dir(&s.output).unwrap();
+                fs::write(&marker, b"existing backup").unwrap();
+            }
+            false
+        },
+        |_| {},
+        &state,
+        platform::available,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("retained backup"), "{error}");
+    assert_eq!(fs::read(marker).unwrap(), b"existing backup");
+    assert!(
+        recorded_workspace(&intent)
+            .join("package/BACKUP-COMPLETE")
+            .is_file()
+    );
+    assert!(!intent.with_extension("json").exists());
+}
+
+#[test]
+fn verified_pending_backup_with_a_private_destination_can_be_archived() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let intent = interrupt_before_backup_rename(&s, &state);
+    let workspace = recorded_workspace(&intent);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&intent).unwrap()).unwrap();
+    let destination = Path::new(record["destination"]["path"].as_str().unwrap())
+        .with_file_name(".msfs-downscale-retained");
+    record["destination"]["path"] = serde_json::json!(destination);
+    let bytes = serde_json::to_vec(&record).unwrap();
+    fs::write(&intent, &bytes).unwrap();
+    let backup = workspace.join("package");
+    let original = fs::read(s.source.join("panel.ktx2")).unwrap();
+    let staged_file = workspace.join("textures/aircraft/panel.ktx2");
+    let staged = fs::read(&staged_file).unwrap();
+
+    let error = restore_with_state(&s.source, || false, &state).unwrap_err();
+    assert!(error.to_string().contains("private workspace"), "{error}");
+    let archive =
+        |confirmed: Option<&str>| retire::retirement(&s.source, &state, confirmed, &|| Ok(()));
+    let review = archive(None).unwrap();
+    assert!(review.summary.contains("private workspace"));
+    assert_eq!(fs::read(&intent).unwrap(), bytes);
+    assert!(!destination.exists());
+
+    // An older version may have completed the rename before advancing the record.
+    fs::rename(&backup, &destination).unwrap();
+    assert!(archive(Some(&review.id)).is_err());
+    fs::rename(&destination, &backup).unwrap();
+    archive(Some(&review.id)).unwrap();
+    assert_eq!(
+        fs::read(state.join(format!("{}.archived-preparation", review.id))).unwrap(),
+        bytes
+    );
+    assert!(!intent.exists() && !destination.exists());
+    assert_eq!(fs::read(staged_file).unwrap(), staged);
+    assert_eq!(
+        fs::read(backup.join("originals/aircraft/panel.ktx2")).unwrap(),
+        original
+    );
+    assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), original);
+}
+
+#[test]
 fn newly_protected_backup_parent_is_untouched_by_single_package_apply() {
     let f = Fixture::new();
     let mut s = selection(&f);

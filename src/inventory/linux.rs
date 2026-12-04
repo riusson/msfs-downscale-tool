@@ -70,6 +70,16 @@ fn mount_id(fd: impl AsFd) -> Result<u64> {
     Ok(stat.stx_mnt_id)
 }
 
+pub(crate) fn directory_view(path: &Path) -> Result<(u64, u64, u64)> {
+    let fields = StatxFlags::INO | StatxFlags::MNT_ID;
+    let stat = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, fields).map_err(|_| unknown())?;
+    if stat.stx_mask & fields.bits() != fields.bits() {
+        return Err(unknown());
+    }
+    let device = rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor);
+    Ok((device, stat.stx_ino, stat.stx_mnt_id))
+}
+
 const BENEATH: ResolveFlags = ResolveFlags::BENEATH.union(ResolveFlags::NO_SYMLINKS);
 fn open_path(
     parent: impl AsFd,
@@ -143,10 +153,6 @@ impl Mounts {
             return Err(unknown());
         }
         Ok(stat.stx_mnt_id)
-    }
-
-    pub(crate) fn shares_parent_mount(&self, path: &Path) -> Result<bool> {
-        Ok(self.0[&self.visible_id(path)?].point != path)
     }
 
     /// Project paths below bind mounts into the underlying filesystem's namespace.
@@ -401,6 +407,69 @@ mod tests {
     const CHILD: &str = "MSFS_TEST_BACKUP_BIND_ROOT";
 
     #[test]
+    fn collection_visits_distinct_category_mount_views() {
+        use std::os::unix::fs::symlink;
+
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let library = Selection {
+                source: root.join("library"),
+                output: root.join("output"),
+                cap: 2048,
+            };
+            for name in ["first", "second"] {
+                let view = root.join(name);
+                fs::create_dir(&view).unwrap();
+                mount_bind(root.join("category"), &view).unwrap();
+                symlink(&view, library.source.join(name)).unwrap();
+            }
+            let hidden = root.join("hidden");
+            mount_bind(&hidden, root.join("second/optional")).unwrap();
+            symlink(".", root.join("category/loop")).unwrap();
+
+            let found = collection::discover(&library.source, || false).unwrap();
+            let jobs: Vec<_> = found
+                .selections(&library)
+                .into_iter()
+                .map(|job| job.source)
+                .collect();
+            assert_eq!(
+                jobs,
+                [
+                    library.source.join("first/shared"),
+                    library.source.join("second/optional"),
+                ],
+                "{:?}",
+                found.skipped
+            );
+            for name in ["first", "second"] {
+                let cycle = library.source.join(name).join("loop");
+                assert!(found.skipped.iter().any(|message| {
+                    message.starts_with(&cycle.display().to_string())
+                        && message.contains("already visited")
+                }));
+            }
+            found.guard(&library).unwrap();
+            let unsafe_output = Selection {
+                output: hidden.join("output"),
+                ..library
+            };
+            assert!(
+                matches!(found.guard(&unsafe_output), Err(e) if e.to_string().contains("overlap"))
+            );
+            assert!(!unsafe_output.output.exists());
+            return;
+        }
+
+        let fixture = Fixture::new();
+        fixture.package("category/shared", &[]);
+        fixture.package("hidden", &[]);
+        fs::create_dir(fixture.0.join("category/optional")).unwrap();
+        fs::create_dir(fixture.0.join("library")).unwrap();
+        run_in_bind_namespace(&fixture, "collection_visits_distinct_category_mount_views");
+    }
+
+    #[test]
     fn collection_skips_bind_duplicates_and_protects_both_views() {
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
@@ -574,6 +643,94 @@ mod tests {
         fs::create_dir(fixture.0.join("empty")).unwrap();
         fs::create_dir(fixture.0.join(".msfs-downscale-retained")).unwrap();
         run_in_bind_namespace(&fixture, "backup_ancestry_through_a_bind_mount");
+    }
+
+    #[test]
+    fn replacement_prefers_a_writable_view_and_rechecks_after_remount() {
+        use crate::{build::replacement, synthetic_ktx2::texture};
+        use rustix::mount::{MountFlags, mount, mount_bind_recursive, mount_remount};
+        use std::{io::ErrorKind, os::unix::fs::symlink};
+
+        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+            run_in_bind_namespace(
+                &Fixture::new(),
+                "replacement_prefers_a_writable_view_and_rechecks_after_remount",
+            );
+            return;
+        };
+        // A whole filesystem root lets the backing-ancestry check see every parent.
+        mount("tmpfs", &root, "tmpfs", MountFlags::empty(), None).unwrap();
+        fs::create_dir(root.join("proc")).unwrap();
+        mount_bind_recursive("/proc", root.join("proc")).unwrap();
+        rustix::process::chroot(&root).unwrap();
+        std::env::set_current_dir("/").unwrap();
+        fs::create_dir_all(std::env::temp_dir()).unwrap();
+        let fixture = Fixture::new();
+        let backing = fixture.package(
+            "installed/aircraft",
+            &[("panel.ktx2", &texture(133, 1024, 4, 2, &[]))],
+        );
+        let library = Selection {
+            source: fixture.0.join("library"),
+            output: fixture.0.join("backups"),
+            cap: 512,
+        };
+        fs::create_dir("/view").unwrap();
+        mount_bind(backing.parent().unwrap(), "/view").unwrap();
+        let first = library.source.join("a/aircraft");
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        symlink("/view/aircraft", &first).unwrap();
+        let discover = || collection::discover(&library.source, || false).unwrap();
+        let groups = discover().selections(&library);
+        let [job] = groups.as_slice() else {
+            panic!("expected one package")
+        };
+        let reviewed = replacement::preview(job, || false).unwrap().id;
+
+        mount_remount("/view", MountFlags::BIND | MountFlags::RDONLY, "").unwrap();
+        let found = discover();
+        assert_eq!(found.selections(&library)[0].source, first);
+        let error = replacement::preview(job, || false).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::ReadOnlyFilesystem);
+        let guard = found.guard(&library).unwrap();
+        let reports = replacement::apply_collection(
+            &guard,
+            &[(job.clone(), reviewed.clone())],
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(reports[0].contains("read-only"), "{reports:?}");
+        assert!(!job.output.exists());
+        let state = crate::build::log_directory()
+            .unwrap()
+            .with_file_name("replacements");
+        assert!(!state.join(format!("{reviewed}.json")).exists());
+        guard.preview_paths(false)(job).unwrap();
+        let overlay = job.preview(&fixture.0.join("work"), || false).unwrap();
+        assert!(overlay.build_blocker().is_none());
+        guard.build(job, &overlay.id, |_| false).unwrap();
+
+        let writable = library.source.join("z/aircraft");
+        fs::create_dir_all(writable.parent().unwrap()).unwrap();
+        symlink(&backing, &writable).unwrap();
+        let found = discover();
+        let groups = found.selections(&library);
+        let [preferred] = groups.as_slice() else {
+            panic!("expected one package")
+        };
+        assert_eq!(preferred.source, writable);
+        let preview = replacement::preview(preferred, || false).unwrap();
+        let guard = found.guard(&library).unwrap();
+        let reports = replacement::apply_collection(
+            &guard,
+            &[(preferred.clone(), preview.id)],
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(reports[0].starts_with("Completed"), "{reports:?}");
+        assert!(preferred.output.join("BACKUP-COMPLETE").is_file());
     }
 
     fn run_in_bind_namespace(fixture: &Fixture, test: &str) {

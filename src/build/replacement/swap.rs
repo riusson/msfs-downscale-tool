@@ -34,16 +34,30 @@ pub(super) fn retention_path(root: &Path) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 pub(super) fn retention_parent(root: &Root) -> io::Result<Dir> {
-    use rustix::fs::{Mode, OFlags, openat};
     root.check_location().map_err(local)?;
+    writable_retention_parent(&root.dir, &root.spelling)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn writable_retention_parent(dir: &Dir, package: &Path) -> io::Result<Dir> {
+    use rustix::fs::{Mode, OFlags, StatVfsMountFlags, fstatvfs, openat};
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let parent = Dir::from_std_file(openat(&root.dir, "..", flags, Mode::empty())?.into());
-    if platform::volume_id(&parent)? != platform::volume_id(&root.dir)? {
+    let parent = Dir::from_std_file(openat(dir, "..", flags, Mode::empty())?.into());
+    if platform::volume_id(&parent)? != platform::volume_id(dir)? {
         return Err(io::Error::new(
             io::ErrorKind::CrossesDevices,
             format!(
                 "{}: installed replacement requires the package and its retention directory to share a mount; select the backing package folder",
-                root.spelling.display()
+                package.display()
+            ),
+        ));
+    }
+    if fstatvfs(dir)?.f_flag.contains(StatVfsMountFlags::RDONLY) {
+        return Err(io::Error::new(
+            io::ErrorKind::ReadOnlyFilesystem,
+            format!(
+                "{}: installed replacement requires a writable mount; this view is read-only",
+                package.display()
             ),
         ));
     }

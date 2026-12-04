@@ -299,16 +299,10 @@ impl Preparation {
             let child = self.open_child(&work.dir)?;
             let package = directory(&child, "package")?;
             verify(&package)?;
+            check_backup_destination(&dest.path)?;
             let Some((state, state_path)) = recovery_state else {
                 return Ok(());
             };
-            let check_destination = || {
-                crate::workflow::collection::check_output_destination(
-                    &parent.existing,
-                    Path::new(name),
-                )
-            };
-            check_destination()?;
             let writable =
                 prepare_writable_roots(roots, &dest.path, &self.parent, state_path, protected)?;
             let writes = [
@@ -327,7 +321,7 @@ impl Preparation {
                 platform::check_directory(state, records)?;
                 self.check_rename_source(&work.dir, &child)?;
                 crate::workflow::collection::reject_backup_writes(&writable[1..])?;
-                check_destination()
+                check_backup_destination(&dest.path)
             })?;
             sync_dir(&child)?;
         }
@@ -474,7 +468,7 @@ pub(super) fn archive_unverified_preparation(
             .map(|d| d.path.display().to_string())
             .unwrap_or_else(|| "not recorded".into());
         let summary = format!(
-            "Selected package: {}\nBackup destination: {destination}\nStaging workspace: {}\nVerification failed: {reason}.\nArchive only the preparation record. All files remain in place. Preview again with an unused backup destination.",
+            "Selected package: {}\nBackup destination: {destination}\nStaging workspace: {}\nCannot complete publication or verification: {reason}.\nArchive only the preparation record. All files remain in place. Preview again with an unused backup destination.",
             source.display(),
             record.parent.join(&record.child).display()
         );

@@ -1,4 +1,4 @@
-//! Discover add-on groups without walking into packages or following a directory twice.
+//! Discover add-on groups without walking into packages or following a directory view twice.
 use super::*;
 use crate::build::local;
 use crate::inventory::{self, Root};
@@ -191,10 +191,10 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
         let mut inspect = || -> io::Result<_> {
             let actual = fs::canonicalize(&path)?;
             found.check_discovered_path(&actual)?;
-            let identity = directory_id(&actual)?;
             let manifest = has_marker(&path, "manifest.json")?;
             let layout = has_marker(&path, "layout.json")?;
             if manifest || layout {
+                let identity = directory_id(&actual)?;
                 found.sources.insert(actual.clone());
                 found.identities.insert(actual.clone(), identity);
                 found.identities.insert(path.clone(), identity);
@@ -219,7 +219,12 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
                 ));
                 return Ok(());
             }
-            if !visited.insert(identity) {
+            // Bind views of the same category can expose different packages below it.
+            #[cfg(target_os = "linux")]
+            let view = inventory::linux::directory_view(&actual).map_err(local)?;
+            #[cfg(not(target_os = "linux"))]
+            let view = directory_id(&actual)?;
+            if !visited.insert(view) {
                 return Err(io::Error::other(format!(
                     "already visited {} (duplicate or cycle)",
                     actual.display()
@@ -268,19 +273,17 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
             found.skipped.push(format!("{}: {error}", path.display()));
         }
     }
-    #[cfg(target_os = "linux")]
-    let mounts = inventory::linux::Mounts::read().map_err(local)?;
     // Claim families first, then prefer views that can retain displaced files beside each package.
     candidates.sort_by_cached_key(|(source, roots, named)| {
         #[cfg(target_os = "linux")]
-        let same_mount = roots
+        let can_retain = roots
             .iter()
-            .all(|root| mounts.shares_parent_mount(root).unwrap_or(false));
+            .all(|root| crate::build::replacement::has_writable_retention_parent(root));
         #[cfg(not(target_os = "linux"))]
-        let same_mount = true;
+        let can_retain = true;
         (
             std::cmp::Reverse(roots.len()),
-            !same_mount,
+            !can_retain,
             !named,
             source.clone(),
         )

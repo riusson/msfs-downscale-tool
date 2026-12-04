@@ -16,6 +16,13 @@ type Check<'a> = dyn Fn() -> io::Result<()> + 'a;
 
 const BACKUP_COMPLETE: &[u8] = b"All original package folders verified.\n";
 
+#[cfg(target_os = "linux")]
+pub(crate) fn has_writable_retention_parent(package: &Path) -> bool {
+    Dir::open_ambient_dir(package, cap_tempfile::ambient_authority())
+        .and_then(|dir| swap::writable_retention_parent(&dir, package))
+        .is_ok()
+}
+
 pub struct ReplacementPreview {
     pub id: String,
     pub rows: Vec<String>,
@@ -269,6 +276,11 @@ fn paths_with_protected_sources(
     Ok((roots, writable))
 }
 
+fn check_backup_destination(path: &Path) -> io::Result<()> {
+    let output = Root::open(path, true).map_err(local)?;
+    crate::workflow::collection::check_output_destination(&output.existing, &output.missing)
+}
+
 fn replacement_writable_roots(
     roots: &[Root],
     selection: &Selection,
@@ -277,6 +289,7 @@ fn replacement_writable_roots(
 ) -> io::Result<[Root; 3]> {
     let work = selection.output.with_file_name(".msfs-downscale-staging");
     let writable = prepare_writable_roots(roots, &selection.output, &work, state, protected)?;
+    check_backup_destination(&selection.output)?;
     #[cfg(target_os = "linux")]
     validate_retention(
         roots,
@@ -952,7 +965,8 @@ fn prepare(
                     for root in &roots {
                         root.check_location().map_err(local)?;
                     }
-                    check_paths()
+                    check_paths()?;
+                    check_backup_destination(&selection.output)
                 })?;
                 sync_dir(pending)?;
                 sync_dir(&parent)?;
