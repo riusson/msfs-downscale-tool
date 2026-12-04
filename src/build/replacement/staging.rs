@@ -174,7 +174,7 @@ impl Preparation {
             return Err(invalid("staging parent changed; leaving it untouched"));
         }
         #[cfg(target_os = "linux")]
-        platform::check_writable_ancestry(&work)?;
+        platform::check_writable_ancestry(&work.existing, &work.dir)?;
         Ok(work)
     }
 
@@ -227,9 +227,8 @@ impl Preparation {
             let Some((state, state_path)) = recovery_state else {
                 return Ok(());
             };
-            let sources: Vec<_> = roots.iter().map(|r| r.spelling.clone()).collect();
-            let (_, [target, stage, records]) =
-                prepare_roots(&sources, &dest.path, &self.parent, state_path)?;
+            let [target, stage, records] =
+                prepare_writable_roots(roots, &dest.path, &self.parent, state_path)?;
             let writes = [
                 dest.path.clone(),
                 self.parent.clone(),

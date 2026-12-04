@@ -949,7 +949,9 @@ fn all_writable_paths_reject_a_renameable_ancestor_before_creating_anything() {
 
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
     let root = Root::open(&shared.join("missing/nested"), true).unwrap();
-    platform::check_writable_ancestry(&root).unwrap();
+    platform::check_writable_ancestry(&root.existing, &root.dir).unwrap();
+    let other = Root::open(&movable, true).unwrap();
+    assert!(platform::check_writable_ancestry(&root.existing, &other.dir).is_err());
     // A concurrent creator supplied an unsafe component after preflight.
     fs::create_dir(shared.join("missing")).unwrap();
     fs::set_permissions(shared.join("missing"), fs::Permissions::from_mode(0o777)).unwrap();

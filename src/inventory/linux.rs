@@ -303,7 +303,6 @@ impl SourceMounts {
 /// Canonicalization supports absolute as well as relative in-package links.
 /// Only this lookup below the held root authorizes the actual read.
 pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs::File> {
-    use std::os::fd::AsRawFd;
     let relative = resolved
         .strip_prefix(&root.existing)
         .map_err(|_| InventoryError::at("source file resolves outside package", path))?;
@@ -338,6 +337,11 @@ pub(super) fn source_file(root: &Root, resolved: &Path, path: &str) -> Result<fs
     } else {
         open_path(&root.dir, relative, confined).map_err(open_error)?
     };
+    read_regular(file, path)
+}
+
+pub(crate) fn read_regular(file: fs::File, path: &str) -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
     if !file
         .metadata()
         .map_err(|_| InventoryError::at("cannot inspect open source file", path))?

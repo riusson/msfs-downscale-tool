@@ -242,11 +242,12 @@ impl Root {
     }
 }
 
+pub(crate) fn source_roots(sources: &[PathBuf]) -> Result<Vec<Root>> {
+    sources.iter().map(|p| Root::open(p, false)).collect()
+}
+
 pub(crate) fn checked_sources(sources: &[PathBuf], writable: &[Root]) -> Result<Vec<Root>> {
-    let sources = sources
-        .iter()
-        .map(|p| Root::open(p, false))
-        .collect::<Result<Vec<_>>>()?;
+    let sources = source_roots(sources)?;
     check_disjoint(&sources, writable)?;
     Ok(sources)
 }

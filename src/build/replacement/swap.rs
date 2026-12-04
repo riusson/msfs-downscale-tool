@@ -30,16 +30,17 @@ pub(super) fn retention_path(root: &Path) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 pub(super) fn retention(root: &Root) -> io::Result<Dir> {
+    use rustix::fs::{Mode, OFlags, openat};
+    root.check_location().map_err(local)?;
     let path = retention_path(&root.existing);
-    let parent = Root::open(
-        path.parent()
-            .ok_or_else(|| invalid("missing retention parent"))?,
-        false,
-    )
-    .map_err(local)?;
-    platform::check_writable_ancestry(&parent)?;
-    check_publish_volume(&parent.dir, &root.dir)?;
-    let dir = platform::create_or_open_child(&parent.dir, ".msfs-downscale-retained".as_ref())?;
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| invalid("missing retention parent"))?;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let parent = Dir::from_std_file(openat(&root.dir, "..", flags, Mode::empty())?.into());
+    platform::check_writable_ancestry(parent_path, &parent)?;
+    check_publish_volume(&parent, &root.dir)?;
+    let dir = platform::create_or_open_child(&parent, ".msfs-downscale-retained".as_ref())?;
     let stat = rustix::fs::fstat(&dir)?;
     if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
         return Err(invalid(format!(
@@ -47,9 +48,9 @@ pub(super) fn retention(root: &Root) -> io::Result<Dir> {
             path.display()
         )));
     }
-    sync_dir(&parent.dir)?;
+    sync_dir(&parent)?;
     // create_or_open_child returns O_PATH; enumeration needs a readable handle.
-    let readable = directory(&parent.dir, ".msfs-downscale-retained")?;
+    let readable = directory(&parent, ".msfs-downscale-retained")?;
     if identity(&readable)? != identity(&dir)? {
         return Err(invalid("retention directory moved"));
     }
@@ -211,6 +212,8 @@ impl Journal<'_> {
             .rsplit_once('/')
             .unwrap_or(("", &pending.installed_path));
         let parent = directory(&root.dir, parent_path)?;
+        #[cfg(target_os = "linux")]
+        platform::check_writable_ancestry(&root.existing.join(parent_path), &parent)?;
         #[cfg(target_os = "linux")]
         let external = if pending.external {
             Some(retention(root)?)
@@ -382,9 +385,7 @@ impl Journal<'_> {
         job.root.check_location().map_err(local)?;
         let parent = directory(&job.root.dir, parent_path)?;
         #[cfg(target_os = "linux")]
-        platform::check_writable_ancestry(
-            &Root::open(&job.root.existing.join(parent_path), false).map_err(local)?,
-        )?;
+        platform::check_writable_ancestry(&job.root.existing.join(parent_path), &parent)?;
         #[cfg(target_os = "linux")]
         let workspace = retention(job.root)?;
         #[cfg(not(target_os = "linux"))]

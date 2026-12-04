@@ -151,7 +151,7 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
             continue;
         }
         #[cfg(target_os = "linux")]
-        platform::check_writable_ancestry(root)?;
+        platform::check_writable_ancestry(&root.existing, &root.dir)?;
         preview.packages.push(id.to_owned());
         check_target("layout.json")?;
         preview.rows.push(format!("Update {id}/layout.json"));
@@ -354,18 +354,18 @@ fn protect_backups(state: &Dir, writes: &[PathBuf]) -> io::Result<()> {
 }
 
 pub(super) fn guard_overlay(
-    sources: &[PathBuf],
+    sources: &[Root],
     writes: &[PathBuf],
     building: bool,
 ) -> io::Result<Option<File>> {
-    let state = Root::open(&state_path()?, true).map_err(local)?;
-    let mut writable = writes.to_vec();
-    writable.push(state.spelling.clone());
-    inventory::validate_roots(sources, &writable).map_err(local)?;
+    let mut writable = vec![Root::open(&state_path()?, true).map_err(local)?];
+    writable.extend(inventory::writable_roots(writes).map_err(local)?);
+    inventory::check_disjoint(sources, &writable).map_err(local)?;
+    let state = &writable[0];
     #[cfg(target_os = "linux")]
-    platform::check_writable_ancestry(&state)?;
+    platform::check_writable_ancestry(&state.existing, &state.dir)?;
     if building {
-        let dir = materialize(&state)?;
+        let dir = materialize(state)?;
         let guard = lock(&dir, true)?;
         protect_backups(&dir, writes)?;
         Ok(Some(guard))
@@ -1073,14 +1073,16 @@ fn with_recovery_state<T>(
         return Err(invalid("no active replacement for this package"));
     }
     #[cfg(target_os = "linux")]
-    platform::check_writable_ancestry(&state)?;
+    platform::check_writable_ancestry(&state.existing, &state.dir)?;
     let _lock = lock(&state.dir, false)?;
     let active = active(&state.dir, &roots)?;
     if let Some((_, record)) = &active {
-        inventory::validate_roots(&sources, &[state.spelling.clone(), record.backup.clone()])
-            .map_err(local)?;
+        let paths = [state.spelling.clone(), record.backup.clone()];
         #[cfg(target_os = "linux")]
-        validate_retention(&roots, &[state.spelling.clone(), record.backup.clone()])?;
+        validate_retention(&roots, &paths)?;
+        #[cfg(not(target_os = "linux"))]
+        inventory::check_disjoint(&roots, &inventory::writable_roots(&paths).map_err(local)?)
+            .map_err(local)?;
     }
     run(&roots, &state.dir, active)
 }

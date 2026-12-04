@@ -267,6 +267,38 @@ fn unlisted_links_and_aliased_backup_roots_block_preview() {
     assert!(preview(&s, || false).is_err());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn replacement_checks_the_file_type_before_opening_for_data() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let root = Root::open(&s.source, false).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(s.source.join("socket")).unwrap();
+    let err = regular(&root.dir, "socket").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "socket: source entry is not a regular file"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn write_preflight_rejects_reselected_package_folders() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let root = Root::open(&s.source, false).unwrap();
+    fs::rename(&s.source, f.0.join("original")).unwrap();
+    fs::create_dir(&s.source).unwrap();
+    let roots = std::slice::from_ref(&root);
+    let err = guard_overlay(roots, std::slice::from_ref(&s.output), false).unwrap_err();
+    assert!(err.to_string().contains("root directory changed"), "{err}");
+    assert!(
+        prepare_writable_roots(roots, &s.output, &f.0.join("work"), &f.0.join("state")).is_err()
+    );
+    assert!(swap::retention(&root).is_err());
+    assert!(!swap::retention_path(&s.source).exists());
+}
+
 #[test]
 fn active_backup_is_not_an_installation_or_output_workspace() {
     let f = Fixture::new();

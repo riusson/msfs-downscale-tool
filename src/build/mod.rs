@@ -349,8 +349,13 @@ pub fn log_directory() -> io::Result<PathBuf> {
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
     let logs = log_directory()?;
-    prepare_roots(sources, destination, work, &logs)?;
-    replacement::guard_overlay(sources, &[destination.into(), work.into(), logs], false).map(|_| ())
+    let (held_sources, _) = prepare_roots(sources, destination, work, &logs)?;
+    replacement::guard_overlay(
+        &held_sources,
+        &[destination.into(), work.into(), logs],
+        false,
+    )
+    .map(|_| ())
 }
 
 fn prepare_roots(
@@ -359,17 +364,32 @@ fn prepare_roots(
     work: &Path,
     logs: &Path,
 ) -> io::Result<(Vec<Root>, [Root; 3])> {
+    let held_sources =
+        inventory::source_roots(sources).map_err(|e| invalid_input(e.local_detail()))?;
+    let writable = prepare_writable_roots(&held_sources, destination, work, logs)?;
+    Ok((held_sources, writable))
+}
+
+fn prepare_writable_roots(
+    sources: &[Root],
+    destination: &Path,
+    work: &Path,
+    logs: &Path,
+) -> io::Result<[Root; 3]> {
     let open = |p| Root::open(p, true).map_err(|e| invalid_input(e.local_detail()));
     let writable = [open(destination)?, open(work)?, open(logs)?];
-    let held_sources = inventory::checked_sources(sources, &writable)
-        .map_err(|e| invalid_input(e.local_detail()))?;
+    inventory::check_disjoint(sources, &writable).map_err(|e| invalid_input(e.local_detail()))?;
     let [output, work, _] = &writable;
     let absolute = &output.spelling;
-    if sources.iter().filter_map(|s| s.file_name()).any(|source| {
-        absolute
-            .file_name()
-            .is_some_and(|name| source.eq_ignore_ascii_case(name))
-    }) {
+    if sources
+        .iter()
+        .filter_map(|s| s.spelling.file_name())
+        .any(|source| {
+            absolute
+                .file_name()
+                .is_some_and(|name| source.eq_ignore_ascii_case(name))
+        })
+    {
         return Err(invalid_input(
             "choose an output package name different from the source packages",
         ));
@@ -412,14 +432,14 @@ fn prepare_roots(
     parent.missing.pop();
     #[cfg(target_os = "linux")]
     for root in [&parent, &work, &logs] {
-        platform::check_writable_ancestry(root).map_err(|e| {
+        platform::check_writable_ancestry(&root.existing, &root.dir).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("check writable path {}: {e}", root.spelling.display()),
             )
         })?;
     }
-    Ok((held_sources, [parent, work, logs]))
+    Ok([parent, work, logs])
 }
 
 /// SHA-256 of the compact, deterministically ordered plan JSON used by preview.
@@ -593,7 +613,7 @@ fn build(
     }
     check(BuildPhase::Staging)?;
     recheck_roots().map_err(local)?;
-    let _backup_guard = replacement::guard_overlay(sources, &writable, true)?;
+    let _backup_guard = replacement::guard_overlay(&held_sources, &writable, true)?;
     let work = materialize(&work_root)?;
     let parent = materialize(&parent_root)?;
     recheck_roots().map_err(local)?;
