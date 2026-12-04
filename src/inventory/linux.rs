@@ -145,6 +145,10 @@ impl Mounts {
         Ok(stat.stx_mnt_id)
     }
 
+    pub(crate) fn shares_parent_mount(&self, path: &Path) -> Result<bool> {
+        Ok(self.0[&self.visible_id(path)?].point != path)
+    }
+
     /// Project paths below bind mounts into the underlying filesystem's namespace.
     /// Include nested mounts: a source can contain an alias of a writable root too.
     pub(super) fn backing_paths(&self, held: &Root) -> Result<Vec<(&str, PathBuf)>> {
@@ -406,7 +410,7 @@ mod tests {
                 cap: 2048,
             };
             let aircraft = library.source.join("aircraft");
-            let alias_view = library.source.join("second-view");
+            let alias_view = library.source.join("0-first-view");
             mount_bind(&aircraft, &alias_view).unwrap();
             let found = collection::discover(&library.source, || false).unwrap();
             let guard = found.guard(&library).unwrap();
@@ -424,7 +428,7 @@ mod tests {
                 found
                     .skipped
                     .iter()
-                    .any(|s| s.contains("second-view") && s.contains("duplicate"))
+                    .any(|s| s.contains("0-first-view") && s.contains("duplicate"))
             );
 
             // A linked bind view outside the library can expose a different subtree.
@@ -457,7 +461,7 @@ mod tests {
         fixture.package("library/aircraft", &[]);
         fixture.package("library/other", &[]);
         fixture.package("external-data", &[]);
-        fs::create_dir(fixture.0.join("library/second-view")).unwrap();
+        fs::create_dir(fixture.0.join("library/0-first-view")).unwrap();
         run_in_bind_namespace(
             &fixture,
             "collection_skips_bind_duplicates_and_protects_both_views",

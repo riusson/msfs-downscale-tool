@@ -33,17 +33,31 @@ pub(super) fn retention_path(root: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn retention(root: &Root) -> io::Result<Dir> {
+pub(super) fn retention_parent(root: &Root) -> io::Result<Dir> {
     use rustix::fs::{Mode, OFlags, openat};
     root.check_location().map_err(local)?;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let parent = Dir::from_std_file(openat(&root.dir, "..", flags, Mode::empty())?.into());
+    if platform::volume_id(&parent)? != platform::volume_id(&root.dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            format!(
+                "{}: installed replacement requires the package and its retention directory to share a mount; select the backing package folder",
+                root.spelling.display()
+            ),
+        ));
+    }
+    Ok(parent)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn retention(root: &Root) -> io::Result<Dir> {
+    let parent = retention_parent(root)?;
     let path = retention_path(&root.existing);
     let parent_path = path
         .parent()
         .ok_or_else(|| invalid("missing retention parent"))?;
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let parent = Dir::from_std_file(openat(&root.dir, "..", flags, Mode::empty())?.into());
     platform::check_writable_ancestry(parent_path, &parent)?;
-    check_publish_volume(&parent, &root.dir)?;
     let dir = platform::create_or_open_child(&parent, ".msfs-downscale-retained".as_ref())?;
     let stat = rustix::fs::fstat(&dir)?;
     if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {

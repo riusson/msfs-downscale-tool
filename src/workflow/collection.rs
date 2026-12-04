@@ -76,6 +76,11 @@ enum Reserved {
     Originals,
 }
 
+fn private_workspace(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case(".msfs-downscale-staging")
+        || name.eq_ignore_ascii_case(".msfs-downscale-retained")
+}
+
 // A Community link can point directly inside a backup, bypassing its top directory.
 fn reserved_ancestor(
     resolved: &Path,
@@ -94,11 +99,7 @@ fn reserved_ancestor(
     let mut originals = BTreeSet::new();
     for path in &paths {
         for parent in path.ancestors() {
-            let private = include_workspaces
-                && parent.file_name().is_some_and(|s| {
-                    s.eq_ignore_ascii_case(".msfs-downscale-staging")
-                        || s.eq_ignore_ascii_case(".msfs-downscale-retained")
-                });
+            let private = include_workspaces && parent.file_name().is_some_and(private_workspace);
             if has_marker(parent, "BACKUP-COMPLETE")? {
                 return Ok(Some((parent.to_owned(), Reserved::Completed)));
             }
@@ -134,6 +135,22 @@ fn reserved_ancestor(
         ));
     }
     Ok(None)
+}
+
+pub(crate) fn check_output_destination(existing: &Path, missing: &Path) -> io::Result<()> {
+    if let Some((reserved, _)) = reserved_ancestor(existing, true)? {
+        return Err(io::Error::other(format!(
+            "destination inside retained backup or private workspace {}",
+            reserved.display()
+        )));
+    }
+    if missing.iter().any(private_workspace) {
+        return Err(io::Error::other(format!(
+            "destination inside private workspace {}",
+            existing.join(missing).display()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn reject_backup_writes(writable: &[Root]) -> io::Result<()> {
@@ -251,12 +268,22 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
             found.skipped.push(format!("{}: {error}", path.display()));
         }
     }
-    // Claim families before individual members, regardless of enumeration order.
-    candidates.sort_by(|(a, ar, named_a), (b, br, named_b)| {
-        br.len()
-            .cmp(&ar.len())
-            .then_with(|| named_b.cmp(named_a))
-            .then_with(|| a.cmp(b))
+    #[cfg(target_os = "linux")]
+    let mounts = inventory::linux::Mounts::read().map_err(local)?;
+    // Claim families first, then prefer views that can retain displaced files beside each package.
+    candidates.sort_by_cached_key(|(source, roots, named)| {
+        #[cfg(target_os = "linux")]
+        let same_mount = roots
+            .iter()
+            .all(|root| mounts.shares_parent_mount(root).unwrap_or(false));
+        #[cfg(not(target_os = "linux"))]
+        let same_mount = true;
+        (
+            std::cmp::Reverse(roots.len()),
+            !same_mount,
+            !named,
+            source.clone(),
+        )
     });
     // Applying the nested-path check to every spelling also claims bind aliases.
     let mut views = BTreeMap::<DirectoryId, BTreeSet<PathBuf>>::new();
@@ -403,12 +430,7 @@ impl Collection {
         let writable = inventory::writable_roots(&writes).map_err(local)?;
         inventory::check_writes(std::slice::from_ref(&library_root), &writable).map_err(local)?;
         for root in &writable {
-            if let Some((reserved, _)) = reserved_ancestor(&root.existing, true)? {
-                return Err(io::Error::other(format!(
-                    "destination inside backup or private workspace {}",
-                    reserved.display()
-                )));
-            }
+            check_output_destination(&root.existing, &root.missing)?;
         }
         let protected = self.protected_sources(&writable)?;
         Ok(Guard {

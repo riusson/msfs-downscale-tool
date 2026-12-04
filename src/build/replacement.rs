@@ -151,7 +151,10 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
             continue;
         }
         #[cfg(target_os = "linux")]
-        platform::check_writable_ancestry(&root.existing, &root.dir)?;
+        {
+            swap::retention_parent(root)?;
+            platform::check_writable_ancestry(&root.existing, &root.dir)?;
+        }
         preview.packages.push(id.to_owned());
         check_target("layout.json")?;
         preview.rows.push(format!("Update {id}/layout.json"));

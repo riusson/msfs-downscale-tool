@@ -302,6 +302,13 @@ impl Preparation {
             let Some((state, state_path)) = recovery_state else {
                 return Ok(());
             };
+            let check_destination = || {
+                crate::workflow::collection::check_output_destination(
+                    &parent.existing,
+                    Path::new(name),
+                )
+            };
+            check_destination()?;
             let writable =
                 prepare_writable_roots(roots, &dest.path, &self.parent, state_path, protected)?;
             let writes = [
@@ -319,7 +326,8 @@ impl Preparation {
                 platform::check_directory(&work.dir, stage)?;
                 platform::check_directory(state, records)?;
                 self.check_rename_source(&work.dir, &child)?;
-                crate::workflow::collection::reject_backup_writes(&writable)
+                crate::workflow::collection::reject_backup_writes(&writable[1..])?;
+                check_destination()
             })?;
             sync_dir(&child)?;
         }

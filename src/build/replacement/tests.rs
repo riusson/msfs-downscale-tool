@@ -27,22 +27,41 @@ fn recorded_workspace(state: &Path) -> PathBuf {
     Path::new(prep["parent"].as_str().unwrap()).join(prep["child"].as_str().unwrap())
 }
 
+fn interrupt_before_backup_rename(s: &Selection, state_path: &Path) -> PathBuf {
+    let id = preview(s, || false).unwrap().id;
+    let intent = state_path.join(format!("{id}.publishing"));
+    apply_with_state(
+        s,
+        &id,
+        || intent.exists(),
+        |_| {},
+        state_path,
+        platform::available,
+    )
+    .unwrap_err();
+    intent
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn retention_parent_requires_the_package_and_parent_to_share_a_mount() {
+    let f = Fixture::new();
+    let package = Root::open(&selection(&f).source, false).unwrap();
+    assert!(swap::retention_parent(&package).is_ok());
+    // procfs is an existing mount boundary; the preflight only reads its metadata.
+    let mount = Root::open(Path::new("/proc"), false).unwrap();
+    assert_eq!(
+        swap::retention_parent(&mount).unwrap_err().kind(),
+        io::ErrorKind::CrossesDevices
+    );
+}
+
 #[test]
 fn collection_recovery_keeps_alias_views_out_of_the_recovered_package_set() {
     let f = Fixture::new();
     let s = selection(&f);
     let state_path = f.0.join("state");
-    let id = preview(&s, || false).unwrap().id;
-    let intent = state_path.join(format!("{id}.publishing"));
-    apply_with_state(
-        &s,
-        &id,
-        || intent.exists(),
-        |_| {},
-        &state_path,
-        platform::available,
-    )
-    .unwrap_err();
+    let intent = interrupt_before_backup_rename(&s, &state_path);
     let workspace = recorded_workspace(&intent);
     let collection = crate::workflow::collection::discover(&s.source, || false).unwrap();
     let mut guard = collection.guard(&s).unwrap();
@@ -68,6 +87,51 @@ fn collection_recovery_keeps_alias_views_out_of_the_recovered_package_set() {
     assert!(recover(&guard).unwrap());
     assert!(s.output.join("BACKUP-COMPLETE").is_file());
     assert!(!workspace.exists() && !intent.exists());
+}
+
+#[test]
+fn recovery_never_publishes_a_backup_into_a_sibling_retention_directory() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state_path = f.0.join("state");
+    let intent = interrupt_before_backup_rename(&s, &state_path);
+    let original_record = fs::read(&intent).unwrap();
+    let workspace = recorded_workspace(&intent);
+    let original = fs::read(s.source.join("panel.ktx2")).unwrap();
+    let sibling = f.package("external/sibling", &[]);
+    let private = sibling.with_file_name(".msfs-downscale-retained");
+    fs::create_dir(&private).unwrap();
+    let private = Root::open(&private, true).unwrap();
+    let destination = private.existing.join("backup");
+    let mut record: serde_json::Value = serde_json::from_slice(&original_record).unwrap();
+    record["destination"]["path"] = serde_json::json!(destination);
+    record["destination"]["parent_id"] = identity(&private.dir).unwrap().into();
+    let redirected = serde_json::to_vec(&record).unwrap();
+    fs::write(&intent, &redirected).unwrap();
+
+    let collection = crate::workflow::collection::discover(&s.source, || false).unwrap();
+    let mut guard = collection.guard(&s).unwrap();
+    guard.protected.push(Root::open(&sibling, false).unwrap());
+    let roots = inventory::source_roots(&s.sources().unwrap()).unwrap();
+    let state = Root::open(&state_path, true).unwrap();
+    let recover = || staging::recover(&state.dir, &state_path, &roots, &|| Ok(()), Some(&guard));
+    let error = recover().unwrap_err();
+    assert!(error.to_string().contains("private workspace"), "{error}");
+    assert!(fs::read_dir(&private.existing).unwrap().next().is_none());
+    assert_eq!(fs::read(&intent).unwrap(), redirected);
+    assert_eq!(
+        fs::read(workspace.join("package/originals/aircraft/panel.ktx2")).unwrap(),
+        original
+    );
+
+    fs::write(&intent, original_record).unwrap();
+    assert!(recover().unwrap());
+    assert!(!workspace.exists() && !intent.exists());
+    assert_eq!(
+        fs::read(s.output.join("originals/aircraft/panel.ktx2")).unwrap(),
+        original
+    );
+    assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), original);
 }
 
 #[test]
