@@ -279,6 +279,9 @@ fn replacement_writable_roots(
     if writable[2].missing.as_os_str().is_empty() {
         protect_backups(&writable[2].dir, &replacement_paths(roots, selection))?;
     }
+    if protected.is_none() {
+        crate::workflow::collection::reject_backup_writes(&writable)?;
+    }
     Ok(writable)
 }
 
@@ -385,7 +388,11 @@ pub(super) fn guard_overlay(
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state.existing, &state.dir)?;
     if building {
-        let dir = materialize(state)?;
+        let dir = if collection.is_some() {
+            materialize_unmarked(state)?
+        } else {
+            materialize(state)?
+        };
         let guard = lock(&dir, true)?;
         protect_backups(&dir, writes)?;
         Ok(Some(guard))
@@ -438,6 +445,15 @@ fn check_unmarked_directory(dir: &Dir, path: &Path) -> io::Result<()> {
     crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&current))
 }
 
+fn materialize_unmarked(root: &Root) -> io::Result<Dir> {
+    // Part of the formerly missing path may now exist inside a retained backup.
+    let current = Root::open(&root.spelling, true).map_err(local)?;
+    crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&current))?;
+    let dir = materialize(root)?;
+    check_unmarked_directory(&dir, &root.spelling)?;
+    Ok(dir)
+}
+
 pub fn apply(
     selection: &Selection,
     reviewed: &str,
@@ -464,9 +480,7 @@ fn apply_with_state(
 ) -> io::Result<()> {
     let check = checked(&cancelled);
     let (roots, writable) = paths(selection, state_path)?;
-    crate::workflow::collection::reject_backup_writes(&writable[2..])?;
-    let state = materialize(&writable[2])?;
-    check_unmarked_directory(&state, state_path)?;
+    let state = materialize_unmarked(&writable[2])?;
     let _lock = lock(&state, false)?;
     let prepared = prepare(
         (selection, reviewed),
@@ -608,7 +622,7 @@ pub fn apply_collection(
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state_root.existing, &state_root.dir)?;
     check()?;
-    let state = materialize(&state_root)?;
+    let state = materialize_unmarked(&state_root)?;
     let _lock = lock(&state, false)?;
     let mut pending = std::collections::VecDeque::new();
     let mut reports = vec![None; jobs.len()];
@@ -773,9 +787,9 @@ fn prepare(
         return Err(invalid(blocker));
     }
     let parent_root = parent;
-    let parent = materialize(&parent_root)?;
+    let parent = materialize_unmarked(&parent_root)?;
     let work_root = work;
-    let work = materialize(&work_root)?;
+    let work = materialize_unmarked(&work_root)?;
     Space {
         path: &backup_path,
         required: preview.backup_bytes.saturating_add(preview.staging_bytes),
@@ -788,32 +802,29 @@ fn prepare(
         (state, state_path),
         &prep_name,
         &roots,
-        &work,
-        work_root.existing.join(&work_root.missing),
+        (&work, work_root.existing.join(&work_root.missing)),
         (
             &backup_path,
             &parent,
             staging::expected_digest(&transaction)?,
         ),
-        |pending, check_child| {
+        &preview.packages,
+        |pending, copies, check_child| {
             let backup = pending.open_dir("package")?;
-            backup.create_dir("originals")?;
             let originals = backup.open_dir("originals")?;
             for root in &roots {
                 let id = source_id(root).map_err(local)?;
                 if let Some(pkg) = transaction.packages.get(id) {
-                    originals.create_dir(id)?;
+                    let copy = copies
+                        .get(id)
+                        .ok_or_else(|| invalid("missing staged copy"))?;
                     context(
-                        ensure_tree(
-                            &root.dir,
-                            &pkg.originals,
-                            Some(&originals.open_dir(id)?),
-                            &check,
-                        ),
+                        ensure_tree(&root.dir, &pkg.originals, Some(copy), &check),
                         id,
                     )?;
                 }
             }
+            drop(copies);
             progress("Verifying all full-folder backups…");
             for (id, pkg) in &transaction.packages {
                 context(
@@ -1413,7 +1424,7 @@ fn with_recovery_state<T>(
     }
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state.existing, &state.dir)?;
-    crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&state))?;
+    check_unmarked_directory(&state.dir, state_path)?;
     let _lock = lock(&state.dir, false)?;
     let active = active(&state.dir, &roots)?;
     if let Some((_, record)) = &active {

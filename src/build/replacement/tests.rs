@@ -28,6 +28,23 @@ fn recorded_workspace(state: &Path) -> PathBuf {
 }
 
 #[test]
+fn newly_protected_backup_parent_is_untouched_by_single_package_apply() {
+    let f = Fixture::new();
+    let mut s = selection(&f);
+    let state = f.0.join("state");
+    let parent = f.0.join("retained");
+    fs::create_dir(&parent).unwrap();
+    s.output = parent.join("second-backup");
+    let id = preview(&s, || false).unwrap().id;
+    fs::write(parent.join("BACKUP-COMPLETE"), BACKUP_COMPLETE).unwrap();
+    let error =
+        apply_with_state(&s, &id, || false, |_| {}, &state, platform::available).unwrap_err();
+    assert!(error.to_string().contains("retained backup"), "{error}");
+    assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    assert!(!state.exists());
+}
+
+#[test]
 fn publication_checks_live_paths_at_each_phase_and_again_on_recovery() {
     for boundary in ["before-intent", "work", "child", "state", "after-rename"] {
         let f = Fixture::new();
@@ -1714,5 +1731,86 @@ fn restore_reconciles_intent_before_exchange_and_before_cleanup() {
         restore_with_state(&s.source, || false, &state).unwrap();
         assert_eq!(fs::read(target).unwrap(), original);
         assert!(pending_swap(&state).is_none());
+    }
+}
+
+#[test]
+fn preparation_cleanup_requires_the_recorded_copy_at_its_original_name() {
+    for case in ["extra", "substituted", "moved", "legacy"] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let id = preview(&s, || false).unwrap().id;
+        let record = state.join(format!("{id}.preparing"));
+        let cancelled = Cell::new(false);
+        let error = apply_with_state(
+            &s,
+            &id,
+            || cancelled.get(),
+            |phase| {
+                if phase.starts_with("Verifying all full-folder backups") {
+                    let workspace = recorded_workspace(&record);
+                    fs::write(workspace.join("textures/BACKUP-COMPLETE"), b"hold").unwrap();
+                    cancelled.set(true);
+                }
+            },
+            &state,
+            platform::available,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("retained backup"), "{error}");
+        let workspace = recorded_workspace(&record);
+        fs::remove_file(workspace.join("textures/BACKUP-COMPLETE")).unwrap();
+        let copy = workspace.join("package/originals/aircraft");
+        let saved = f.0.join("saved");
+        let suspect = match case {
+            "extra" => copy.with_file_name("different-aircraft"),
+            "substituted" => {
+                fs::rename(&copy, &saved).unwrap();
+                copy.clone()
+            }
+            "moved" => {
+                let moved = workspace.join("textures/renamed");
+                fs::rename(&copy, &moved).unwrap();
+                moved
+            }
+            "legacy" => {
+                let mut legacy: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+                legacy.as_object_mut().unwrap().remove("originals");
+                fs::write(&record, legacy.to_string()).unwrap();
+                copy.clone()
+            }
+            _ => unreachable!(),
+        };
+        if matches!(case, "extra" | "substituted") {
+            fs::create_dir(&suspect).unwrap();
+        }
+        fs::write(suspect.join("note"), b"preserve").unwrap();
+        fs::write(workspace.join("textures/sibling"), b"untouched").unwrap();
+        let recorded = fs::read(&record).unwrap();
+        for _ in 0..2 {
+            assert!(
+                restore_with_state(&s.source, || false, &state).is_err(),
+                "{case}"
+            );
+            assert_eq!(fs::read(suspect.join("note")).unwrap(), b"preserve");
+            assert_eq!(
+                fs::read(workspace.join("textures/sibling")).unwrap(),
+                b"untouched"
+            );
+            assert_eq!(fs::read(&record).unwrap(), recorded);
+        }
+        let retained = f.0.join("retained");
+        fs::rename(&suspect, &retained).unwrap();
+        if case == "substituted" {
+            fs::rename(&saved, &copy).unwrap();
+        }
+        assert!(matches!(
+            restore_with_state(&s.source, || false, &state).unwrap(),
+            RestoreOutcome::CleanedPreparation
+        ));
+        assert_eq!(fs::read(retained.join("note")).unwrap(), b"preserve");
+        assert!(!workspace.exists() && !record.exists() && !s.output.exists());
     }
 }

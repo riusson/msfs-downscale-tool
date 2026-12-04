@@ -3,6 +3,10 @@
 use super::*;
 use files::file_identity;
 
+#[cfg(all(test, windows))]
+#[path = "windows_swap_test.rs"]
+mod windows_swap_test;
+
 const NEW: &str = "replacement";
 #[cfg(windows)]
 const OLD: &str = "displaced";
@@ -207,6 +211,7 @@ impl Journal<'_> {
         after: &Content,
         check: &Check<'_>,
     ) -> io::Result<()> {
+        self.check_state()?;
         inventory::validate_virtual_path(&pending.installed_path).map_err(local)?;
         inventory::validate_virtual_path(&pending.scratch).map_err(local)?;
         if pending.scratch.contains('/') {
@@ -303,6 +308,7 @@ impl Journal<'_> {
                 files::single_link(&regular(&scratch, saved)?)?;
                 #[cfg(windows)]
                 {
+                    self.check_state()?;
                     platform::rename_new(&scratch, saved.as_ref(), &parent, name.as_ref())?;
                     verified.retain(|n| n != saved);
                 }
@@ -314,6 +320,7 @@ impl Journal<'_> {
             }
             sync_dir(&parent)?;
             check()?;
+            self.check_state()?;
             if let Some(saved) = displaced.as_ref().filter(|n| verified.contains(n)) {
                 let count = files::link_count(&regular(&scratch, saved)?)?;
                 // Older Linux recovery code itself made one named retention link.
@@ -341,6 +348,7 @@ impl Journal<'_> {
                 let keep = retention(root)?;
                 if !pending.external {
                     let name = &pending.scratch;
+                    self.check_state()?;
                     match workspace.hard_link(Path::new(name).join(NEW), &keep, name) {
                         Ok(()) => (),
                         Err(e)
@@ -349,12 +357,14 @@ impl Journal<'_> {
                         Err(e) => return Err(e),
                     }
                 }
+                self.check_state()?;
                 write_record(&keep, &format!("{}.json", pending.scratch), pending)?;
                 if pending.external {
                     return Ok(true);
                 }
             }
             for name in verified {
+                self.check_state()?;
                 scratch.remove_file(name)?;
             }
             sync_dir(&scratch)?;
@@ -370,6 +380,7 @@ impl Journal<'_> {
         )?;
         drop(scratch);
         if !retained {
+            self.check_state()?;
             workspace.remove_dir(&pending.scratch)?;
             sync_dir(workspace)?;
         }

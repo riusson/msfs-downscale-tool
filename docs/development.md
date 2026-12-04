@@ -56,6 +56,8 @@ After an interruption during preparation, select **Restore originals**. Recovery
 
 If a backup cannot be verified before activation (including a legacy preparation without a digest), choose **Review previous replacement or preparation**. Check the verification failure, package, staging path and backup destination, then confirm archival. This archives only the preparation record. It does not approve the backup or remove any files. Preview again with a fresh backup destination.
 
+If cleanup reports an unverified staged copy, keep that copy. Older interrupted preparations may not record which package directories they created. Move the reported copy out of the staging workspace to a separate safe location, then retry **Restore originals**. Leave the installed package and published backup in place.
+
 Apply checks the full backup before activation and before reporting success, and checks each backed-up original again before replacing its installed file. If verification fails before activation, leave the rejected backup in place and preview again with a fresh backup destination.
 
 Keep the published backup at its recorded location. If staging moves after an installed write, **Restore originals** can still restore from the verified backup. A separate cleanup warning identifies the workspace; return it to its original location and use **Restore originals** again to retry cleanup. Replacement refuses to swap files with multiple hard links because exchanging one name would separate it from its aliases.

@@ -15,6 +15,7 @@ fn all_originals_and_complete_backups_must_match_before_installing() {
     const CASE: &str = "MSFS_TEST_COLLECTION_BACKUP_CHANGE";
     let Ok(case) = std::env::var(CASE) else {
         for case in [
+            "before-state",
             "later-source",
             "first-marker",
             "later-marker",
@@ -22,14 +23,16 @@ fn all_originals_and_complete_backups_must_match_before_installing() {
             "protected-state",
             "protected-parent",
         ] {
+            let state_home = fixture.0.join(case);
+            fs::create_dir(&state_home).unwrap();
             let result = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "all_originals_and_complete_backups_must_match_before_installing",
                 ])
                 .env(CASE, case)
-                .env("XDG_STATE_HOME", &fixture.0)
-                .env("LOCALAPPDATA", &fixture.0)
+                .env("XDG_STATE_HOME", &state_home)
+                .env("LOCALAPPDATA", &state_home)
                 .output()
                 .unwrap();
             assert!(
@@ -64,6 +67,26 @@ fn all_originals_and_complete_backups_must_match_before_installing() {
         .unwrap()
         .with_file_name("replacements");
     let publishing = state.join(format!("{}.publishing", jobs[0].1));
+    if case == "before-state" {
+        let parent = state.parent().unwrap();
+        let checkpoints = Cell::new(0);
+        let result = replacement::apply_collection(
+            &guard,
+            &jobs,
+            || {
+                checkpoints.set(checkpoints.get() + 1);
+                if checkpoints.get() == 2 {
+                    fs::create_dir_all(parent).unwrap();
+                    fs::write(parent.join("BACKUP-COMPLETE"), b"keep").unwrap();
+                }
+                false
+            },
+            |_, _| {},
+        );
+        assert!(matches!(result, Err(e) if e.to_string().contains("retained backup")));
+        assert!(!state.exists());
+        return;
+    }
     let parent_marker = library.output.join("BACKUP-COMPLETE");
     let reports = replacement::apply_collection(
         &guard,

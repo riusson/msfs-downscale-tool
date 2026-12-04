@@ -11,7 +11,15 @@ struct Preparation {
     backup_id: String,
     textures_id: String,
     #[serde(default)]
+    originals: Option<StagedOriginals>,
+    #[serde(default)]
     destination: Option<Destination>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StagedOriginals {
+    id: String,
+    packages: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,10 +95,10 @@ pub(super) fn prepare<T>(
     (state, state_path): (&Dir, &Path),
     name: &str,
     roots: &[Root],
-    work: &Dir,
-    parent: PathBuf,
+    (work, parent): (&Dir, PathBuf),
     (backup_path, backup_parent, tree_sha256): (&Path, &Dir, String),
-    operation: impl FnOnce(&Dir, &Check<'_>) -> io::Result<T>,
+    package_names: &[String],
+    operation: impl FnOnce(&Dir, BTreeMap<String, Dir>, &Check<'_>) -> io::Result<T>,
 ) -> io::Result<(T, Cleanup)> {
     check_unmarked_directory(state, state_path)?;
     check_unmarked_directory(work, &parent)?;
@@ -100,20 +108,39 @@ pub(super) fn prepare<T>(
     #[cfg(not(unix))]
     temp.create_dir("package")?;
     temp.create_dir("textures")?;
+    let backup = directory(&temp, "package")?;
+    backup.create_dir("originals")?;
+    let originals = directory(&backup, "originals")?;
+    let mut copies = BTreeMap::new();
+    let mut packages = BTreeMap::new();
+    for name in package_names {
+        originals.create_dir(name)?;
+        let copy = directory(&originals, name)?;
+        packages.insert(name.clone(), identity(&copy)?);
+        copies.insert(name.clone(), copy);
+    }
+    sync_dir(&originals)?;
+    sync_dir(&backup)?;
     let record = Preparation {
         sources: roots.iter().map(|r| r.existing.clone()).collect(),
         parent,
         parent_id: identity(work)?,
         child: swap::scratch_name(&temp)?,
         child_id: identity(&temp)?,
-        backup_id: identity(&temp.open_dir("package")?)?,
+        backup_id: identity(&backup)?,
         textures_id: identity(&temp.open_dir("textures")?)?,
+        originals: Some(StagedOriginals {
+            id: identity(&originals)?,
+            packages,
+        }),
         destination: Some(Destination {
             path: backup_path.to_owned(),
             parent_id: identity(backup_parent)?,
             tree_sha256: Some(tree_sha256),
         }),
     };
+    drop(originals);
+    drop(backup);
     sync_dir(&temp)?;
     sync_dir(work)?;
     check_unmarked_directory(state, state_path)?;
@@ -124,7 +151,7 @@ pub(super) fn prepare<T>(
     drop(temp.into_dir()?);
     let result = record
         .open_child(work)
-        .and_then(|dir| operation(&dir, &|| record.check_rename_source(work, &dir)));
+        .and_then(|dir| operation(&dir, copies, &|| record.check_rename_source(work, &dir)));
     if dir_entry_exists(state, &Path::new(name).with_extension("publishing"))? {
         let error = result
             .err()
@@ -344,7 +371,7 @@ impl Preparation {
                         if identity(&contents)? != *expected {
                             return Err(invalid(format!("staging directory replaced: {child}")));
                         }
-                        walk_cleanup_tree(&contents, &self.backup_id, owned_backup, remove)?;
+                        walk_cleanup_tree(&contents, self, owned_backup, remove)?;
                         if remove {
                             drop(contents);
                             dir.remove_dir(child)?;
@@ -481,17 +508,73 @@ fn check_cleanup_marker(dir: &Dir, owned_backup: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum CleanupDir {
+    Backup,
+    StagedOriginals,
+    OtherOriginals,
+    Other,
+}
+
+impl Preparation {
+    fn cleanup_child(&self, parent: CleanupDir, name: &str, child: &Dir) -> io::Result<CleanupDir> {
+        let id = identity(child)?;
+        let originals = self.originals.as_ref();
+        match parent {
+            CleanupDir::Backup if name == "originals" => {
+                if originals.is_some_and(|o| o.id != id) {
+                    return Err(invalid("staged originals directory replaced"));
+                }
+                return Ok(CleanupDir::StagedOriginals);
+            }
+            CleanupDir::Backup => return Err(invalid(format!("unexpected backup entry: {name}"))),
+            CleanupDir::StagedOriginals => {
+                if originals.and_then(|o| o.packages.get(name)) != Some(&id) {
+                    return Err(invalid(format!(
+                        "unverified staged copy originals/{name}; move it out of staging and retry Restore originals"
+                    )));
+                }
+            }
+            _ if id == self.backup_id
+                || originals
+                    .is_some_and(|o| o.id == id || o.packages.values().any(|p| p == &id)) =>
+            {
+                return Err(invalid("backup moved inside staging; leaving it untouched"));
+            }
+            CleanupDir::OtherOriginals
+                if dir_entry_exists(child, Path::new("manifest.json"))?
+                    || dir_entry_exists(child, Path::new("layout.json"))? =>
+            {
+                return Err(invalid(
+                    "staging contains a possible retained backup in originals; leaving it untouched",
+                ));
+            }
+            _ => {}
+        }
+        Ok(if name.eq_ignore_ascii_case("originals") {
+            CleanupDir::OtherOriginals
+        } else {
+            CleanupDir::Other
+        })
+    }
+}
+
 fn walk_cleanup_tree(
     dir: &Dir,
-    backup_id: &str,
+    record: &Preparation,
     owned_backup: bool,
     remove: bool,
 ) -> io::Result<()> {
     // Reopen directories relative to held parents without crossing mounts or reparse points.
     // Use an explicit stack: a package can supply deeply nested virtual paths.
     check_cleanup_marker(dir, owned_backup)?;
-    let mut stack = vec![(dir.try_clone()?, dir.entries()?, String::new(), false)];
-    while let Some((parent, entries, parent_name, unowned_originals)) = stack.last_mut() {
+    let root_kind = if owned_backup {
+        CleanupDir::Backup
+    } else {
+        CleanupDir::Other
+    };
+    let mut stack = vec![(dir.try_clone()?, dir.entries()?, String::new(), root_kind)];
+    while let Some((parent, entries, _, parent_kind)) = stack.last_mut() {
         if let Some(entry) = entries.next() {
             let entry = entry?;
             let name = entry
@@ -501,26 +584,16 @@ fn walk_cleanup_tree(
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 let child = directory(parent, &name)?;
-                if identity(&child)? == backup_id {
-                    return Err(invalid(
-                        "verified backup moved inside staging; leaving it untouched",
-                    ));
-                }
+                let kind = record.cleanup_child(*parent_kind, &name, &child)?;
                 check_cleanup_marker(&child, false)?;
-                if *unowned_originals
-                    && (dir_entry_exists(&child, Path::new("manifest.json"))?
-                        || dir_entry_exists(&child, Path::new("layout.json"))?)
-                {
-                    return Err(invalid(
-                        "staging contains a possible retained backup in originals; leaving it untouched",
-                    ));
-                }
-                // Only this preparation's own package/originals may contain partial copies.
-                let unowned_originals = name.eq_ignore_ascii_case("originals")
-                    && !(owned_backup && parent_name.is_empty());
                 let entries = child.entries()?;
-                stack.push((child, entries, name, unowned_originals));
+                stack.push((child, entries, name, kind));
             } else if kind.is_file() {
+                if matches!(parent_kind, CleanupDir::StagedOriginals)
+                    || (matches!(parent_kind, CleanupDir::Backup) && name != "BACKUP-COMPLETE")
+                {
+                    return Err(invalid(format!("unexpected file in staged backup: {name}")));
+                }
                 drop(regular(parent, &name)?);
                 if remove {
                     parent.remove_file(name)?;
