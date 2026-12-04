@@ -1,5 +1,6 @@
 #Requires -Version 7.0
-# Synthetic lifecycle checks: no SMB service, UAC, drive mapping or Cargo.
+param([switch]$NativeShares)
+
 . (Join-Path $PSScriptRoot 'windows-smb.ps1')
 
 function Test-FixtureCleanup($setupFailure, $cleanupFailure) {
@@ -45,3 +46,41 @@ Test-FixtureCleanup 'Second share creation failed' $null
 Test-FixtureCleanup 'Share setup rollback failed' 'Parent share still exists'
 Test-FixtureCleanup $null 'Cleanup elevation denied'
 Test-FixtureCleanup $null 'Only one share was removed'
+
+if ($NativeShares) {
+    # Hosted Windows runners are already elevated. Exercise the real share helper,
+    # but never map a drive or invoke Cargo from that token.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'The native share lifecycle check requires an elevated Windows runner.'
+    }
+    $output = pwsh -NoProfile -File (Join-Path $PSScriptRoot 'windows-smb.ps1')
+    if ($LASTEXITCODE -ne 77 -or -not ($output -match 'SKIP: run this script from a non-elevated shell')) {
+        throw "Expected an elevated shell to skip before setup; got $LASTEXITCODE`: $output"
+    }
+    function Test-MappedInventory($tag, $package) {
+        $script:nativeFixture = $package.Parent
+        foreach ($kind in 'fixture', 'package') {
+            $name = "$tag-$kind$"
+            $share = Get-SmbShare -Name $name -IncludeHidden
+            $expected = if ($kind -eq 'package') { $package } else { $package.Parent }
+            if (-not $share.Temporary -or $share.Path -ne $expected.FullName) {
+                throw "Incorrect temporary share: $name"
+            }
+            $access = @(Get-SmbShareAccess -Name $name)
+            if ($access.Count -ne 1 -or $access[0].AccountName -ne $identity.Name -or
+                $access[0].AccessControlType -ne 'Allow' -or $access[0].AccessRight -ne 'Read') {
+                throw "Expected read-only access for the invoking user: $name"
+            }
+        }
+    }
+    Invoke-SmbFixture ([Environment]::GetFolderPath('CommonApplicationData'))
+    $tag = $nativeFixture.Name
+    if ((Test-Path -LiteralPath $nativeFixture.FullName) -or
+        (Get-SmbShare -IncludeHidden | Where-Object { $_.Name -in "$tag-fixture$", "$tag-package$" })) {
+        throw "Native cleanup left a fixture directory or share for $tag."
+    }
+    Write-Host 'Elevated entry skipped; both temporary read-only shares and the fixture were checked and removed.'
+    exit 0
+}

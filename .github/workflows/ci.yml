@@ -29,6 +29,11 @@ jobs:
             /src/
             /tests/
 
+      - name: Check temporary SMB shares, cleanup and elevated-shell skip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/windows-smb-cleanup.ps1 -NativeShares
+
       - run: rustup component add --toolchain stable rustfmt clippy
       - run: cargo fetch --locked
         env:
