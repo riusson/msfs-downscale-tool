@@ -1065,7 +1065,9 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                     .unwrap_err()
                     .to_string();
                 assert!(
-                    error.contains("preserving") && error.contains(&s.output.display().to_string()),
+                    error.contains("preserving")
+                        && error
+                            .contains(&fs::canonicalize(&s.output).unwrap().display().to_string()),
                     "{error}"
                 );
                 assert_eq!(fs::read(s.output.join("sentinel")).unwrap(), b"keep");
