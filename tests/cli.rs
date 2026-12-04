@@ -11,7 +11,10 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn command(action: &str, source: &Path, output: &Path) -> Command {
-    let exe = std::env::var_os("MSFS_TEST_PACKAGED_CLI")
+    let exe = (action == "verify")
+        .then(|| std::env::var_os("MSFS_TEST_VERIFIER_CLI"))
+        .flatten()
+        .or_else(|| std::env::var_os("MSFS_TEST_PACKAGED_CLI"))
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_msfs-downscale").into());
     let mut cmd = Command::new(exe);
     let state = output.with_file_name("app-state");
@@ -666,12 +669,21 @@ fn resize_preview_needs_no_converter_and_missing_tool_cannot_publish() {
     let f = Fixture::new();
     let source = f.package(
         "unknown",
-        &[("panel.ktx2", &ktx2::texture(133, 4096, 8, 1, &[]))],
+        &[
+            ("panel.ktx2", &ktx2::texture(133, 4096, 8, 1, &[])),
+            ("tail.ktx2", &ktx2::texture(137, 4096, 8, 2, &[])),
+            ("chain.ktx2", &ktx2::texture(139, 3072, 8, 2, &[])),
+            ("chain.ktx2.json", br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
+            ("keep.ktx2", &ktx2::texture(139, 128, 8, 1, &[])),
+        ],
     );
     let output = f.0.join("bundle");
     let preview = stdout(command("preview", &source, &output).output().unwrap(), 0);
     assert!(preview.contains("resize to 2048x4"));
-    #[cfg(not(windows))]
+    assert!(preview.contains("retain mip 1 at 1536x4, generate 10 smaller mip(s)"));
+    #[cfg(target_os = "linux")]
+    assert!(preview.contains("Linux CPU encoder") && !preview.contains("Windows texconv"));
+    #[cfg(not(any(windows, target_os = "linux")))]
     assert!(preview.contains("requires Windows") && !preview.contains("--texconv"));
     #[cfg(all(windows, feature = "bundled-texconv"))]
     assert!(preview.contains("bundled texconv") && !preview.contains("--texconv"));
@@ -695,7 +707,10 @@ fn resize_preview_needs_no_converter_and_missing_tool_cannot_publish() {
     assert!(String::from_utf8_lossy(&overlap.stderr).contains("overlap"));
     stdout(overlap, 3);
     assert!(!output.exists() && !f.0.join("staging").exists() && !source.join("child").exists());
-    #[cfg(all(windows, feature = "bundled-texconv"))]
+    #[cfg(any(
+        all(windows, feature = "bundled-texconv"),
+        all(target_os = "linux", feature = "linux-encoder")
+    ))]
     {
         let built = stdout(
             command("build", &source, &output)
@@ -705,9 +720,13 @@ fn resize_preview_needs_no_converter_and_missing_tool_cannot_publish() {
             0,
         );
         assert!(built.contains("native converter: Passed"));
+        assert!(output.join("tail.ktx2").is_file() && !output.join("keep.ktx2").exists());
         let saved = stdout(command("verify", &source, &output).output().unwrap(), 0);
         assert!(saved.contains("Resized texture checksums match. Converter identity: unknown."));
         assert!(saved.contains("native converter: NotRun"));
+    }
+    #[cfg(all(windows, feature = "bundled-texconv"))]
+    {
         let installed = f.0.join("texconv.exe");
         fs::copy(
             concat!(

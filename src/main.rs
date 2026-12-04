@@ -132,7 +132,11 @@ fn show_preview(out: &mut impl Write, preview: &Preview) -> Result<(), Failure> 
                     retain_top,
                     source_level,
                 } => {
-                    let build_hint = if cfg!(not(windows)) {
+                    let build_hint = if cfg!(all(target_os = "linux", feature = "linux-encoder")) {
+                        "build uses the Linux CPU encoder"
+                    } else if cfg!(target_os = "linux") {
+                        "build the Linux CPU encoder with scripts/build-linux.sh"
+                    } else if cfg!(not(windows)) {
                         "building this resize requires Windows"
                     } else if cfg!(feature = "bundled-texconv") {
                         "build uses bundled texconv"
@@ -160,7 +164,7 @@ fn show_preview(out: &mut impl Write, preview: &Preview) -> Result<(), Failure> 
                     write!(out, "blocked {path}")?;
                 }
             }
-            write!(out, " — {}", row.reason)?;
+            write!(out, " — {}", row.display_reason())?;
             if let Some(size) = &row.payload_estimate {
                 write!(
                     out,

@@ -14,7 +14,7 @@ The plan is immutable, serializable and deterministic for a source fingerprint, 
 - `formats::dds`: bounded 2D BC DDS source reader, mip-tail writer and verifier; a separate canonical DX10 header is used for converter scratch files.
 - adapters/: discovery/version policy/material classification/package mapping per aircraft.
 - planning/: conservative/aggressive decisions, cap math and estimates.
-- converters/: backend protocol, fake backend, Windows DirectXTex implementation.
+- `converter`: canonical DX10 DDS scratch protocol, deterministic fake, Windows texconv and Linux DirectXTex CPU worker.
 - build/: staged transactions, sidecars, reports, layouts and manifests.
 - validation/: independent output/source verification.
 - `workflow`: shared package discovery, path preflight, preview, reviewed-plan build and completed-bundle verification. The CLI keeps its command-line presentation and exit codes.
@@ -35,7 +35,7 @@ If a downscale would leave one mip but the sidecar requires multiple levels, gen
 
 A capability query reports supported input/output BC formats and platform availability. Conversion accepts structured paths, desired dimensions, transfer/alpha semantics and mip policy. It reports progress/logs, supports timeout/cancellation and returns validated intermediate metadata. Preserve signed BC5 normal channels and linear PBR channels.
 
-Linux agents exercise a deterministic fake backend; production real conversion is Windows-only initially. DirectXTex texconv is a separate third-party dependency, not an aircraft asset. Pin/checksum-verify any supported acquisition process and review redistribution notices before bundling it.
+The [Linux CPU build](development.md#linux-cpu-encoder) embeds a worker built from locked DirectXTex sources. Windows uses a pinned texconv executable. Both receive the selected source mip as a DX10 DDS, produce the requested surface, and share cancellation, timeout, staging and output verification. Linux tests exercise both real conversion and deterministic fake failures.
 
 ## Aircraft adapters
 

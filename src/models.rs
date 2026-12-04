@@ -106,6 +106,17 @@ pub struct Decision {
     pub payload_estimate: Option<PayloadEstimate>,
 }
 
+impl Decision {
+    pub fn display_reason(&self) -> std::borrow::Cow<'_, str> {
+        // The serialized v3/v4 reason is part of existing packs' reviewed plan IDs.
+        const OLD: &str = "resize with pinned Windows texconv";
+        match self.reason.strip_prefix(OLD) {
+            Some(rest) => format!("resize with pinned CPU converter{rest}").into(),
+            None => (&self.reason).into(),
+        }
+    }
+}
+
 /// Compressed byte counts from validated input levels and planned BC block extents.
 /// These are neither file sizes nor estimates or measurements of resident VRAM.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

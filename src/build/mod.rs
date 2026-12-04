@@ -229,7 +229,7 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<(u64, u64)> 
             if row.action == TextureAction::Blocked {
                 return Err(invalid_input(format!(
                     "blocked: {id}/{path}: {}",
-                    row.reason
+                    row.display_reason()
                 )));
             }
             if !row.action.writes_texture() {
@@ -611,7 +611,7 @@ fn build(
                 windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS,
             )?;
             #[cfg(not(windows))]
-            let path = &writable[1]; // Only the test converter runs here, under work.
+            let path = &writable[1]; // Linux and fake converter scratch is under work.
             check_resize_space(
                 &output_space,
                 Space {
@@ -666,7 +666,10 @@ fn build(
         return Err(invalid("resized output changed during staging"));
     }
     report.converter = converter_id;
-    if report.converter.as_deref() == Some(crate::converter::PIN) {
+    if matches!(
+        report.converter.as_deref(),
+        Some(crate::converter::PIN | crate::converter::LINUX_ID)
+    ) {
         report.validation.native_converter = crate::models::ValidationStatus::Passed;
     }
     let save_records = || -> io::Result<_> {

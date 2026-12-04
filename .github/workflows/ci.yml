@@ -28,9 +28,14 @@ jobs:
             /LICENSE
             /src/
             /tests/
+            /linux-encoder/
 
       - run: rustup component add --toolchain stable rustfmt clippy
       - run: cargo fetch --locked
+        env:
+          CARGO_NET_OFFLINE: "false"
+      - if: runner.os == 'Linux'
+        run: cargo fetch --locked --manifest-path linux-encoder/Cargo.toml
         env:
           CARGO_NET_OFFLINE: "false"
       - run: cargo build --locked --features gui
@@ -39,6 +44,18 @@ jobs:
       - run: cargo test --locked --workspace --features gui
       - run: cargo run --locked -- --help
       - run: cargo run --locked -- --version
+
+      - name: Native Linux CPU conversion with synthetic textures and encoder-free verification
+        if: runner.os == 'Linux'
+        run: |
+          cp target/debug/msfs-downscale "$RUNNER_TEMP/verify-without-encoder"
+          export MSFS_TEST_VERIFIER_CLI="$RUNNER_TEMP/verify-without-encoder"
+          cargo fmt --manifest-path linux-encoder/Cargo.toml -- --check
+          cargo clippy --locked --release --manifest-path linux-encoder/Cargo.toml --target-dir target
+          cargo build --locked --release --manifest-path linux-encoder/Cargo.toml --target-dir target
+          export MSFS_LINUX_ENCODER="$PWD/target/release/msfs-linux-encoder"
+          cargo clippy --locked --workspace --all-targets --features gui,linux-encoder
+          cargo test --locked --workspace --features gui,linux-encoder
 
       - name: Launch CLI through a Windows junction and case alias
         if: runner.os == 'Windows'

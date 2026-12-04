@@ -1,4 +1,7 @@
-#![cfg(all(windows, feature = "bundled-texconv"))]
+#![cfg(any(
+    all(windows, feature = "bundled-texconv"),
+    all(target_os = "linux", feature = "linux-encoder")
+))]
 
 #[path = "support/dds.rs"]
 mod dds;
@@ -13,7 +16,7 @@ use msfs_downscale::{
     planning::preview_aggressive,
     validation::verify_completed,
 };
-use std::{fs, process::Command};
+use std::fs;
 
 fn level(bytes: &[u8], i: usize) -> usize {
     let at = 80 + 24 * i;
@@ -43,7 +46,7 @@ fn channel(block: &[u8], signed: bool) -> i32 {
 }
 
 fn fill_bc5(blocks: &mut [u8], red: i8, green: i8) {
-    for block in blocks.chunks_exact_mut(16) {
+    for block in blocks.as_chunks_mut::<16>().0 {
         block.fill(0);
         block[..2].fill(red as u8);
         block[8..10].fill(green as u8);
@@ -91,7 +94,7 @@ fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
     fill_bc5(&mut dx10[148..], -64, 48);
     let mut srgb = dds::texture(b"DXT5", 32, 16, 1);
     dds::tag_nvtt(&mut srgb, 0x4000_0001);
-    for block in srgb[128..].chunks_exact_mut(16) {
+    for block in srgb[128..].as_chunks_mut::<16>().0 {
         block.fill(0);
         block[..2].fill(128);
         block[8..10].fill(0xff);
@@ -100,7 +103,7 @@ fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
     let mut partial = dds::dx10(77, 1, 64, 32, 2);
     let (top, second) = partial[148..].split_at_mut((64 / 4) * (32 / 4) * 16);
     for (mip, color) in [(top, 0x00), (second, 0xff)] {
-        for block in mip.chunks_exact_mut(16) {
+        for block in mip.as_chunks_mut::<16>().0 {
             block.fill(0);
             block[..2].fill(0xff); // opaque
             block[8..12].fill(color); // black top mip, white second mip
@@ -182,22 +185,26 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
     let work = f.0.join("shared-work");
     fs::create_dir(&work).unwrap();
     // Deliberately inheritable Everyone:Modify. Never plant or load a test DLL.
+    #[cfg(windows)]
     assert!(
-        Command::new("icacls")
+        std::process::Command::new("icacls")
             .arg(&work)
             .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
             .status()
             .unwrap()
             .success()
     );
-    let wrong = f.0.join("wrong-texconv.exe");
-    fs::write(&wrong, b"synthetic executable stand-in").unwrap();
-    assert!(
-        converter_formats(Some(&wrong))
-            .unwrap_err()
-            .to_string()
-            .contains("SHA-256")
-    );
+    #[cfg(windows)]
+    {
+        let wrong = f.0.join("wrong-texconv.exe");
+        fs::write(&wrong, b"synthetic executable stand-in").unwrap();
+        assert!(
+            converter_formats(Some(&wrong))
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256")
+        );
+    }
     assert_eq!(converter_formats(None).unwrap(), [133, 137, 139, 142, 145]);
     for (name, vk, count, premult) in [
         ("bc1", 133, 1, false),
@@ -241,7 +248,11 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
                         let bits = (0..16).fold(0u64, |bits, i| bits | ((i % 2) << (3 * i)));
                         block[2..].copy_from_slice(&bits.to_le_bytes()[..6]);
                     }
-                    _ => block[0] = 0x40, // valid BC7 mode 6
+                    _ => {
+                        // BC7 mode 6: identical RGBA endpoints [120,60,180,128], zero indices.
+                        block[..8]
+                            .copy_from_slice(&[0x40, 0x1e, 0xcf, 0xe3, 0xd1, 0x6a, 0x81, 0x40]);
+                    }
                 }
             }
         }
@@ -291,7 +302,18 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
                 assert_eq!(top, &bytes[start..start + 32]);
                 assert_bc5_average(&out[level(&out, 3)..]);
             }
-            _ => {}
+            145 => {
+                let mut rgba = [0; 64];
+                bcdec_rs::bc7(&top[..16], &mut rgba, 16);
+                for (value, expected) in rgba[..4].iter().zip([120, 60, 180, 128]) {
+                    assert!(
+                        value.abs_diff(expected) <= 3,
+                        "BC7 sample: {:?}",
+                        &rgba[..4]
+                    );
+                }
+            }
+            _ => unreachable!(),
         }
     }
 }
