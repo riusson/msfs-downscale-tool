@@ -51,6 +51,7 @@ pub(super) fn expected_digest(transaction: &Transaction) -> io::Result<String> {
 pub(super) struct Cleanup {
     record: Preparation,
     name: PathBuf,
+    pub(super) state_path: PathBuf,
 }
 
 impl Cleanup {
@@ -64,7 +65,10 @@ impl Cleanup {
         state: &Dir,
         roots: &[Root],
     ) -> io::Result<T> {
-        if let Err(cleanup) = self.record.cleanup(state, &self.name, roots) {
+        if let Err(cleanup) = self
+            .record
+            .cleanup(state, &self.state_path, &self.name, roots)
+        {
             let location = self.record.parent.join(&self.record.child);
             let warning = format!(
                 "staging cleanup pending at {}: {cleanup}",
@@ -80,14 +84,16 @@ impl Cleanup {
 }
 
 pub(super) fn prepare<T>(
-    state: &Dir,
+    (state, state_path): (&Dir, &Path),
     name: &str,
     roots: &[Root],
     work: &Dir,
     parent: PathBuf,
     (backup_path, backup_parent, tree_sha256): (&Path, &Dir, String),
-    operation: impl FnOnce(&Dir) -> io::Result<T>,
+    operation: impl FnOnce(&Dir, &Check<'_>) -> io::Result<T>,
 ) -> io::Result<(T, Cleanup)> {
+    check_unmarked_directory(state, state_path)?;
+    check_unmarked_directory(work, &parent)?;
     let temp = private_temp_dir(work)?;
     #[cfg(unix)]
     rustix::fs::mkdirat(&*temp, "package", rustix::fs::Mode::RWXU)?;
@@ -110,12 +116,15 @@ pub(super) fn prepare<T>(
     };
     sync_dir(&temp)?;
     sync_dir(work)?;
+    check_unmarked_directory(state, state_path)?;
     write_record(state, name, &record)?;
     #[cfg(windows)]
     temp.persist();
     #[cfg(not(windows))]
     drop(temp.into_dir()?);
-    let result = record.open_child(work).and_then(|dir| operation(&dir));
+    let result = record
+        .open_child(work)
+        .and_then(|dir| operation(&dir, &|| record.check_rename_source(work, &dir)));
     if dir_entry_exists(state, &Path::new(name).with_extension("publishing"))? {
         let error = result
             .err()
@@ -137,6 +146,7 @@ pub(super) fn prepare<T>(
     let cleanup = Cleanup {
         record,
         name: name.to_owned(),
+        state_path: state_path.to_owned(),
     };
     match result {
         Ok(value) => Ok((value, cleanup)),
@@ -149,12 +159,15 @@ pub(super) fn prepare<T>(
 pub(super) fn publish(
     state: &Dir,
     name: &Path,
+    check_paths: &Check<'_>,
     operation: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let intent = name.with_extension("publishing");
+    check_paths()?;
     state.rename(name, state, &intent)?;
     sync_dir(state)?;
     operation()?;
+    check_paths()?;
     state.rename(&intent, state, name.with_extension("published"))?;
     sync_dir(state)
 }
@@ -178,6 +191,11 @@ pub(super) fn mark_cleanup_only(state: &Dir, active: &str) -> io::Result<()> {
 }
 
 impl Preparation {
+    fn check_rename_source(&self, work: &Dir, child: &Dir) -> io::Result<()> {
+        drop(self.open_child(work)?);
+        check_unmarked_directory(child, &self.parent.join(&self.child))
+    }
+
     fn open_child(&self, parent: &Dir) -> io::Result<Dir> {
         inventory::validate_virtual_path(&self.child).map_err(local)?;
         if self.child.contains('/') {
@@ -252,7 +270,7 @@ impl Preparation {
             let Some((state, state_path)) = recovery_state else {
                 return Ok(());
             };
-            let [target, stage, records] =
+            let writable =
                 prepare_writable_roots(roots, &dest.path, &self.parent, state_path, None)?;
             let writes = [
                 dest.path.clone(),
@@ -264,11 +282,12 @@ impl Preparation {
             protect_backups(state, &writes)?;
             platform::publish(&child, package, &parent.dir, name.as_ref(), || {
                 check()?;
-                platform::check_directory(&parent.dir, &target)?;
-                platform::check_directory(&work.dir, &stage)?;
-                platform::check_directory(state, &records)?;
-                drop(self.open_child(&work.dir)?);
-                Ok(())
+                let [target, stage, records] = &writable;
+                platform::check_directory(&parent.dir, target)?;
+                platform::check_directory(&work.dir, stage)?;
+                platform::check_directory(state, records)?;
+                self.check_rename_source(&work.dir, &child)?;
+                crate::workflow::collection::reject_backup_writes(&writable)
             })?;
             sync_dir(&child)?;
         }
@@ -284,30 +303,53 @@ impl Preparation {
         Ok(())
     }
 
-    fn cleanup(&self, state: &Dir, name: &Path, roots: &[Root]) -> io::Result<()> {
+    fn cleanup(
+        &self,
+        state: &Dir,
+        state_path: &Path,
+        name: &Path,
+        roots: &[Root],
+    ) -> io::Result<()> {
         let work = self.open_work(roots)?;
+        // Check both before removing either the workspace or its retry record.
+        check_unmarked_directory(state, state_path)?;
+        crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&work))?;
         match self.open_child(&work.dir) {
             Ok(dir) => {
                 let published = matches!(
                     name.extension().and_then(|s| s.to_str()),
                     Some("publishing" | "published" | "cleanup")
                 ) || dir_entry_exists(state, &name.with_extension("json"))?;
-                for (child, expected) in [
-                    ("package", &self.backup_id),
-                    ("textures", &self.textures_id),
-                ] {
-                    if !dir_entry_exists(&dir, Path::new(child))? {
-                        continue;
+                // Inspect both trees before deleting from either. Reopen and check again
+                // during deletion; a preparation may be retried after a partial cleanup.
+                for remove in [false, true] {
+                    self.check_rename_source(&work.dir, &dir)?;
+                    check_unmarked_directory(state, state_path)?;
+                    for entry in dir.entries()? {
+                        let name = entry?.file_name();
+                        let child = name
+                            .to_str()
+                            .ok_or_else(|| invalid("invalid staging name"))?;
+                        let owned_backup = child == "package" && !published;
+                        let expected = match child {
+                            "package" if owned_backup => &self.backup_id,
+                            "textures" => &self.textures_id,
+                            _ => {
+                                return Err(invalid(format!(
+                                    "unexpected directory in staging: {child}; leaving it untouched"
+                                )));
+                            }
+                        };
+                        let contents = directory(&dir, child)?;
+                        if identity(&contents)? != *expected {
+                            return Err(invalid(format!("staging directory replaced: {child}")));
+                        }
+                        walk_cleanup_tree(&contents, &self.backup_id, owned_backup, remove)?;
+                        if remove {
+                            drop(contents);
+                            dir.remove_dir(child)?;
+                        }
                     }
-                    let contents = directory(&dir, child)?;
-                    if identity(&contents)? != *expected || (child == "package" && published) {
-                        return Err(invalid(format!(
-                            "unexpected directory in staging: {child}; leaving it untouched"
-                        )));
-                    }
-                    empty_owned_directory(&contents, &self.backup_id)?;
-                    drop(contents);
-                    dir.remove_dir(child)?;
                 }
                 drop(dir);
                 // Recheck the entry after emptying; remove_dir only accepts an empty directory.
@@ -320,6 +362,7 @@ impl Preparation {
             Err(e) => return Err(e),
         }
         sync_dir(&work.dir)?;
+        check_unmarked_directory(state, state_path)?;
         state.remove_file(name)?;
         sync_dir(state)
     }
@@ -419,11 +462,36 @@ pub(super) fn archive_unverified_preparation(
     Ok(review)
 }
 
-fn empty_owned_directory(dir: &Dir, backup_id: &str) -> io::Result<()> {
+fn check_cleanup_marker(dir: &Dir, owned_backup: bool) -> io::Result<()> {
+    let name = "BACKUP-COMPLETE";
+    if dir_entry_exists(dir, Path::new(name))? {
+        if owned_backup {
+            let mut marker = Vec::new();
+            regular(dir, name)?
+                .take(BACKUP_COMPLETE.len() as u64 + 1)
+                .read_to_end(&mut marker)?;
+            if marker == BACKUP_COMPLETE {
+                return Ok(());
+            }
+        }
+        return Err(invalid(
+            "staging contains a retained backup; leaving it untouched",
+        ));
+    }
+    Ok(())
+}
+
+fn walk_cleanup_tree(
+    dir: &Dir,
+    backup_id: &str,
+    owned_backup: bool,
+    remove: bool,
+) -> io::Result<()> {
     // Reopen directories relative to held parents without crossing mounts or reparse points.
     // Use an explicit stack: a package can supply deeply nested virtual paths.
-    let mut stack = vec![(dir.try_clone()?, dir.entries()?, String::new())];
-    while let Some((parent, entries, _)) = stack.last_mut() {
+    check_cleanup_marker(dir, owned_backup)?;
+    let mut stack = vec![(dir.try_clone()?, dir.entries()?, String::new(), false)];
+    while let Some((parent, entries, parent_name, unowned_originals)) = stack.last_mut() {
         if let Some(entry) = entries.next() {
             let entry = entry?;
             let name = entry
@@ -438,16 +506,31 @@ fn empty_owned_directory(dir: &Dir, backup_id: &str) -> io::Result<()> {
                         "verified backup moved inside staging; leaving it untouched",
                     ));
                 }
+                check_cleanup_marker(&child, false)?;
+                if *unowned_originals
+                    && (dir_entry_exists(&child, Path::new("manifest.json"))?
+                        || dir_entry_exists(&child, Path::new("layout.json"))?)
+                {
+                    return Err(invalid(
+                        "staging contains a possible retained backup in originals; leaving it untouched",
+                    ));
+                }
+                // Only this preparation's own package/originals may contain partial copies.
+                let unowned_originals = name.eq_ignore_ascii_case("originals")
+                    && !(owned_backup && parent_name.is_empty());
                 let entries = child.entries()?;
-                stack.push((child, entries, name));
+                stack.push((child, entries, name, unowned_originals));
             } else if kind.is_file() {
-                parent.remove_file(name)?;
+                drop(regular(parent, &name)?);
+                if remove {
+                    parent.remove_file(name)?;
+                }
             } else {
                 return Err(invalid("unexpected link or special file in staging"));
             }
-        } else if let Some((dir, _, name)) = stack.pop() {
+        } else if let Some((dir, _, name, _)) = stack.pop() {
             drop(dir);
-            if let Some((parent, _, _)) = stack.last() {
+            if remove && let Some((parent, ..)) = stack.last() {
                 parent.remove_dir(name)?;
             }
         }
@@ -460,7 +543,7 @@ pub(super) fn recover(
     state_path: &Path,
     roots: &[Root],
     check: &Check<'_>,
-    protected: Option<&[Root]>,
+    protected: Option<&Guard<'_>>,
 ) -> io::Result<bool> {
     let mut cleaned = false;
     for entry in state.entries()? {
@@ -477,7 +560,16 @@ pub(super) fn recover(
             &name.display().to_string(),
         )?;
         if roots.iter().any(|r| record.sources.contains(&r.existing)) {
-            let roots = protected.unwrap_or(roots);
+            if let Some(guard) = protected {
+                let mut writes = vec![record.parent.clone(), state_path.to_owned()];
+                if let Some(destination) = &record.destination {
+                    writes.push(destination.path.clone());
+                }
+                guard
+                    .outside_library(&inventory::writable_roots(&writes).map_err(local)?)
+                    .map_err(local)?;
+            }
+            let roots = protected.map_or(roots, |guard| &guard.protected);
             if matches!(
                 name.extension().and_then(|s| s.to_str()),
                 Some("publishing" | "published")
@@ -501,7 +593,7 @@ pub(super) fn recover(
                 )?;
             }
             context(
-                record.cleanup(state, name, roots),
+                record.cleanup(state, state_path, name, roots),
                 &record.parent.join(&record.child).display().to_string(),
             )?;
             cleaned = true;

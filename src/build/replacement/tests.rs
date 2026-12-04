@@ -22,6 +22,251 @@ fn selection(f: &Fixture) -> Selection {
     }
 }
 
+fn recorded_workspace(state: &Path) -> PathBuf {
+    let prep: serde_json::Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    Path::new(prep["parent"].as_str().unwrap()).join(prep["child"].as_str().unwrap())
+}
+
+#[test]
+fn publication_checks_live_paths_at_each_phase_and_again_on_recovery() {
+    for boundary in ["before-intent", "work", "child", "state", "after-rename"] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let work = s.output.with_file_name(".msfs-downscale-staging");
+        let original = fs::read(s.source.join("panel.ktx2")).unwrap();
+        let id = preview(&s, || false).unwrap().id;
+        let preparing = state.join(format!("{id}.preparing"));
+        let intent = preparing.with_extension("publishing");
+        let marker = std::cell::OnceCell::new();
+        let inject = |dir: PathBuf| {
+            let path = dir.join("BACKUP-COMPLETE");
+            fs::write(&path, b"preserve").unwrap();
+            marker.set(path).unwrap();
+        };
+        let result = apply_with_state(
+            &s,
+            &id,
+            || {
+                if marker.get().is_none() && intent.is_file() {
+                    match boundary {
+                        "child" => inject(recorded_workspace(&intent)),
+                        "work" => inject(work.clone()),
+                        "state" => inject(state.clone()),
+                        "after-rename" if s.output.exists() => inject(state.clone()),
+                        _ => (),
+                    }
+                }
+                false
+            },
+            |phase| {
+                if boundary == "before-intent" && phase.starts_with("Staging and validating") {
+                    inject(state.clone());
+                }
+            },
+            &state,
+            platform::available,
+        );
+        assert!(
+            result.unwrap_err().to_string().contains("retained backup"),
+            "{boundary}"
+        );
+        let path = if boundary == "before-intent" {
+            preparing
+        } else {
+            intent
+        };
+        assert!(!path.with_extension("published").exists());
+        assert!(!path.with_extension("json").exists());
+        let record = fs::read(&path).unwrap();
+        let child = recorded_workspace(&path);
+        let marker = marker.into_inner().unwrap();
+        let arrived = boundary == "after-rename";
+        assert_eq!(s.output.exists(), arrived);
+        if !arrived {
+            assert_eq!(
+                fs::read(child.join("package/originals/aircraft/panel.ktx2")).unwrap(),
+                original
+            );
+        }
+        if boundary != "before-intent" {
+            fs::remove_file(&marker).unwrap();
+        }
+        // Even when state is initially unmarked and recovery has the lock,
+        // a marker appearing during verification must stop the pending rename.
+        let error = restore_with_state(
+            &s.source,
+            || {
+                if !marker.exists() {
+                    fs::write(&marker, b"preserve").unwrap();
+                }
+                false
+            },
+            &state,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("retained backup"),
+            "{boundary}: {error}"
+        );
+        assert_eq!(s.output.exists(), arrived);
+        assert!(child.join("textures/aircraft/panel.ktx2").is_file());
+        assert_eq!(fs::read(&path).unwrap(), record);
+        assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), original);
+        fs::remove_file(marker).unwrap();
+        assert!(matches!(
+            restore_with_state(&s.source, || false, &state).unwrap(),
+            RestoreOutcome::CleanedPreparation
+        ));
+        assert_eq!(s.output.exists(), boundary != "before-intent");
+        assert!(!child.exists() && !path.exists());
+    }
+}
+
+#[test]
+fn cleanup_checks_all_owned_trees_before_deleting_from_either() {
+    for (phase, nested) in [
+        ("Staging and validating", "textures/BACKUP-COMPLETE"),
+        (
+            "Staging and validating",
+            "textures/nested/deep/BACKUP-COMPLETE",
+        ),
+        (
+            "Staging and validating",
+            "textures/nested/originals/saved/layout.json",
+        ),
+        (
+            "Staging and validating",
+            "package/originals/aircraft/BACKUP-COMPLETE",
+        ),
+        (
+            "Verifying all full-folder backups",
+            "textures/nested/BACKUP-COMPLETE",
+        ),
+    ] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let id = preview(&s, || false).unwrap().id;
+        let path = state.join(format!("{id}.preparing"));
+        let cancelled = Cell::new(false);
+        let error = apply_with_state(
+            &s,
+            &id,
+            || cancelled.get(),
+            |progress| {
+                if progress.starts_with(phase) {
+                    let workspace = recorded_workspace(&path);
+                    fs::write(workspace.join("textures/sibling"), b"keep").unwrap();
+                    let marker = workspace.join(nested);
+                    fs::create_dir_all(marker.parent().unwrap()).unwrap();
+                    fs::write(marker, b"preserve").unwrap();
+                    cancelled.set(true);
+                }
+            },
+            &state,
+            platform::available,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("retained backup"), "{error}");
+        let record = fs::read(&path).unwrap();
+        let workspace = recorded_workspace(&path);
+        let marker = workspace.join(nested);
+        assert!(restore_with_state(&s.source, || false, &state).is_err());
+        assert_eq!(fs::read(&path).unwrap(), record);
+        assert_eq!(fs::read(&marker).unwrap(), b"preserve");
+        assert_eq!(
+            fs::read(workspace.join("textures/sibling")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(
+            fs::read(workspace.join("package/originals/aircraft/unlisted/note")).unwrap(),
+            b"keep this"
+        );
+        assert_eq!(
+            workspace.join("package/BACKUP-COMPLETE").is_file(),
+            phase.starts_with("Staging")
+        );
+        fs::remove_file(marker).unwrap();
+        assert!(matches!(
+            restore_with_state(&s.source, || false, &state).unwrap(),
+            RestoreOutcome::CleanedPreparation
+        ));
+        assert!(!workspace.exists() && !path.exists() && !s.output.exists());
+    }
+}
+
+#[test]
+fn single_apply_rechecks_state_before_lock_activation_and_installed_swap() {
+    for boundary in ["lock", "activation", "active", "swap"] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let id = preview(&s, || false).unwrap().id;
+        let state_parent = f.0.join("records");
+        fs::create_dir(&state_parent).unwrap();
+        let state = state_parent.join("state");
+        let marker = state_parent.join("BACKUP-COMPLETE");
+        let mark = || fs::write(&marker, b"preserve").unwrap();
+        if boundary == "lock" {
+            mark();
+        }
+        let saved = ["other.ktx2", "panel.ktx2", "layout.json"].map(|p| {
+            let path = s.source.join(p);
+            let bytes = fs::read(&path).unwrap();
+            (path, bytes)
+        });
+        let error = apply_with_state(
+            &s,
+            &id,
+            || {
+                if boundary == "swap"
+                    && !marker.exists()
+                    && pending_swap(&state).is_some_and(|p| p["preparing"] == false)
+                {
+                    mark();
+                }
+                false
+            },
+            |phase| {
+                if (boundary == "activation" && phase.starts_with("Preflight passed"))
+                    || (boundary == "active" && phase.starts_with("Applying verified"))
+                {
+                    mark();
+                }
+            },
+            &state,
+            platform::available,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("retained backup"),
+            "{boundary}: {error}"
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"preserve");
+        for (file, bytes) in saved {
+            assert_eq!(fs::read(file).unwrap(), bytes);
+        }
+        let active = matches!(boundary, "active" | "swap");
+        assert_eq!(state.join(format!("{id}.json")).is_file(), active);
+        if boundary == "lock" {
+            assert!(!state.exists());
+        } else {
+            assert!(restore_with_state(&s.source, || false, &state).is_err());
+        }
+        fs::remove_file(marker).unwrap();
+        if boundary == "lock" {
+            apply_with_state(&s, &id, || false, |_| {}, &state, platform::available).unwrap();
+        }
+        let outcome = restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(
+            matches!(outcome, RestoreOutcome::CleanedPreparation),
+            boundary == "activation"
+        );
+        assert!(!state.join(format!("{id}.published")).exists());
+        assert!(pending_swap(&state).is_none());
+    }
+}
+
 #[test]
 fn backup_and_recovery_follow_the_reviewed_folders_and_file_hashes() {
     let f = Fixture::new();
@@ -290,7 +535,7 @@ fn write_preflight_rejects_reselected_package_folders() {
     fs::rename(&s.source, f.0.join("original")).unwrap();
     fs::create_dir(&s.source).unwrap();
     let roots = std::slice::from_ref(&root);
-    let err = guard_overlay(roots, std::slice::from_ref(&s.output), false).unwrap_err();
+    let err = guard_overlay(roots, std::slice::from_ref(&s.output), false, None).unwrap_err();
     assert!(err.to_string().contains("root directory changed"), "{err}");
     assert!(
         prepare_writable_roots(

@@ -304,8 +304,10 @@ impl Collection {
             logs.with_file_name("replacements"),
             logs,
         ];
-        validate_roots(std::slice::from_ref(&library.source), &writes).map_err(local)?;
-        for root in inventory::writable_roots(&writes).map_err(local)? {
+        let library_root = Root::open(&library.source, false).map_err(local)?;
+        let writable = inventory::writable_roots(&writes).map_err(local)?;
+        inventory::check_writes(std::slice::from_ref(&library_root), &writable).map_err(local)?;
+        for root in &writable {
             if let Some(reserved) = tool_directory(&root.existing)? {
                 return Err(io::Error::other(format!(
                     "destination inside backup or private workspace {}",
@@ -316,14 +318,11 @@ impl Collection {
         let protected = if self.sources.is_empty() {
             vec![]
         } else {
-            inventory::checked_sources(
-                &self.sources(),
-                &inventory::writable_roots(&writes).map_err(local)?,
-            )
-            .map_err(local)?
+            inventory::checked_sources(&self.sources(), &writable).map_err(local)?
         };
         Ok(Guard {
             collection: self,
+            library_root,
             protected,
         })
     }
@@ -359,10 +358,21 @@ impl Collection {
 /// Hold resolved source directories throughout a preview or a confirmed run.
 pub struct Guard<'a> {
     pub(crate) collection: &'a Collection,
+    library_root: Root,
     pub(crate) protected: Vec<Root>,
 }
 
 impl Guard<'_> {
+    pub(crate) fn outside_library(&self, writable: &[Root]) -> inventory::Result<()> {
+        inventory::check_writes(std::slice::from_ref(&self.library_root), writable)
+    }
+
+    pub(crate) fn check_external_writes(&self, writable: &[Root]) -> io::Result<()> {
+        self.outside_library(writable).map_err(local)?;
+        reject_backup_writes(writable)?;
+        inventory::check_writes(&self.protected, writable).map_err(local)
+    }
+
     pub fn build(
         &self,
         selection: &Selection,
@@ -372,7 +382,7 @@ impl Guard<'_> {
         self.collection.check_group(selection)?;
         crate::build::build_in_collection(
             &selection.sources()?,
-            &self.protected,
+            self,
             (selection.cap, reviewed),
             &selection.output,
             &selection.output.with_file_name(".msfs-downscale-staging"),
@@ -384,13 +394,16 @@ impl Guard<'_> {
     /// and replacing validate the actual writable handles against all sources.
     pub fn preview_paths(&self, replace: bool) -> impl FnMut(&Selection) -> io::Result<()> {
         let mut directories = BTreeMap::new();
-        let mut check = move |path: PathBuf| {
+        let mut check = move |path: PathBuf, external: bool| {
             directories
-                .entry(path)
-                .or_insert_with_key(|path| {
+                .entry((path, external))
+                .or_insert_with_key(|(path, external)| {
                     let result = || -> io::Result<()> {
                         let root = Root::open(path, true).map_err(local)?;
                         let writable = std::slice::from_ref(&root);
+                        if *external {
+                            return self.check_external_writes(writable);
+                        }
                         reject_backup_writes(writable)?;
                         inventory::check_writes(&self.protected, writable).map_err(local)
                     };
@@ -409,12 +422,15 @@ impl Guard<'_> {
                     format!("output already exists: {}", selection.output.display()),
                 ));
             }
-            check(selection.output.with_file_name(".msfs-downscale-staging"))?;
+            check(
+                selection.output.with_file_name(".msfs-downscale-staging"),
+                true,
+            )?;
             if replace {
                 crate::build::replacement::check_collection_paths(
                     selection,
                     &self.collection.groups[&selection.source],
-                    &mut check,
+                    &mut |retention| check(retention, false),
                 )?;
             }
             Ok(())

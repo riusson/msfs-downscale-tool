@@ -88,6 +88,7 @@ impl ConverterInput {
     pub fn prepare(
         self,
         _sources: &[crate::inventory::Root],
+        _guard: Option<&crate::workflow::collection::Guard<'_>>,
         _work: &Dir,
         _space: impl FnOnce(&Dir, u64) -> io::Result<()>,
     ) -> io::Result<Converter> {
@@ -98,12 +99,12 @@ impl ConverterInput {
                 Ok(Converter::Fake(fake))
             }
             #[cfg(windows)]
-            Self::Installed(file) => Converter::prepare_native(_sources, |workspace| {
+            Self::Installed(file) => Converter::prepare_native(_sources, _guard, |workspace| {
                 _space(&workspace.dir, file.metadata()?.len())?;
                 workspace.install(file)
             }),
             #[cfg(all(windows, feature = "bundled-texconv"))]
-            Self::Bundled => Converter::prepare_native(_sources, |workspace| {
+            Self::Bundled => Converter::prepare_native(_sources, _guard, |workspace| {
                 _space(&workspace.dir, windows::IMAGE.len() as u64)?;
                 workspace.install(windows::IMAGE)
             }),
@@ -115,9 +116,10 @@ impl Converter {
     #[cfg(windows)]
     fn prepare_native(
         sources: &[crate::inventory::Root],
+        guard: Option<&crate::workflow::collection::Guard<'_>>,
         open: impl FnOnce(&windows::Workspace) -> io::Result<windows::Executable>,
     ) -> io::Result<Self> {
-        let workspace = windows::Workspace::new(sources)?;
+        let workspace = windows::Workspace::new(sources, guard)?;
         match open(&workspace) {
             Ok(executable) => Ok(Self::DirectXTex {
                 executable,

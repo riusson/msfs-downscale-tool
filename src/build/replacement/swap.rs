@@ -149,11 +149,17 @@ fn optional<T>(value: io::Result<T>) -> io::Result<Option<T>> {
 
 pub(super) struct Journal<'a> {
     pub state: &'a Dir,
+    pub state_path: &'a Path,
     pub name: String,
 }
 
 impl Journal<'_> {
+    pub(super) fn check_state(&self) -> io::Result<()> {
+        check_unmarked_directory(self.state, self.state_path)
+    }
+
     fn clear(&self) -> io::Result<()> {
+        self.check_state()?;
         self.state.remove_file(&self.name)?;
         sync_dir(self.state)
     }
@@ -378,6 +384,7 @@ impl Journal<'_> {
         check: &Check<'_>,
         check_backup: impl FnOnce() -> io::Result<Option<File>>,
     ) -> io::Result<()> {
+        self.check_state()?;
         let (parent_path, name) = job
             .installed_path
             .rsplit_once('/')
@@ -409,6 +416,7 @@ impl Journal<'_> {
         };
         sync_dir(&scratch)?;
         sync_dir(&workspace)?;
+        self.check_state()?;
         write_record(self.state, &self.name, &pending)?;
         // From here on only verified recovery may delete contents of this directory.
         #[cfg(windows)]
@@ -427,6 +435,7 @@ impl Journal<'_> {
             return Err(invalid("installed file changed before replacement"));
         }
         pending.preparing = false;
+        self.check_state()?;
         write_record(self.state, &self.name, &pending)?;
         check()?;
         // On Windows this handle also denies writes and deletion through the exchange.
@@ -437,6 +446,7 @@ impl Journal<'_> {
             return Err(invalid("installed or recovery directory changed"));
         }
         files::single_link(&regular(&parent, name)?)?;
+        self.check_state()?;
         exchange(&parent, name, &scratch)?;
         drop(backup_file);
         sync_dir(&scratch)?;

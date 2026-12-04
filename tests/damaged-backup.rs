@@ -81,6 +81,22 @@ fn restored_copies_remain_protected_after_marker_loss() {
     );
     assert!(!unsafe_destination.output.exists());
     let guard = found.guard(&library).unwrap();
+    let overlay = &groups[0];
+    let preview = overlay
+        .preview(&library.output.join(".msfs-downscale-staging"), || false)
+        .unwrap();
+    let marker = library.output.join("BACKUP-COMPLETE");
+    let error = guard
+        .build(overlay, &preview.id, |phase| {
+            if phase == msfs_downscale::build::BuildPhase::BeforePublish {
+                fs::write(&marker, b"retained").unwrap();
+            }
+            false
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("retained backup"), "{error}");
+    assert!(!overlay.output.exists());
+    fs::remove_file(marker).unwrap();
     let mut jobs = Vec::new();
     for selection in groups {
         let preview = replacement::preview(&selection, || false).unwrap();

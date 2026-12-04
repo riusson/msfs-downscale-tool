@@ -9,6 +9,7 @@ use crate::inventory::{self, InventoryError, Root};
 use crate::models::{BuildReport, FileKind, Inventory, Plan, SourceFile, TextureAction};
 use crate::planning::snapshot_from_roots;
 use crate::validation;
+use crate::workflow::collection::Guard;
 use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -354,6 +355,7 @@ pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> 
         &held_sources,
         &[destination.into(), work.into(), logs],
         false,
+        None,
     )
     .map(|_| ())
 }
@@ -363,7 +365,7 @@ fn prepare_roots(
     destination: &Path,
     work: &Path,
     logs: &Path,
-    protected: Option<&[Root]>,
+    protected: Option<&Guard<'_>>,
 ) -> io::Result<(Vec<Root>, [Root; 3])> {
     let held_sources =
         inventory::source_roots(sources).map_err(|e| invalid_input(e.local_detail()))?;
@@ -376,14 +378,13 @@ fn prepare_writable_roots(
     destination: &Path,
     work: &Path,
     logs: &Path,
-    protected: Option<&[Root]>,
+    protected: Option<&Guard<'_>>,
 ) -> io::Result<[Root; 3]> {
     let open = |p| Root::open(p, true).map_err(|e| invalid_input(e.local_detail()));
     let writable = [open(destination)?, open(work)?, open(logs)?];
     inventory::check_disjoint(sources, &writable).map_err(|e| invalid_input(e.local_detail()))?;
-    if let Some(all) = protected {
-        crate::workflow::collection::reject_backup_writes(&writable)?;
-        inventory::check_writes(all, &writable).map_err(local)?;
+    if let Some(guard) = protected {
+        guard.check_external_writes(&writable)?;
     }
     let [output, work, _] = &writable;
     let absolute = &output.spelling;
@@ -555,7 +556,7 @@ pub(crate) fn build_with_progress(
 
 pub(crate) fn build_in_collection(
     sources: &[PathBuf],
-    protected: &[Root],
+    protected: &Guard<'_>,
     approved: (u32, &str),
     destination: &Path,
     work: &Path,
@@ -582,7 +583,7 @@ pub enum BuildPhase {
 }
 
 fn build_with_protected_sources(
-    (sources, protected): (&[PathBuf], Option<&[Root]>),
+    (sources, protected): (&[PathBuf], Option<&Guard<'_>>),
     (max_dimension, expected_id): (u32, &str),
     destination: &Path,
     work: &Path,
@@ -594,7 +595,7 @@ fn build_with_protected_sources(
     let (held_sources, [parent_root, work_root, logs_root]) =
         prepare_roots(sources, destination, work, &log_path, protected)?;
     let writable = [destination.to_owned(), work.to_owned(), log_path.clone()];
-    let protected_roots = protected.unwrap_or(&held_sources);
+    let protected_roots = protected.map_or(&held_sources, |guard| &guard.protected);
     if protected.is_some()
         && held_sources.iter().any(|r| {
             !protected_roots
@@ -609,13 +610,15 @@ fn build_with_protected_sources(
     let name = destination
         .file_name()
         .ok_or_else(|| invalid("missing destination name"))?;
-    let recheck_roots = || {
-        if protected.is_some() {
+    let recheck_roots = || -> io::Result<()> {
+        let writable = inventory::writable_roots(&writable).map_err(local)?;
+        if let Some(guard) = protected {
             for root in &held_sources {
-                root.check_location()?;
+                root.check_location().map_err(local)?;
             }
+            return guard.check_external_writes(&writable);
         }
-        inventory::check_writes(protected_roots, &inventory::writable_roots(&writable)?)
+        inventory::check_writes(protected_roots, &writable).map_err(local)
     };
     let check = |checkpoint| {
         if cancelled(checkpoint) {
@@ -655,11 +658,11 @@ fn build_with_protected_sources(
             Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
     check(BuildPhase::Staging)?;
-    recheck_roots().map_err(local)?;
-    let _backup_guard = replacement::guard_overlay(protected_roots, &writable, true)?;
+    recheck_roots()?;
+    let _backup_guard = replacement::guard_overlay(protected_roots, &writable, true, protected)?;
     let work = materialize(&work_root)?;
     let parent = materialize(&parent_root)?;
-    recheck_roots().map_err(local)?;
+    recheck_roots()?;
     check_publish_volume(&work, &parent)?;
     let output_space = Space {
         path: &writable[1],
@@ -667,7 +670,7 @@ fn build_with_protected_sources(
         available: available(&work)?,
     };
     let converter = if let Some(input) = converter {
-        Some(input.prepare(protected_roots, &work, |dir, exe| {
+        Some(input.prepare(&held_sources, protected, &work, |dir, exe| {
             #[cfg(windows)]
             let path = crate::inventory::windows::final_path(
                 &dir.try_clone()?.into_std_file(),
@@ -733,9 +736,9 @@ fn build_with_protected_sources(
         report.validation.native_converter = crate::models::ValidationStatus::Passed;
     }
     let save_records = || -> io::Result<_> {
-        recheck_roots().map_err(local)?;
+        recheck_roots()?;
         let logs = materialize(&logs_root)?;
-        recheck_roots().map_err(local)?;
+        recheck_roots()?;
         let records = private_temp_dir(&logs)?;
         write_json(&records, "plan.json", &fresh)?;
         write_json(&records, "build-report.json", &report)?;
@@ -756,7 +759,7 @@ fn build_with_protected_sources(
         platform::check_directory(&work, &work_root)?;
         platform::check_directory(&logs, &logs_root)?;
         platform::check_directory(&parent, &parent_root)?;
-        recheck_roots().map_err(local)
+        recheck_roots()
     })
     .map_err(|e| {
         io::Error::new(

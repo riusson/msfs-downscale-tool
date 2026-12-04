@@ -3,27 +3,9 @@ use std::cell::Cell;
 use std::fs;
 use std::time::Duration;
 
-pub(super) fn directory_link(target: &std::path::Path, link: &std::path::Path, junction: bool) {
-    #[cfg(unix)]
-    {
-        let _ = junction;
-        std::os::unix::fs::symlink(target, link).unwrap();
-    }
-    #[cfg(windows)]
-    if junction {
-        let made = std::process::Command::new("pwsh")
-            .args(["-NoProfile", "-NonInteractive", "-Command",
-                "New-Item -ItemType Junction -Path $env:MSFS_LINK -Target $env:MSFS_TARGET -ErrorAction Stop | Out-Null"])
-            .env("MSFS_LINK", link).env("MSFS_TARGET", target).output().unwrap();
-        assert!(
-            made.status.success(),
-            "{}",
-            String::from_utf8_lossy(&made.stderr)
-        );
-    } else {
-        std::os::windows::fs::symlink_dir(target, link).unwrap();
-    }
-}
+#[path = "../../tests/support/links.rs"]
+mod links;
+pub(super) use links::directory_link;
 
 #[test]
 fn desktop_collection_build_backup_barrier_and_restore() {
@@ -91,6 +73,30 @@ fn desktop_collection_build_backup_barrier_and_restore() {
         assert!(r.rows.iter().any(|r| r.contains("bravo/same.ktx2")));
         r.batch.unwrap()
     };
+    let category = library.join("empty-category");
+    fs::create_dir(&category).unwrap();
+    let state = msfs_downscale::build::log_directory()
+        .unwrap()
+        .with_file_name("replacements");
+    fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let s = sel(&library, "redirected-state");
+    let batch = review(&s, false);
+    let redirected = Cell::new(false);
+    let report = batch.run(&s, &|| false, &|phase| {
+        if phase.contains("Building the reviewed inactive pack") && !redirected.replace(true) {
+            directory_link(&category, &state, true);
+        }
+    });
+    assert!(
+        redirected.get() && !report.contains("Completed") && report.contains("overlap"),
+        "{report}"
+    );
+    assert!(!category.join("lock").exists());
+    #[cfg(windows)]
+    fs::remove_dir(&state).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&state).unwrap();
+
     for (source, dest) in [(&community, "linked-packs"), (&library, "library-packs")] {
         let s = sel(source, dest);
         let report = review(&s, false).run(&s, &|| false, &|_| {});
@@ -138,6 +144,32 @@ fn desktop_collection_build_backup_barrier_and_restore() {
         );
     }
     let s = sel(&library, "cancelled-packs");
+    // A package-free category is still part of the selected library.
+    let outside = sel(&library, "external-packs");
+    fs::create_dir(&outside.output).unwrap();
+    let overlay_review = review(&outside, false);
+    let replacement_review = review(&outside, true);
+    directory_link(
+        &category,
+        &outside.output.join(".msfs-downscale-staging"),
+        true,
+    );
+    for replace in [false, true] {
+        let r = batch::preview(&outside, replace, &|| false, &|_| {}).unwrap();
+        assert!(
+            r.blocker.is_some() && r.summary.contains("overlap"),
+            "{}",
+            r.summary
+        );
+    }
+    for confirmed in [overlay_review, replacement_review] {
+        let report = confirmed.run(&outside, &|| false, &|_| {});
+        assert!(
+            !report.contains("Completed") && report.contains("overlap"),
+            "{report}"
+        );
+        assert_eq!(fs::read_dir(&category).unwrap().count(), 0);
+    }
     let cancel = Cell::new(false);
     let report = review(&s, false).run(&s, &|| cancel.get(), &|msg| {
         if msg.starts_with("2 / 2") {

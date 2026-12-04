@@ -259,7 +259,7 @@ fn paths(selection: &Selection, state: &Path) -> io::Result<(Vec<Root>, [Root; 3
 fn paths_with_protected_sources(
     selection: &Selection,
     state: &Path,
-    protected: Option<&[Root]>,
+    protected: Option<&Guard<'_>>,
 ) -> io::Result<(Vec<Root>, [Root; 3])> {
     let roots = inventory::source_roots(&selection.sources()?).map_err(local)?;
     let writable = replacement_writable_roots(&roots, selection, state, protected)?;
@@ -270,7 +270,7 @@ fn replacement_writable_roots(
     roots: &[Root],
     selection: &Selection,
     state: &Path,
-    protected: Option<&[Root]>,
+    protected: Option<&Guard<'_>>,
 ) -> io::Result<[Root; 3]> {
     let work = selection.output.with_file_name(".msfs-downscale-staging");
     let writable = prepare_writable_roots(roots, &selection.output, &work, state, protected)?;
@@ -372,10 +372,15 @@ pub(super) fn guard_overlay(
     sources: &[Root],
     writes: &[PathBuf],
     building: bool,
+    collection: Option<&Guard<'_>>,
 ) -> io::Result<Option<File>> {
     let mut writable = vec![Root::open(&state_path()?, true).map_err(local)?];
     writable.extend(inventory::writable_roots(writes).map_err(local)?);
-    inventory::check_writes(sources, &writable).map_err(local)?;
+    if let Some(guard) = collection {
+        guard.check_external_writes(&writable)?;
+    } else {
+        inventory::check_writes(sources, &writable).map_err(local)?;
+    }
     let state = &writable[0];
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state.existing, &state.dir)?;
@@ -426,6 +431,13 @@ fn write_record(state: &Dir, name: &str, record: &impl Serialize) -> io::Result<
     sync_dir(state)
 }
 
+// A preflight Root can refer to an ancestor if this directory did not exist yet.
+fn check_unmarked_directory(dir: &Dir, path: &Path) -> io::Result<()> {
+    let current = Root::open(path, true).map_err(local)?;
+    platform::check_directory(dir, &current)?;
+    crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&current))
+}
+
 pub fn apply(
     selection: &Selection,
     reviewed: &str,
@@ -452,7 +464,9 @@ fn apply_with_state(
 ) -> io::Result<()> {
     let check = checked(&cancelled);
     let (roots, writable) = paths(selection, state_path)?;
+    crate::workflow::collection::reject_backup_writes(&writable[2..])?;
     let state = materialize(&writable[2])?;
+    check_unmarked_directory(&state, state_path)?;
     let _lock = lock(&state, false)?;
     let prepared = prepare(
         (selection, reviewed),
@@ -506,7 +520,7 @@ impl Prepared {
                 },
             }),
             check,
-            state,
+            (state, &self.cleanup.state_path),
             &self.record_name,
         );
         let installed = result.is_ok();
@@ -553,23 +567,29 @@ pub(crate) fn check_collection_paths(
 }
 
 fn check_group_writes(
-    protected: &[Root],
+    guard: &Guard<'_>,
     _roots: &[Root],
     selection: &Selection,
     state: &Path,
 ) -> io::Result<()> {
-    let writes = [
+    let external = [
         selection.output.clone(),
         selection.output.with_file_name(".msfs-downscale-staging"),
         state.to_owned(),
     ];
+    let writable = inventory::writable_roots(&external).map_err(local)?;
+    guard.outside_library(&writable).map_err(local)?;
     #[cfg(target_os = "linux")]
-    let writes = [writes.as_slice(), &retention_paths(_roots)].concat();
-    let writable = inventory::writable_roots(&writes).map_err(local)?;
+    let writable = {
+        // Retention deliberately lives beside the installed package.
+        let mut writable = writable;
+        writable.extend(inventory::writable_roots(&retention_paths(_roots)).map_err(local)?);
+        writable
+    };
     // At activation the first path is the group's own published backup.
     // Its identity and contents are checked separately before installation.
     crate::workflow::collection::reject_backup_writes(&writable[1..])?;
-    inventory::check_writes(protected, &writable).map_err(local)
+    inventory::check_writes(&guard.protected, &writable).map_err(local)
 }
 
 /// Prepare independent restore records under one lock. The first install's
@@ -584,9 +604,7 @@ pub fn apply_collection(
     check()?;
     let state_path = state_path()?;
     let state_root = Root::open(&state_path, true).map_err(local)?;
-    let protected = guard.protected.as_slice();
-    crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&state_root))?;
-    inventory::check_writes(protected, std::slice::from_ref(&state_root)).map_err(local)?;
+    guard.check_external_writes(std::slice::from_ref(&state_root))?;
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state_root.existing, &state_root.dir)?;
     check()?;
@@ -612,7 +630,7 @@ pub fn apply_collection(
         let result = check()
             .and_then(|_| guard.collection.check_group(selection))
             .and_then(|_| {
-                let held = paths_with_protected_sources(selection, &state_path, Some(protected))?;
+                let held = paths_with_protected_sources(selection, &state_path, Some(guard))?;
                 prepare(
                     (selection, id),
                     held,
@@ -620,7 +638,7 @@ pub fn apply_collection(
                     &|msg| progress(i, msg),
                     (&state_path, &state),
                     platform::available,
-                    Some(protected),
+                    Some(guard),
                 )
             });
         match result {
@@ -675,7 +693,7 @@ pub fn apply_collection(
                 }
                 guard.collection.check_group(selection)?;
                 platform::check_directory(&state, &state_root)?;
-                check_group_writes(protected, &current.roots, selection, &state_path)?;
+                check_group_writes(guard, &current.roots, selection, &state_path)?;
                 current.check_originals(&check)
             };
             match ready {
@@ -719,7 +737,7 @@ fn prepare(
     progress: &dyn Fn(&'static str),
     (state_path, state): (&Path, &Dir),
     available: impl Fn(&Dir) -> io::Result<u64>,
-    protected: Option<&[Root]>,
+    protected: Option<&Guard<'_>>,
 ) -> io::Result<Prepared> {
     if let Some(all) = protected {
         check_group_writes(all, &roots, selection, state_path)?;
@@ -767,7 +785,7 @@ fn prepare(
     progress("Backing up every file in the affected package folders…");
     let prep_name = format!("{}.preparing", preview.id);
     let ((published, stage), cleanup) = staging::prepare(
-        state,
+        (state, state_path),
         &prep_name,
         &roots,
         &work,
@@ -777,7 +795,7 @@ fn prepare(
             &parent,
             staging::expected_digest(&transaction)?,
         ),
-        |pending| {
+        |pending, check_child| {
             let backup = pending.open_dir("package")?;
             backup.create_dir("originals")?;
             let originals = backup.open_dir("originals")?;
@@ -817,7 +835,8 @@ fn prepare(
             output_space.check("staged replacement files")?;
             let converter = if preview.converter_bytes > 0 {
                 Some(ConverterInput::detect(None)?.prepare(
-                    protected.unwrap_or(&roots),
+                    &roots,
+                    protected,
                     &work,
                     |dir, exe| {
                         check_resize_space(
@@ -890,15 +909,24 @@ fn prepare(
             }
             check()?;
             transaction.backup_identity = Some(identity(&backup)?);
-            staging::publish(state, Path::new(&prep_name), || {
+            let check_paths = || {
+                for (dir, root) in [
+                    (&work, &work_root),
+                    (state, &state_root),
+                    (&parent, &parent_root),
+                ] {
+                    platform::check_directory(dir, root)?;
+                    check_unmarked_directory(dir, &root.spelling)?;
+                }
+                check_child()
+            };
+            staging::publish(state, Path::new(&prep_name), &check_paths, || {
                 platform::publish(pending, backup, &parent, name, || {
                     check()?;
                     for root in &roots {
                         root.check_location().map_err(local)?;
                     }
-                    platform::check_directory(&work, &work_root)?;
-                    platform::check_directory(state, &state_root)?;
-                    platform::check_directory(&parent, &parent_root)
+                    check_paths()
                 })?;
                 sync_dir(pending)?;
                 sync_dir(&parent)?;
@@ -1129,7 +1157,7 @@ fn install(
     backups: &Dir,
     stage: Option<Installation<'_>>,
     check: &Check<'_>,
-    state: &Dir,
+    (state, state_path): (&Dir, &Path),
     record_name: &str,
 ) -> io::Result<()> {
     let mut jobs = vec![];
@@ -1137,6 +1165,7 @@ fn install(
     check_backup()?;
     let journal = swap::Journal {
         state,
+        state_path,
         name: format!("{record_name}.swap"),
     };
     let verify_backup = || verify_backup(backups, record, check);
@@ -1246,10 +1275,12 @@ fn install(
         check()?;
         (installation.before_activation)()?;
         check_backup()?;
+        journal.check_state()?;
         write_record(state, record_name, record)?;
         (installation.progress)("Applying verified files. If interrupted, use Restore originals.");
     }
     check()?;
+    journal.check_state()?;
     for root in roots {
         if jobs.iter().any(|j| std::ptr::eq(j.root, root)) {
             #[cfg(target_os = "linux")]
@@ -1345,7 +1376,16 @@ fn restore_with_state(
         #[cfg(target_os = "linux")]
         protect_backups(state, &retention_paths(roots))?;
         let backups = Root::open(&record.backup, false).map_err(local)?;
-        install(roots, &record, &backups.dir, None, &check, state, &name)?;
+        install(
+            roots,
+            &record,
+            &backups.dir,
+            None,
+            &check,
+            (state, state_path),
+            &name,
+        )?;
+        check_unmarked_directory(state, state_path)?;
         staging::mark_cleanup_only(state, &name)?;
         state.remove_file(&name)?;
         sync_dir(state)?;
@@ -1373,6 +1413,7 @@ fn with_recovery_state<T>(
     }
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state.existing, &state.dir)?;
+    crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&state))?;
     let _lock = lock(&state.dir, false)?;
     let active = active(&state.dir, &roots)?;
     if let Some((_, record)) = &active {
