@@ -21,7 +21,7 @@ pub fn preview(
     progress: &dyn Fn(&str),
 ) -> io::Result<Review> {
     progress("Finding packages in the collection…");
-    let collection = collection::discover(&library.source, cancelled)?;
+    let collection = collection::discover_for_preview(library, replace, cancelled)?;
     let selections = collection.selections(library);
     let mut batch = Batch {
         skipped: collection
@@ -104,7 +104,7 @@ impl Batch {
     ) -> String {
         let result = (|| {
             progress("Rechecking the reviewed collection and destinations…");
-            let current = collection::discover(&library.source, cancelled)?;
+            let current = collection::discover_for_preview(library, self.replace, cancelled)?;
             if current != self.collection {
                 return Err(io::Error::other("collection changed; preview again"));
             }

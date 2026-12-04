@@ -166,6 +166,30 @@ pub(crate) fn reject_backup_writes(writable: &[Root]) -> io::Result<()> {
 }
 
 pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Collection> {
+    discover_inner(library, None, cancelled)
+}
+
+pub fn discover_for_preview(
+    library: &Selection,
+    replace: bool,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Collection> {
+    discover_inner(&library.source, replace.then_some(library.cap), cancelled)
+}
+
+struct Candidate {
+    source: PathBuf,
+    roots: Vec<PathBuf>,
+    named: bool,
+    writable: BTreeSet<DirectoryId>,
+    skip_note: Option<String>,
+}
+
+fn discover_inner(
+    library: &Path,
+    _replacement_cap: Option<u32>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<Collection> {
     let mut found = Collection {
         groups: BTreeMap::new(),
         skipped: vec![],
@@ -212,11 +236,21 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
                     found.identities.insert(root.clone(), directory_id(root)?);
                 }
                 found.sources.extend(resolved.iter().cloned());
-                candidates.push((
-                    path.clone(),
-                    resolved,
-                    path.file_name() == actual.file_name(),
-                ));
+                #[cfg(target_os = "linux")]
+                let writable = resolved
+                    .iter()
+                    .filter(|root| crate::build::replacement::has_writable_retention_parent(root))
+                    .map(|root| found.identities[root])
+                    .collect();
+                #[cfg(not(target_os = "linux"))]
+                let writable = BTreeSet::new();
+                candidates.push(Candidate {
+                    source: path.clone(),
+                    roots: resolved,
+                    named: path.file_name() == actual.file_name(),
+                    writable,
+                    skip_note: None,
+                });
                 return Ok(());
             }
             // Bind views of the same category can expose different packages below it.
@@ -274,24 +308,19 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
         }
     }
     // Claim families first, then prefer views that can retain displaced files beside each package.
-    candidates.sort_by_cached_key(|(source, roots, named)| {
-        #[cfg(target_os = "linux")]
-        let can_retain = roots
-            .iter()
-            .all(|root| crate::build::replacement::has_writable_retention_parent(root));
-        #[cfg(not(target_os = "linux"))]
-        let can_retain = true;
+    candidates.sort_by_cached_key(|candidate| {
         (
-            std::cmp::Reverse(roots.len()),
-            !can_retain,
-            !named,
-            source.clone(),
+            std::cmp::Reverse(candidate.roots.len()),
+            candidate.writable.len() != candidate.roots.len(),
+            !candidate.named,
+            candidate.source.clone(),
         )
     });
+    let retained = found.retained_roots()?;
     // Applying the nested-path check to every spelling also claims bind aliases.
     let mut views = BTreeMap::<DirectoryId, BTreeSet<PathBuf>>::new();
-    for (_, roots, _) in &candidates {
-        for root in roots {
+    for candidate in &candidates {
+        for root in &candidate.roots {
             views
                 .entry(found.identities[root])
                 .or_default()
@@ -299,29 +328,74 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
         }
     }
     let mut claimed = BTreeSet::<&PathBuf>::new();
-    let retained = found.retained_roots()?;
-    for (source, roots, _) in candidates {
+    let mut groups = BTreeMap::<Vec<DirectoryId>, Vec<Candidate>>::new();
+    for candidate in candidates {
         check()?;
-        if let Err(error) = check_candidate(&retained, &roots) {
-            found.skipped.push(format!("{}: {error}", source.display()));
+        if let Err(error) = check_candidate(&retained, &candidate.roots) {
+            found
+                .skipped
+                .push(format!("{}: {error}", candidate.source.display()));
             continue;
         }
-        let spellings = roots
+        let members: Vec<_> = candidate
+            .roots
             .iter()
-            .flat_map(|root| &views[&found.identities[root]]);
+            .map(|root| found.identities[root])
+            .collect();
+        if let Some(group) = groups.get_mut(&members) {
+            group.push(candidate);
+            continue;
+        }
+        let spellings = members.iter().flat_map(|id| &views[id]);
         if spellings.clone().any(|r| {
             claimed
                 .iter()
                 .any(|other| other.starts_with(r) || r.starts_with(other))
         }) {
-            found.skipped.push(format!(
-                "{}: duplicate, nested, or already included by related package discovery",
-                source.display()
-            ));
+            found.skipped.push(duplicate(&candidate.source));
         } else {
             claimed.extend(spellings);
-            found.groups.insert(source, roots);
+            groups.insert(members, vec![candidate]);
         }
+    }
+    for mut views in groups.into_values() {
+        check()?;
+        views.sort_by_key(|view| std::cmp::Reverse(view.writable.len()));
+        #[cfg(target_os = "linux")]
+        if let Some(cap) = _replacement_cap
+            && views
+                .iter()
+                .any(|view| !view.writable.is_subset(&views[0].writable))
+        {
+            // Only incomparable mount views need a cap-aware plan; their nested mounts can differ.
+            for index in 0..views.len() {
+                check()?;
+                let fits = crate::build::replacement::covers_affected_members(
+                    &views[index].source,
+                    cap,
+                    &cancelled,
+                );
+                check()?;
+                match fits {
+                    Ok(true) => {
+                        views.swap(0, index);
+                        break;
+                    }
+                    Ok(false) => (),
+                    Err(error) => {
+                        views[index].skip_note =
+                            Some(format!("{}; {error}", duplicate(&views[index].source)));
+                    }
+                }
+            }
+        }
+        let selected = views.swap_remove(0);
+        found.groups.insert(selected.source, selected.roots);
+        found.skipped.extend(
+            views
+                .into_iter()
+                .map(|view| view.skip_note.unwrap_or_else(|| duplicate(&view.source))),
+        );
     }
     found.skipped.sort();
     Ok(found)
@@ -469,6 +543,13 @@ impl Collection {
         }
         Ok(())
     }
+}
+
+fn duplicate(source: &Path) -> String {
+    format!(
+        "{}: duplicate, nested, or already included by related package discovery",
+        source.display()
+    )
 }
 
 /// Hold resolved source directories throughout a preview or a confirmed run.

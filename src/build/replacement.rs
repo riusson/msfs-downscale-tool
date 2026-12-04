@@ -99,14 +99,45 @@ struct Review {
     transaction: Transaction,
 }
 
-fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Result<Review> {
-    let (plan, inventory) = crate::planning::snapshot(
+fn replacement_snapshot(
+    roots: &[Root],
+    cap: u32,
+    check: &Check<'_>,
+) -> io::Result<(Plan, Inventory)> {
+    crate::planning::snapshot(
         roots,
         cap,
         |path, _| check().map_err(|_| InventoryError::at("preview cancelled", path)),
         false,
     )
-    .map_err(|e| invalid(e.local_detail()))?;
+    .map_err(|e| invalid(e.local_detail()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn covers_affected_members(
+    source: &Path,
+    cap: u32,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<bool> {
+    let paths = inventory::discover_packages(source).map_err(local)?;
+    let roots = inventory::checked_sources(&paths, &[]).map_err(local)?;
+    let (plan, _) = replacement_snapshot(&roots, cap, &checked(cancelled))?;
+    let mut affected = false;
+    for root in &roots {
+        let rows = &plan.packages[source_id(root).map_err(local)?];
+        if rows.values().any(|r| r.action == TextureAction::Blocked) {
+            return Ok(false);
+        }
+        if rows.values().any(|r| r.action.writes_texture()) {
+            swap::retention_parent(root)?;
+            affected = true;
+        }
+    }
+    Ok(affected)
+}
+
+fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Result<Review> {
+    let (plan, inventory) = replacement_snapshot(roots, cap, check)?;
     let mut transaction = Transaction {
         backup: backup.to_owned(),
         backup_identity: None,
@@ -297,7 +328,11 @@ fn replacement_writable_roots(
         protected,
     )?;
     if writable[2].missing.as_os_str().is_empty() {
-        protect_backups(&writable[2].dir, &replacement_paths(roots, selection))?;
+        protect_backups(
+            &writable[2].dir,
+            &replacement_paths(roots, selection),
+            roots,
+        )?;
     }
     if protected.is_none() {
         crate::workflow::collection::reject_backup_writes(&writable)?;
@@ -311,12 +346,13 @@ fn validate_retention(
     other: &[PathBuf],
     protected: Option<&Guard<'_>>,
 ) -> io::Result<()> {
-    let mut paths = retention_paths(roots);
-    paths.extend_from_slice(other);
-    let writable = inventory::writable_roots(&paths).map_err(local)?;
+    let writable = inventory::writable_roots(other).map_err(local)?;
+    let retention = inventory::writable_roots(&retention_paths(roots)).map_err(local)?;
     inventory::check_disjoint(roots, &writable).map_err(local)?;
+    inventory::check_retention_writes(roots, &writable, &retention).map_err(local)?;
     if let Some(guard) = protected {
-        inventory::check_writes(&guard.protected, &writable).map_err(local)?;
+        inventory::check_retention_writes(&guard.protected, &writable, &retention)
+            .map_err(local)?;
     }
     Ok(())
 }
@@ -334,8 +370,6 @@ fn retention_paths(roots: &[Root]) -> Vec<PathBuf> {
 
 fn replacement_paths(roots: &[Root], selection: &Selection) -> Vec<PathBuf> {
     let mut paths: Vec<_> = roots.iter().map(|r| r.spelling.clone()).collect();
-    #[cfg(target_os = "linux")]
-    paths.extend(retention_paths(roots));
     paths.extend([
         selection.output.clone(),
         selection.output.with_file_name(".msfs-downscale-staging"),
@@ -374,7 +408,7 @@ fn lock(state: &Dir, shared: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn protect_backups(state: &Dir, writes: &[PathBuf]) -> io::Result<()> {
+fn protect_backups(state: &Dir, writes: &[PathBuf], _packages: &[Root]) -> io::Result<()> {
     #[derive(Deserialize)]
     struct Backup {
         backup: PathBuf,
@@ -385,16 +419,23 @@ fn protect_backups(state: &Dir, writes: &[PathBuf]) -> io::Result<()> {
             continue;
         }
         let record: Backup = serde_json::from_reader(io::BufReader::new(state.open(name)?))?;
-        let mut paths = writes.to_vec();
-        paths.push(record.backup.clone());
-        inventory::check_root_pairs(&[], &inventory::writable_roots(&paths).map_err(local)?)
-            .map_err(|e| {
-                invalid(format!(
-                    "protect active backup {}: {}",
-                    record.backup.display(),
-                    e.local_detail()
-                ))
-            })?;
+        let mut writable = inventory::writable_roots(writes).map_err(local)?;
+        writable.push(Root::open(&record.backup, true).map_err(local)?);
+        #[cfg(target_os = "linux")]
+        let result = inventory::check_retention_writes(
+            &[],
+            &writable,
+            &inventory::writable_roots(&retention_paths(_packages)).map_err(local)?,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let result = inventory::check_root_pairs(&[], &writable);
+        result.map_err(|e| {
+            invalid(format!(
+                "protect active backup {}: {}",
+                record.backup.display(),
+                e.local_detail()
+            ))
+        })?;
     }
     Ok(())
 }
@@ -422,11 +463,11 @@ pub(super) fn guard_overlay(
             materialize(state)?
         };
         let guard = lock(&dir, true)?;
-        protect_backups(&dir, writes)?;
+        protect_backups(&dir, writes, &[])?;
         Ok(Some(guard))
     } else {
         if state.missing.as_os_str().is_empty() {
-            protect_backups(&state.dir, writes)?;
+            protect_backups(&state.dir, writes, &[])?;
         }
         Ok(None)
     }
@@ -621,16 +662,17 @@ fn check_group_writes(
     ];
     let writable = inventory::writable_roots(&external).map_err(local)?;
     guard.outside_library(&writable).map_err(local)?;
-    #[cfg(target_os = "linux")]
-    let writable = {
-        // Retention deliberately lives beside the installed package.
-        let mut writable = writable;
-        writable.extend(inventory::writable_roots(&retention_paths(_roots)).map_err(local)?);
-        writable
-    };
     // At activation the first path is the group's own published backup.
     // Its identity and contents are checked separately before installation.
     crate::workflow::collection::reject_backup_writes(&writable[1..])?;
+    #[cfg(target_os = "linux")]
+    {
+        // Retention deliberately lives beside the installed package.
+        let retention = inventory::writable_roots(&retention_paths(_roots)).map_err(local)?;
+        crate::workflow::collection::reject_backup_writes(&retention)?;
+        inventory::check_retention_writes(&guard.protected, &writable, &retention).map_err(local)
+    }
+    #[cfg(not(target_os = "linux"))]
     inventory::check_writes(&guard.protected, &writable).map_err(local)
 }
 
@@ -785,7 +827,7 @@ fn prepare(
         check_group_writes(all, &roots, selection, state_path)?;
     }
     platform::check_directory(state, &state_root)?;
-    protect_backups(state, &replacement_paths(&roots, selection))?;
+    protect_backups(state, &replacement_paths(&roots, selection), &roots)?;
     if active(state, &roots)?.is_some() {
         return Err(invalid(
             "restore the existing replacement before starting another",
@@ -1414,7 +1456,7 @@ fn restore_with_state(
             };
         };
         #[cfg(target_os = "linux")]
-        protect_backups(state, &retention_paths(roots))?;
+        protect_backups(state, &[], roots)?;
         let backups = Root::open(&record.backup, false).map_err(local)?;
         install(
             roots,

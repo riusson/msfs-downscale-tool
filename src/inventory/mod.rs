@@ -11,6 +11,8 @@ pub(crate) mod windows;
 
 pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
+#[cfg(target_os = "linux")]
+pub(crate) use paths::check_retention_writes;
 pub(crate) use paths::folded;
 pub(crate) use paths::{
     Root, check_disjoint, check_root_pairs, check_writes, checked_sources, same_directory,

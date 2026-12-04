@@ -645,18 +645,11 @@ mod tests {
         run_in_bind_namespace(&fixture, "backup_ancestry_through_a_bind_mount");
     }
 
-    #[test]
-    fn replacement_prefers_a_writable_view_and_rechecks_after_remount() {
-        use crate::{build::replacement, synthetic_ktx2::texture};
-        use rustix::mount::{MountFlags, mount, mount_bind_recursive, mount_remount};
-        use std::{io::ErrorKind, os::unix::fs::symlink};
-
+    fn volume_fixture(test: &str) -> Option<Fixture> {
+        use rustix::mount::{MountFlags, mount, mount_bind_recursive};
         let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
-            run_in_bind_namespace(
-                &Fixture::new(),
-                "replacement_prefers_a_writable_view_and_rechecks_after_remount",
-            );
-            return;
+            run_in_bind_namespace(&Fixture::new(), test);
+            return None;
         };
         // A whole filesystem root lets the backing-ancestry check see every parent.
         mount("tmpfs", &root, "tmpfs", MountFlags::empty(), None).unwrap();
@@ -665,7 +658,20 @@ mod tests {
         rustix::process::chroot(&root).unwrap();
         std::env::set_current_dir("/").unwrap();
         fs::create_dir_all(std::env::temp_dir()).unwrap();
-        let fixture = Fixture::new();
+        Some(Fixture::new())
+    }
+
+    #[test]
+    fn replacement_prefers_a_writable_view_and_rechecks_after_remount() {
+        use crate::{build::replacement, synthetic_ktx2::texture};
+        use rustix::mount::{MountFlags, mount_remount};
+        use std::{io::ErrorKind, os::unix::fs::symlink};
+
+        let Some(fixture) =
+            volume_fixture("replacement_prefers_a_writable_view_and_rechecks_after_remount")
+        else {
+            return;
+        };
         let backing = fixture.package(
             "installed/aircraft",
             &[("panel.ktx2", &texture(133, 1024, 4, 2, &[]))],
@@ -731,6 +737,89 @@ mod tests {
         .unwrap();
         assert!(reports[0].starts_with("Completed"), "{reports:?}");
         assert!(preferred.output.join("BACKUP-COMPLETE").is_file());
+    }
+
+    #[test]
+    fn replacement_prefers_a_family_view_covering_the_affected_members() {
+        use crate::{build::replacement, synthetic_ktx2::texture};
+        use rustix::mount::{MountFlags, mount_remount};
+        use std::os::unix::fs::symlink;
+
+        let Some(fixture) =
+            volume_fixture("replacement_prefers_a_family_view_covering_the_affected_members")
+        else {
+            return;
+        };
+        let base = "fnx-aircraft-320";
+        let common = "fnx-aircraft-a32x-common";
+        for (id, title, size) in [(base, "A320", 1024), (common, "A32X Common", 512)] {
+            let package = fixture.package(
+                &format!("installed/{id}"),
+                &[("panel.ktx2", &texture(133, size, 4, 2, &[]))],
+            );
+            let manifest = serde_json::json!({"title":title,"creator":"Fenix Simulations","content_type":"AIRCRAFT","package_version":"1"});
+            fs::write(package.join("manifest.json"), manifest.to_string()).unwrap();
+        }
+        let installed = fixture.0.join("installed");
+        let ro = Path::new("/view");
+        fs::create_dir(ro).unwrap();
+        mount_bind(&installed, ro).unwrap();
+        mount_remount(ro, MountFlags::BIND | MountFlags::RDONLY, "").unwrap();
+        let library = Selection {
+            source: fixture.0.join("library"),
+            output: fixture.0.join("backups"),
+            cap: 512,
+        };
+        let a = library.source.join("a");
+        let z = library.source.join("z");
+        for category in [&a, &z] {
+            fs::create_dir_all(category).unwrap();
+            symlink(ro.join(common), category.join(common)).unwrap();
+        }
+        symlink(ro.join(base), a.join(base)).unwrap();
+        symlink(installed.join(base), z.join(base)).unwrap();
+
+        // The common member is read-only everywhere, but does not need replacing.
+        let discover =
+            |replace| collection::discover_for_preview(&library, replace, || false).unwrap();
+        assert_eq!(discover(true).selections(&library)[0].source, z.join(base));
+        fs::remove_file(a.join(common)).unwrap();
+        symlink(installed.join(common), a.join(common)).unwrap();
+        // Each view now has one writable member. Only z can change the A320.
+        assert_eq!(discover(false).selections(&library)[0].source, a.join(base));
+        let found = discover(true);
+        assert_eq!(found, discover(true));
+        let jobs = found.selections(&library);
+        let [job] = jobs.as_slice() else {
+            panic!("expected one family")
+        };
+        assert_eq!(job.source, z.join(base));
+        assert!(
+            found
+                .skipped
+                .iter()
+                .any(|s| s.starts_with(&a.join(base).display().to_string())
+                    && s.contains("duplicate"))
+        );
+        let preview = replacement::preview(job, || false).unwrap();
+        assert_eq!(preview.packages, [base]);
+        let panel = installed.join(base).join("panel.ktx2");
+        let original = fs::read(&panel).unwrap();
+        let guard = found.guard(&library).unwrap();
+        let reports = replacement::apply_collection(
+            &guard,
+            &[(job.clone(), preview.id)],
+            || false,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(reports[0].starts_with("Completed"), "{reports:?}");
+        assert_ne!(fs::read(&panel).unwrap(), original);
+        assert_eq!(
+            replacement::restore(&job.source, || false).unwrap(),
+            job.output
+        );
+        assert_eq!(fs::read(panel).unwrap(), original);
     }
 
     fn run_in_bind_namespace(fixture: &Fixture, test: &str) {

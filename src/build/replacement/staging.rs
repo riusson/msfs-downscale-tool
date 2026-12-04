@@ -312,7 +312,7 @@ impl Preparation {
             ];
             #[cfg(target_os = "linux")]
             validate_retention(roots, &writes, protected)?;
-            protect_backups(state, &writes)?;
+            protect_backups(state, &writes, roots)?;
             platform::publish(&child, package, &parent.dir, name.as_ref(), || {
                 check()?;
                 let [target, stage, records] = &writable;

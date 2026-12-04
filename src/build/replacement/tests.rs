@@ -56,6 +56,24 @@ fn retention_parent_requires_the_package_and_parent_to_share_a_mount() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn retention_aliases_require_the_same_backing_directory() {
+    let fixture = Fixture::new();
+    let roots = inventory::source_roots(&[
+        fixture.package("group/base", &[]),
+        fixture.package("GROUP/common", &[]),
+    ])
+    .unwrap();
+    let check = || validate_retention(&roots, &[], None);
+    // Both retention names fold alike, but their backing parents are distinct.
+    assert!(check().unwrap_err().to_string().contains("overlap"));
+    for path in retention_paths(&roots) {
+        fs::create_dir(path).unwrap();
+    }
+    assert!(check().unwrap_err().to_string().contains("overlap"));
+}
+
 #[test]
 fn collection_recovery_keeps_alias_views_out_of_the_recovered_package_set() {
     let f = Fixture::new();
@@ -794,6 +812,12 @@ fn active_backup_is_not_an_installation_or_output_workspace() {
         matches!(paths(&bad, &state), Err(e) if e.to_string().contains("protect active backup"))
     );
     let dir = Root::open(&state, false).unwrap();
+    let ordinary = f.0.join("other-work");
+    let writes = [ordinary.clone(), ordinary.join("subdir")];
+    let roots = inventory::source_roots(&s.sources().unwrap()).unwrap();
+    for packages in [&[][..], roots.as_slice()] {
+        assert!(protect_backups(&dir.dir, &writes, packages).is_err());
+    }
     #[cfg(unix)]
     let alias = {
         let alias = f.0.join("alias");
@@ -803,7 +827,7 @@ fn active_backup_is_not_an_installation_or_output_workspace() {
     #[cfg(not(unix))]
     let alias = copy;
     for leaf in ["output", ".msfs-downscale-staging"] {
-        assert!(protect_backups(&dir.dir, &[alias.join(leaf)]).is_err());
+        assert!(protect_backups(&dir.dir, &[alias.join(leaf)], &[]).is_err());
         assert!(!alias.join(leaf).exists());
     }
     restore_with_state(&s.source, || false, &state).unwrap();
