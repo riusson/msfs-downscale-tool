@@ -77,10 +77,23 @@ impl Desktop {
                 if ui.add_enabled(!busy, egui::Button::new("Choose package folder…")).clicked()
                     && let Some(path) = rfd::FileDialog::new().set_title("Choose package folder").pick_folder() {
                     self.source = path;
+                    self.collection = false;
                     self.aircraft = None;
                     self.output_parent = None;
                     self.output.clear();
                     self.start(ui.ctx(), Task::Aircraft);
+                }
+                if ui.add_enabled(!busy, egui::Button::new("Choose Community or add-on library…")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().set_title("Choose Community or a custom add-on library").pick_folder() {
+                    self.source = path;
+                    self.collection = true;
+                    self.aircraft = None;
+                    self.output_parent = None;
+                    self.update_destination();
+                }
+                if self.collection {
+                    ui.label("Preview includes packages in category folders and linked directories.");
+                    if self.output.as_os_str().is_empty() { ui.label("Choose a save location outside this collection before previewing."); }
                 }
                 if let Some(aircraft) = &self.aircraft {
                     ui.heading(&aircraft.selected);
@@ -118,7 +131,7 @@ impl Desktop {
                     let label = if self.replace {"Full backup location"} else {"Pack location"};
                     ui.label(format!("{label}: {}", self.output.display()));
                 }
-                if ui.add_enabled(!busy && self.aircraft.is_some(), egui::Button::new("Change save location…")).clicked()
+                if ui.add_enabled(!busy && (self.collection || self.aircraft.is_some()), egui::Button::new("Change save location…")).clicked()
                     && let Some(dir) = rfd::FileDialog::new().set_title("Choose a save location outside MSFS").pick_folder() {
                     self.output_parent = Some(dir);
                     self.update_destination();
@@ -132,7 +145,7 @@ impl Desktop {
                     ui.label(&review.summary);
                     let names: Vec<_> = review.packages.iter().map(|id| self.aircraft.as_ref()
                         .and_then(|a| a.packages.get(id)).unwrap_or(id).as_str()).collect();
-                    ui.label(format!("Included in this preview: {}", names.join(", ")));
+                    if !names.is_empty() { ui.label(format!("Included in this preview: {}", names.join(", "))); }
                     if !review.blockers.is_empty() {
                         ui.strong("Build blockers");
                         file_rows(ui, &review.blockers, &mut self.blockers_page);
@@ -156,7 +169,15 @@ impl Desktop {
                     ui.label("Close MSFS, disable this texture pack and restart. Verification checks the files on disk; it does not check what MSFS loaded.");
                     if primary(ui, true, "Verify this pack again") { self.start(ui.ctx(), Task::Verify); }
                 } else if let Some(review) = self.review.as_ref().filter(|r| r.blocker.is_none()) {
-                    if self.replace {
+                    if self.collection {
+                        let label = if self.replace {
+                            ui.label("Close MSFS and all add-on updaters. Every affected package will be backed up and verified before installed files are modified.");
+                            "Confirm backups and replace installed textures in all eligible packages"
+                        } else { "Create all reviewed inactive packs" };
+                        if primary(ui, true, label) && let Some(batch) = self.review.take().and_then(|r| r.batch) {
+                            self.start(ui.ctx(), Task::RunCollection(batch));
+                        }
+                    } else if self.replace {
                         ui.label("Close MSFS and the add-on updater. This will modify your installed packages after verifying a full backup.");
                         if primary(ui, true, "Confirm backup and replace installed textures") {
                             self.start(ui.ctx(), Task::Replace(review.id.clone()));
@@ -172,10 +193,14 @@ impl Desktop {
                     }).inner;
                     if create { self.start(ui.ctx(), Task::Build(review.id.clone())); }
                     }
-                } else if primary(ui, self.aircraft.is_some() && !self.output.as_os_str().is_empty(), "Preview changes") {
-                    self.start(ui.ctx(), if self.replace {Task::PreviewReplacement} else {Task::Preview});
+                } else if primary(ui, (self.collection || self.aircraft.is_some()) && !self.output.as_os_str().is_empty(), "Preview changes") {
+                    self.start(ui.ctx(), if self.collection {Task::PreviewCollection(self.replace)} else if self.replace {Task::PreviewReplacement} else {Task::Preview});
                 }
                 ui.separator();
+                if self.collection {
+                    ui.label("To verify an existing pack or restore a replacement, use Choose package folder… and select the original add-on for that group.");
+                    return;
+                }
                 if self.replace {
                     ui.label("To undo a completed or interrupted replacement, close MSFS and select the original add-on folder.");
                     if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Restore originals")).clicked() {

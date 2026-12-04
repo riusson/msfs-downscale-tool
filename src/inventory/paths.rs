@@ -260,6 +260,16 @@ pub(crate) fn check_disjoint(sources: &[Root], writable: &[Root]) -> Result<()> 
 }
 
 pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()> {
+    compare_roots(sources, writable, true)
+}
+
+/// The sources have already been checked against one another. Recheck their
+/// locations against these writes without comparing every two add-ons again.
+pub(crate) fn check_writes(sources: &[Root], writable: &[Root]) -> Result<()> {
+    compare_roots(sources, writable, false)
+}
+
+fn compare_roots(sources: &[Root], writable: &[Root], compare_sources: bool) -> Result<()> {
     let mut seen: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "linux")]
     let mounts = (sources.len() > 1 || !writable.is_empty())
@@ -269,7 +279,11 @@ pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()
     let mut backing: Vec<(&str, PathBuf)> = Vec::new();
     #[cfg(windows)]
     let mut local_roots = Vec::new();
-    for root in sources.iter().chain(writable) {
+    for (root, remember) in writable
+        .iter()
+        .map(|r| (r, true))
+        .chain(sources.iter().map(|r| (r, compare_sources)))
+    {
         root.check_location()?;
         #[cfg(target_os = "linux")]
         if let Some(mounts) = &mounts {
@@ -281,7 +295,9 @@ pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()
                     return Err(InventoryError::new("source or writable roots overlap"));
                 }
             }
-            backing.extend(current);
+            if remember {
+                backing.extend(current);
+            }
         }
         #[cfg(windows)]
         if sources.len() > 1 || !writable.is_empty() {
@@ -291,7 +307,9 @@ pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()
                     return Err(InventoryError::new("source or writable roots overlap"));
                 }
             }
-            local_roots.push(local);
+            if remember {
+                local_roots.push(local);
+            }
         }
         let names = [
             folded_root(&root.spelling)?,
@@ -305,7 +323,9 @@ pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()
                 return Err(InventoryError::new("source or writable roots overlap"));
             }
         }
-        seen.extend(names);
+        if remember {
+            seen.extend(names);
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(mounts) = &mounts {

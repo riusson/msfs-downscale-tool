@@ -36,7 +36,7 @@ fn legacy_dds_resize_uses_dx10_scratch_and_preserves_fourcc() {
     let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
     let dest = f.0.join("out");
     let report = build(
-        &sources,
+        (&sources, None),
         (8, &plan_id(&plan).unwrap()),
         &dest,
         &f.0.join("work"),
@@ -83,7 +83,7 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
     let dest = f.0.join("out");
     let run = |fake| {
         build(
-            &sources,
+            (&sources, None),
             (8, &plan_id(&plan).unwrap()),
             &dest,
             &work,
@@ -176,7 +176,7 @@ fn resize_rejects_changed_payload_after_scan_before_conversion() {
     let dest = f.0.join("out");
     let work = f.0.join("work");
     let err = build(
-        &sources,
+        (&sources, None),
         (8, &plan_id(&plan).unwrap()),
         &dest,
         &work,
@@ -324,7 +324,7 @@ fn bundled_resize_charges_private_storage_and_cleans_up_on_error_and_cancel() {
         let private = RefCell::new(None::<PathBuf>);
         let held = RefCell::new(None);
         let err = build(
-            &sources,
+            (&sources, None),
             (8, &plan_id(&plan).unwrap()),
             &dest,
             &work,
@@ -579,7 +579,7 @@ fn invalid_contributor_priority_stops_build_before_converter_or_staging() {
     let work = f.0.join("work");
     let output = f.0.join("output");
     let err = build(
-        &sources,
+        (&sources, None),
         (8, &plan_id(&plan).unwrap()),
         &output,
         &work,
@@ -749,7 +749,7 @@ fn rejects_blocked_forged_stale_and_low_space_before_staging() {
     assert!(run(&plan).to_string().contains("blocked"));
     plan = plan_aggressive(&sources, 8).unwrap();
     let err = build(
-        &sources,
+        (&sources, None),
         (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
@@ -811,7 +811,7 @@ fn cross_volume_build_stops_before_space_check_or_staging() {
         .join(f.0.file_name().unwrap())
         .join("missing/overlay");
     let error = build(
-        &sources,
+        (&sources, None),
         (8, "unapproved"),
         &dest,
         &work,
@@ -885,7 +885,7 @@ fn root_creation_never_follows_a_redirect_after_disjointness_validation() {
     let work = alias.join("work");
     let logs = safe.join("state/logs");
     let (_, writable) =
-        prepare_roots(std::slice::from_ref(&source), &output, &work, &logs).unwrap();
+        prepare_roots(std::slice::from_ref(&source), &output, &work, &logs, None).unwrap();
     // Retarget an existing ancestor and install a link at a formerly absent component.
     #[cfg(unix)]
     fs::remove_file(&alias).unwrap();
@@ -940,6 +940,7 @@ fn all_writable_paths_reject_a_renameable_ancestor_before_creating_anything() {
             &paths[0],
             &paths[1],
             &paths[2],
+            None,
         )
         .err()
         .unwrap();
@@ -983,7 +984,7 @@ fn fresh_scan_uses_the_preflight_source_when_package_selection_changes() {
     let dest = f.0.join("out");
     let work = f.0.join("work");
     let error = build(
-        sources,
+        (sources, None),
         (8, &approved),
         &dest,
         &work,
@@ -1017,7 +1018,7 @@ fn replaced_source_root_aborts_after_stamps_and_before_publication() {
         let work = f.0.join("work");
         let changed = Cell::new(false);
         let err = build(
-            &sources,
+            (&sources, None),
             (8, &plan_id(&plan).unwrap()),
             &dest,
             &work,
@@ -1093,7 +1094,7 @@ fn writable_directory_handles_do_not_authorize_retargeted_output() {
     let work = f.0.join("work");
     let moved = sources[0].join("moved-parent");
     let err = build(
-        &sources,
+        (&sources, None),
         (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
@@ -1152,7 +1153,7 @@ fn sources_are_guarded_during_the_final_stamp_walk() {
     let anchor = sources[0].join("anchor.cfg");
     let dest = f.0.join("second");
     let result = build(
-        &sources,
+        (&sources, None),
         (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
@@ -1198,7 +1199,7 @@ fn package_swap_during_final_stamps_never_publishes_a_substitute() {
     let work = f.0.join("work");
     let tried = Cell::new(false);
     let result = build(
-        &sources,
+        (&sources, None),
         (plan.max_dimension, &plan_id(&plan).unwrap()),
         &dest,
         &work,
@@ -1251,7 +1252,7 @@ fn cancellation_during_final_stamps_or_before_rename_discards_only_this_stage() 
     for stop in [BuildPhase::CheckingSourceStamp, BuildPhase::BeforePublish] {
         let started_walk = Cell::new(false);
         let error = build(
-            &sources,
+            (&sources, None),
             (plan.max_dimension, &plan_id(&plan).unwrap()),
             &dest,
             &work,

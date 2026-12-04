@@ -293,7 +293,14 @@ fn write_preflight_rejects_reselected_package_folders() {
     let err = guard_overlay(roots, std::slice::from_ref(&s.output), false).unwrap_err();
     assert!(err.to_string().contains("root directory changed"), "{err}");
     assert!(
-        prepare_writable_roots(roots, &s.output, &f.0.join("work"), &f.0.join("state")).is_err()
+        prepare_writable_roots(
+            roots,
+            &s.output,
+            &f.0.join("work"),
+            &f.0.join("state"),
+            None
+        )
+        .is_err()
     );
     assert!(swap::retention(&root).is_err());
     assert!(!swap::retention_path(&s.source).exists());
@@ -313,7 +320,7 @@ fn active_backup_is_not_an_installation_or_output_workspace() {
         cap: 2048,
     };
     assert!(
-        matches!(paths(&bad, &state), Err(e) if e.to_string().contains("protect active backup"))
+        matches!(paths(&bad, &state, None), Err(e) if e.to_string().contains("protect active backup"))
     );
     let dir = Root::open(&state, false).unwrap();
     #[cfg(unix)]

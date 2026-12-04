@@ -3,6 +3,211 @@ use std::cell::Cell;
 use std::fs;
 use std::time::Duration;
 
+fn directory_link(target: &std::path::Path, link: &std::path::Path, junction: bool) {
+    #[cfg(unix)]
+    {
+        let _ = junction;
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    #[cfg(windows)]
+    if junction {
+        let made = std::process::Command::new("pwsh")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "New-Item -ItemType Junction -Path $env:MSFS_LINK -Target $env:MSFS_TARGET -ErrorAction Stop | Out-Null"])
+            .env("MSFS_LINK", link).env("MSFS_TARGET", target).output().unwrap();
+        assert!(
+            made.status.success(),
+            "{}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    } else {
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    }
+}
+
+#[test]
+fn desktop_collection_build_backup_barrier_and_restore() {
+    // Keep active transactions isolated from other GUI tests and the user's state.
+    const CHILD: &str = "MSFS_TEST_COLLECTION";
+    let f = package::Fixture::new();
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::desktop_collection_build_backup_barrier_and_restore",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_STATE_HOME", &f.0)
+            .env("LOCALAPPDATA", &f.0)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let bytes = ktx2::texture(133, 4096, 8, 2, &[]);
+    let first = f.package("Library/category/alpha", &[("same.ktx2", &bytes)]);
+    let second = f.package("Library/bravo", &[("same.ktx2", &bytes)]);
+    for package in [&first, &second] {
+        fs::write(package.join("unlisted.txt"), b"keep me").unwrap();
+    }
+    f.package("Library/category/alpha/must-not-scan", &[]);
+    let bad = f.package("Library/bad", &[]);
+    fs::write(bad.join("layout.json"), b"invalid").unwrap();
+    let library = f.0.join("Library");
+    let community = f.0.join("Community");
+    fs::create_dir(&community).unwrap();
+    directory_link(&first, &community.join("alpha"), false);
+    directory_link(&second, &community.join("bravo"), true);
+    directory_link(&first, &community.join("duplicate"), true);
+    directory_link(&bad, &community.join("bad"), false);
+    directory_link(&library, &library.join("category/cycle"), true);
+    directory_link(&second, &library.join("duplicate"), false);
+    directory_link(&f.0.join("nonexistent"), &library.join("broken"), false);
+    let sel = |source: &std::path::Path, dst: &str| Selection {
+        source: source.into(),
+        output: f.0.join(dst),
+        cap: 2048,
+    };
+    let review = |s: &Selection, replace| {
+        let r = batch::preview(s, replace, &|| false, &|_| {}).unwrap();
+        assert!(
+            r.summary.contains("2 eligible") && r.blocker.is_none(),
+            "{}",
+            r.summary
+        );
+        assert!(
+            r.summary.contains("Skipped")
+                && r.summary.contains("bad")
+                && r.summary.contains("duplicate"),
+            "{}",
+            r.summary
+        );
+        assert!(!r.summary.contains("must-not-scan"));
+        assert!(r.rows.iter().any(|r| r.contains("bravo/same.ktx2")));
+        r.batch.unwrap()
+    };
+    for (source, dest) in [(&community, "linked-packs"), (&library, "library-packs")] {
+        let s = sel(source, dest);
+        let report = review(&s, false).run(&s, &|| false, &|_| {});
+        assert_eq!(
+            report.matches("Completed — inactive pack").count(),
+            2,
+            "{report}"
+        );
+        for dir in fs::read_dir(&s.output)
+            .unwrap()
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        {
+            assert!(
+                dir.path().join("manifest.json").is_file()
+                    && fs::metadata(dir.path().join("same.ktx2")).unwrap().len()
+                        < bytes.len() as u64
+            );
+        }
+        let again = batch::preview(&s, false, &|| false, &|_| {}).unwrap();
+        assert!(again.blocker.is_some() && again.summary.contains("already exists"));
+        for root in [&first, &second] {
+            assert_eq!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
+        }
+    }
+    assert_eq!(
+        fs::canonicalize(community.join("alpha")).unwrap(),
+        fs::canonicalize(&first).unwrap()
+    );
+    assert_eq!(
+        fs::canonicalize(community.join("bravo")).unwrap(),
+        fs::canonicalize(&second).unwrap()
+    );
+
+    // A staging alias into another package must not let either mode write through it.
+    let s = sel(&community, "unsafe");
+    fs::create_dir(&s.output).unwrap();
+    directory_link(&second, &s.output.join(".msfs-downscale-staging"), true);
+    for replace in [false, true] {
+        let r = batch::preview(&s, replace, &|| false, &|_| {}).unwrap();
+        assert!(
+            r.blocker.is_some() && r.summary.contains("overlap"),
+            "{}",
+            r.summary
+        );
+    }
+    let s = sel(&library, "cancelled-packs");
+    let cancel = Cell::new(false);
+    let report = review(&s, false).run(&s, &|| cancel.get(), &|msg| {
+        if msg.starts_with("2 / 2") {
+            cancel.set(true);
+        }
+    });
+    assert_eq!(
+        report.matches("Completed — inactive pack").count(),
+        1,
+        "{report}"
+    );
+    assert!(report.contains("Cancelled"));
+
+    let s = sel(&community, "failed-backups");
+    let injected = Cell::new(false);
+    let report = review(&s, true).run(&s, &|| false, &|msg| {
+        if msg.starts_with("2 / 2") && msg.contains("Verifying published full-folder backup") {
+            for entry in fs::read_dir(&s.output).unwrap().flatten() {
+                let unlisted = entry.path().join("originals/bravo/unlisted.txt");
+                if unlisted.exists() {
+                    fs::write(unlisted, b"tampered").unwrap();
+                    injected.set(true);
+                }
+            }
+        }
+    });
+    assert!(injected.get() && report.contains("Failed"), "{report}");
+    for root in [&first, &second] {
+        assert_eq!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
+    }
+    let s = sel(&community, "verified-backups");
+    let report = review(&s, true).run(&s, &|| false, &|_| {});
+    assert_eq!(report.matches("Completed — backup:").count(), 2, "{report}");
+    for root in [&first, &second] {
+        assert_ne!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
+        let backup = msfs_downscale::build::replacement::restore(root, || false).unwrap();
+        assert_eq!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
+        assert_eq!(
+            fs::read(
+                backup
+                    .join("originals")
+                    .join(root.file_name().unwrap())
+                    .join("unlisted.txt")
+            )
+            .unwrap(),
+            b"keep me"
+        );
+    }
+    let s = sel(&community, "interrupted-replacement");
+    let stop = Cell::new(false);
+    let report = review(&s, true).run(&s, &|| stop.get(), &|msg| {
+        if msg.starts_with("2 / 2")
+            && msg.contains("Checking the published backup and installed targets")
+        {
+            stop.set(true);
+        }
+    });
+    assert_eq!(report.matches("Completed — backup:").count(), 1, "{report}");
+    assert!(report.contains("Cancelled"));
+    let mut changed = 0;
+    for root in [&first, &second] {
+        if fs::read(root.join("same.ktx2")).unwrap() != bytes {
+            changed += 1;
+            msfs_downscale::build::replacement::restore(root, || false).unwrap();
+        }
+        assert_eq!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
+    }
+    assert_eq!(changed, 1);
+}
+
 #[cfg(all(windows, feature = "bundled-texconv"))]
 #[test]
 fn packaged_notices_include_the_converter_library_and_font_credits() {

@@ -349,7 +349,7 @@ pub fn log_directory() -> io::Result<PathBuf> {
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
     let logs = log_directory()?;
-    let (held_sources, _) = prepare_roots(sources, destination, work, &logs)?;
+    let (held_sources, _) = prepare_roots(sources, destination, work, &logs, None)?;
     replacement::guard_overlay(
         &held_sources,
         &[destination.into(), work.into(), logs],
@@ -363,10 +363,11 @@ fn prepare_roots(
     destination: &Path,
     work: &Path,
     logs: &Path,
+    protected: Option<&[Root]>,
 ) -> io::Result<(Vec<Root>, [Root; 3])> {
     let held_sources =
         inventory::source_roots(sources).map_err(|e| invalid_input(e.local_detail()))?;
-    let writable = prepare_writable_roots(&held_sources, destination, work, logs)?;
+    let writable = prepare_writable_roots(&held_sources, destination, work, logs, protected)?;
     Ok((held_sources, writable))
 }
 
@@ -375,10 +376,14 @@ fn prepare_writable_roots(
     destination: &Path,
     work: &Path,
     logs: &Path,
+    protected: Option<&[Root]>,
 ) -> io::Result<[Root; 3]> {
     let open = |p| Root::open(p, true).map_err(|e| invalid_input(e.local_detail()));
     let writable = [open(destination)?, open(work)?, open(logs)?];
     inventory::check_disjoint(sources, &writable).map_err(|e| invalid_input(e.local_detail()))?;
+    if let Some(all) = protected {
+        inventory::check_writes(all, &writable).map_err(local)?;
+    }
     let [output, work, _] = &writable;
     let absolute = &output.spelling;
     if sources
@@ -537,11 +542,30 @@ pub(crate) fn build_with_progress(
     checkpoint: impl Fn(BuildPhase) -> bool,
 ) -> io::Result<BuildReport> {
     build(
-        sources,
+        (sources, None),
         (max_dimension, expected_id),
         destination,
         work,
         || ConverterInput::detect(texconv),
+        checkpoint,
+        platform::available,
+    )
+}
+
+pub(crate) fn build_in_collection(
+    sources: &[PathBuf],
+    protected: &[Root],
+    approved: (u32, &str),
+    destination: &Path,
+    work: &Path,
+    checkpoint: impl Fn(BuildPhase) -> bool,
+) -> io::Result<BuildReport> {
+    build(
+        (sources, Some(protected)),
+        approved,
+        destination,
+        work,
+        || ConverterInput::detect(None),
         checkpoint,
         platform::available,
     )
@@ -557,7 +581,7 @@ pub enum BuildPhase {
 }
 
 fn build(
-    sources: &[PathBuf],
+    (sources, protected): (&[PathBuf], Option<&[Root]>),
     (max_dimension, expected_id): (u32, &str),
     destination: &Path,
     work: &Path,
@@ -567,13 +591,31 @@ fn build(
 ) -> io::Result<BuildReport> {
     let log_path = log_directory()?;
     let (held_sources, [parent_root, work_root, logs_root]) =
-        prepare_roots(sources, destination, work, &log_path)?;
+        prepare_roots(sources, destination, work, &log_path, protected)?;
     let writable = [destination.to_owned(), work.to_owned(), log_path.clone()];
+    let protected_roots = protected.unwrap_or(&held_sources);
+    if protected.is_some()
+        && held_sources.iter().any(|r| {
+            !protected_roots
+                .iter()
+                .any(|p| r.existing.starts_with(&p.existing))
+        })
+    {
+        return Err(invalid_input(
+            "package link changed; preview the collection again",
+        ));
+    }
     let name = destination
         .file_name()
         .ok_or_else(|| invalid("missing destination name"))?;
-    let recheck_roots =
-        || inventory::check_disjoint(&held_sources, &inventory::writable_roots(&writable)?);
+    let recheck_roots = || {
+        if protected.is_some() {
+            for root in &held_sources {
+                root.check_location()?;
+            }
+        }
+        inventory::check_writes(protected_roots, &inventory::writable_roots(&writable)?)
+    };
     let check = |checkpoint| {
         if cancelled(checkpoint) {
             Err(io::Error::other("build cancelled"))
@@ -613,7 +655,7 @@ fn build(
     }
     check(BuildPhase::Staging)?;
     recheck_roots().map_err(local)?;
-    let _backup_guard = replacement::guard_overlay(&held_sources, &writable, true)?;
+    let _backup_guard = replacement::guard_overlay(protected_roots, &writable, true)?;
     let work = materialize(&work_root)?;
     let parent = materialize(&parent_root)?;
     recheck_roots().map_err(local)?;
@@ -624,7 +666,7 @@ fn build(
         available: available(&work)?,
     };
     let converter = if let Some(input) = converter {
-        Some(input.prepare(&held_sources, &work, |dir, exe| {
+        Some(input.prepare(protected_roots, &work, |dir, exe| {
             #[cfg(windows)]
             let path = crate::inventory::windows::final_path(
                 &dir.try_clone()?.into_std_file(),

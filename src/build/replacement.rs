@@ -252,19 +252,30 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
     })
 }
 
-fn paths(selection: &Selection, state: &Path) -> io::Result<(Vec<Root>, [Root; 3])> {
+fn paths(
+    selection: &Selection,
+    state: &Path,
+    protected: Option<&[Root]>,
+) -> io::Result<(Vec<Root>, [Root; 3])> {
+    let roots = inventory::source_roots(&selection.sources()?).map_err(local)?;
+    let writable = replacement_writable_roots(&roots, selection, state, protected)?;
+    Ok((roots, writable))
+}
+
+fn replacement_writable_roots(
+    roots: &[Root],
+    selection: &Selection,
+    state: &Path,
+    protected: Option<&[Root]>,
+) -> io::Result<[Root; 3]> {
     let work = selection.output.with_file_name(".msfs-downscale-staging");
-    let sources = selection.sources()?;
-    let result = prepare_roots(&sources, &selection.output, &work, state)?;
+    let writable = prepare_writable_roots(roots, &selection.output, &work, state, protected)?;
     #[cfg(target_os = "linux")]
-    validate_retention(
-        &result.0,
-        &[selection.output.clone(), work, state.to_owned()],
-    )?;
-    if result.1[2].missing.as_os_str().is_empty() {
-        protect_backups(&result.1[2].dir, &replacement_paths(&result.0, selection))?;
+    validate_retention(roots, &[selection.output.clone(), work, state.to_owned()])?;
+    if writable[2].missing.as_os_str().is_empty() {
+        protect_backups(&writable[2].dir, &replacement_paths(roots, selection))?;
     }
-    Ok(result)
+    Ok(writable)
 }
 
 #[cfg(target_os = "linux")]
@@ -300,7 +311,7 @@ pub fn preview(
     selection: &Selection,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<ReplacementPreview> {
-    let (roots, [parent, _, _]) = paths(selection, &state_path()?)?;
+    let (roots, [parent, _, _]) = paths(selection, &state_path()?, None)?;
     let backup = parent.existing.join(parent.missing).join(
         selection
             .output
@@ -360,7 +371,7 @@ pub(super) fn guard_overlay(
 ) -> io::Result<Option<File>> {
     let mut writable = vec![Root::open(&state_path()?, true).map_err(local)?];
     writable.extend(inventory::writable_roots(writes).map_err(local)?);
-    inventory::check_disjoint(sources, &writable).map_err(local)?;
+    inventory::check_writes(sources, &writable).map_err(local)?;
     let state = &writable[0];
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state.existing, &state.dir)?;
@@ -436,19 +447,221 @@ fn apply_with_state(
     available: impl Fn(&Dir) -> io::Result<u64>,
 ) -> io::Result<()> {
     let check = checked(&cancelled);
-    let (roots, [parent, work, state]) = paths(selection, state_path)?;
-    let state_root = state;
+    let (roots, writable) = paths(selection, state_path, None)?;
+    let state = materialize(&writable[2])?;
+    let _lock = lock(&state, false)?;
+    let prepared = prepare(
+        (selection, reviewed),
+        (roots, writable),
+        &check,
+        &progress,
+        (state_path, &state),
+        available,
+        None,
+    )?;
+    prepared.finish(&state, &check, &progress, &|| Ok(()))
+}
+
+struct Prepared {
+    roots: Vec<Root>,
+    backup: Dir,
+    stage: Dir,
+    transaction: Transaction,
+    record_name: String,
+    cleanup: staging::Cleanup,
+}
+
+impl Prepared {
+    fn finish(
+        self,
+        state: &Dir,
+        check: &Check<'_>,
+        progress: &dyn Fn(&'static str),
+        verify_remaining_backups: &Check<'_>,
+    ) -> io::Result<()> {
+        progress("Checking the published backup and installed targets…");
+        let result = install(
+            &self.roots,
+            &self.transaction,
+            &self.backup,
+            Some(Installation {
+                stage: &self.stage,
+                progress,
+                verify_remaining_backups,
+            }),
+            check,
+            state,
+            &self.record_name,
+        );
+        drop(self.stage);
+        self.cleanup.finish(result, state, &self.roots)
+    }
+
+    fn discard(self, state: &Dir, result: io::Result<()>) -> io::Result<()> {
+        drop(self.stage);
+        self.cleanup.finish(result, state, &self.roots)
+    }
+}
+
+pub(crate) fn check_collection_paths(protected: &[Root], selection: &Selection) -> io::Result<()> {
+    let roots = inventory::checked_sources(&selection.sources()?, &[]).map_err(local)?;
+    check_group_writes(protected, &roots, selection, &state_path()?)
+}
+
+fn check_group_writes(
+    protected: &[Root],
+    _roots: &[Root],
+    selection: &Selection,
+    state: &Path,
+) -> io::Result<()> {
+    let writes = [
+        selection.output.clone(),
+        selection.output.with_file_name(".msfs-downscale-staging"),
+        state.to_owned(),
+    ];
+    #[cfg(target_os = "linux")]
+    let writes = [writes.as_slice(), &retention_paths(_roots)].concat();
+    inventory::check_writes(
+        protected,
+        &inventory::writable_roots(&writes).map_err(local)?,
+    )
+    .map_err(local)
+}
+
+/// Prepare independent restore records under one lock. The first install's
+/// pre-write checkpoint also verifies every other group's published backup.
+pub fn apply_collection(
+    guard: &crate::workflow::collection::Guard<'_>,
+    jobs: &[(Selection, String)],
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(usize, &str),
+) -> io::Result<Vec<String>> {
+    let check = checked(&cancelled);
+    let state_path = state_path()?;
+    let state_root = Root::open(&state_path, true).map_err(local)?;
+    let protected = guard.protected.as_slice();
+    inventory::check_writes(protected, std::slice::from_ref(&state_root)).map_err(local)?;
+    #[cfg(target_os = "linux")]
+    platform::check_writable_ancestry(&state_root.existing, &state_root.dir)?;
+    check()?;
     let state = materialize(&state_root)?;
     let _lock = lock(&state, false)?;
-    protect_backups(&state, &replacement_paths(&roots, selection))?;
-    if active(&state, &roots)?.is_some() {
+    let mut pending = std::collections::VecDeque::new();
+    let mut reports = vec![None; jobs.len()];
+    let failed = |error: io::Error| {
+        format!(
+            "{} — {error}",
+            if cancelled() { "Cancelled" } else { "Failed" }
+        )
+    };
+    let mut stopped = false;
+    for (i, (selection, id)) in jobs.iter().enumerate() {
+        let result = check()
+            .and_then(|_| guard.collection.check_group(selection))
+            .and_then(|_| {
+                let held = paths(selection, &state_path, Some(protected))?;
+                prepare(
+                    (selection, id),
+                    held,
+                    &check,
+                    &|msg| progress(i, msg),
+                    (&state_path, &state),
+                    platform::available,
+                    Some(protected),
+                )
+            });
+        match result {
+            Ok(group) => pending.push_back((i, group)),
+            Err(error) => {
+                reports[i] = Some(failed(error));
+                stopped = true;
+                break;
+            }
+        }
+    }
+    // Keep handles to every published backup until the first pre-write check.
+    while let Some((i, group)) = pending.pop_front() {
+        let failed_index = std::cell::Cell::new(i);
+        let result = if stopped || cancelled() {
+            group.discard(&state, Ok(()))
+        } else {
+            let (selection, _) = &jobs[i];
+            let ready = guard.collection.check_group(selection).and_then(|_| {
+                platform::check_directory(&state, &state_root)?;
+                check_group_writes(protected, &group.roots, selection, &state_path)?;
+                for (id, pkg) in &group.transaction.packages {
+                    let root = installed_root(&group.roots, id, pkg)?;
+                    root.check_location().map_err(local)?;
+                    ensure_tree(&root.dir, &pkg.originals, None, &check)?;
+                }
+                Ok(())
+            });
+            let barrier = || {
+                if i == 0 {
+                    for (n, later) in &pending {
+                        progress(
+                            *n,
+                            "Verifying published full-folder backup before batch installation…",
+                        );
+                        verify_backup(&later.backup, &later.transaction, &check)
+                            .inspect_err(|_| failed_index.set(*n))?;
+                    }
+                }
+                Ok(())
+            };
+            match ready {
+                Ok(()) => group
+                    .finish(&state, &check, &|msg| progress(i, msg), &barrier)
+                    .map(|_| {
+                        reports[i] = Some(format!(
+                            "Completed — backup: {}",
+                            selection.output.display()
+                        ));
+                    }),
+                Err(error) => group.discard(&state, Err(error)),
+            }
+        };
+        if let Err(error) = result {
+            reports[failed_index.get()] = Some(format!(
+                "{}. For interrupted installed writes, select the original package and Restore originals.",
+                failed(error)
+            ));
+            stopped = true;
+        }
+    }
+    let skipped = if cancelled() {
+        "Cancelled"
+    } else {
+        "Skipped — another group failed"
+    };
+    Ok(reports
+        .into_iter()
+        .map(|r| r.unwrap_or_else(|| skipped.into()))
+        .collect())
+}
+
+fn prepare(
+    (selection, reviewed): (&Selection, &str),
+    (roots, [parent, work, state_root]): (Vec<Root>, [Root; 3]),
+    check: &Check<'_>,
+    progress: &dyn Fn(&'static str),
+    (state_path, state): (&Path, &Dir),
+    available: impl Fn(&Dir) -> io::Result<u64>,
+    protected: Option<&[Root]>,
+) -> io::Result<Prepared> {
+    if let Some(all) = protected {
+        check_group_writes(all, &roots, selection, state_path)?;
+    }
+    platform::check_directory(state, &state_root)?;
+    protect_backups(state, &replacement_paths(&roots, selection))?;
+    if active(state, &roots)?.is_some() {
         return Err(invalid(
             "restore the existing replacement before starting another",
         ));
     }
-    if staging::recover(&state, state_path, &roots, &check)? {
+    if staging::recover(state, state_path, &roots, check, protected)? {
         // Recovery may just have published the backup at this selection's destination.
-        paths(selection, state_path)?;
+        replacement_writable_roots(&roots, selection, state_path, protected)?;
     }
     let name = selection
         .output
@@ -460,7 +673,7 @@ fn apply_with_state(
         plan,
         inventory,
         mut transaction,
-    } = review(&roots, &backup_path, selection.cap, &check)?;
+    } = review(&roots, &backup_path, selection.cap, check)?;
     if preview.id != reviewed {
         return Err(invalid(
             "replacement selection or source changed; preview again",
@@ -481,8 +694,8 @@ fn apply_with_state(
     .check("full backups and staging")?;
     progress("Backing up every file in the affected package folders…");
     let prep_name = format!("{}.preparing", preview.id);
-    staging::run(
-        &state,
+    let ((published, stage), cleanup) = staging::prepare(
+        state,
         &prep_name,
         &roots,
         &work,
@@ -531,8 +744,10 @@ fn apply_with_state(
             };
             output_space.check("staged replacement files")?;
             let converter = if preview.converter_bytes > 0 {
-                Some(
-                    ConverterInput::detect(None)?.prepare(&roots, &work, |dir, exe| {
+                Some(ConverterInput::detect(None)?.prepare(
+                    protected.unwrap_or(&roots),
+                    &work,
+                    |dir, exe| {
                         check_resize_space(
                             &output_space,
                             Space {
@@ -543,8 +758,8 @@ fn apply_with_state(
                             exe,
                             platform::volume_id(dir)? == platform::volume_id(&work)?,
                         )
-                    })?,
-                )
+                    },
+                )?)
             } else {
                 None
             };
@@ -603,38 +818,36 @@ fn apply_with_state(
             }
             check()?;
             transaction.backup_identity = Some(identity(&backup)?);
-            staging::publish(&state, Path::new(&prep_name), || {
+            staging::publish(state, Path::new(&prep_name), || {
                 platform::publish(pending, backup, &parent, name, || {
                     check()?;
                     for root in &roots {
                         root.check_location().map_err(local)?;
                     }
                     platform::check_directory(&work, &work_root)?;
-                    platform::check_directory(&state, &state_root)?;
+                    platform::check_directory(state, &state_root)?;
                     platform::check_directory(&parent, &parent_root)
                 })?;
                 sync_dir(pending)?;
                 sync_dir(&parent)?;
                 check()
             })?;
-            let record_name = format!("{}.json", preview.id);
             let published = directory(
                 &parent,
                 name.to_str()
                     .ok_or_else(|| invalid("invalid backup name"))?,
             )?;
-            progress("Checking the published backup and installed targets…");
-            install(
-                &roots,
-                &transaction,
-                &published,
-                Some((&stage, &progress)),
-                &check,
-                &state,
-                &record_name,
-            )
+            Ok((published, stage))
         },
-    )
+    )?;
+    Ok(Prepared {
+        roots,
+        backup: published,
+        stage,
+        transaction,
+        record_name: format!("{}.json", preview.id),
+        cleanup,
+    })
 }
 
 fn stage_package(
@@ -804,47 +1017,57 @@ fn installed_root<'a>(roots: &'a [Root], id: &str, pkg: &Package) -> io::Result<
     Ok(root)
 }
 
+fn check_backup(backups: &Dir, record: &Transaction) -> io::Result<()> {
+    if record
+        .backup_identity
+        .as_ref()
+        .is_some_and(|expected| identity(backups).as_ref().ok() != Some(expected))
+        || !inventory::same_directory(backups, &record.backup)?
+    {
+        return Err(invalid("published backup folder was replaced or moved"));
+    }
+    Ok(())
+}
+
+fn verify_backup(backups: &Dir, record: &Transaction, check: &Check<'_>) -> io::Result<()> {
+    check_backup(backups, record)?;
+    for (id, pkg) in &record.packages {
+        context(
+            ensure_tree(
+                &directory(backups, &format!("originals/{id}"))?,
+                &pkg.originals,
+                None,
+                check,
+            ),
+            id,
+        )?;
+    }
+    check_backup(backups, record)
+}
+
+struct Installation<'a> {
+    stage: &'a Dir,
+    progress: &'a dyn Fn(&'static str),
+    verify_remaining_backups: &'a Check<'a>,
+}
+
 fn install(
     roots: &[Root],
     record: &Transaction,
     backups: &Dir,
-    stage: Option<(&Dir, &dyn Fn(&'static str))>,
+    stage: Option<Installation<'_>>,
     check: &Check<'_>,
     state: &Dir,
     record_name: &str,
 ) -> io::Result<()> {
     let mut jobs = vec![];
-    if let Some(expected) = &record.backup_identity
-        && &identity(backups)? != expected
-    {
-        return Err(invalid("published backup folder was replaced"));
-    }
-    let check_backup = || {
-        if !inventory::same_directory(backups, &record.backup)? {
-            return Err(invalid("published backup moved"));
-        }
-        Ok(())
-    };
+    let check_backup = || check_backup(backups, record);
     check_backup()?;
     let journal = swap::Journal {
         state,
         name: format!("{record_name}.swap"),
     };
-    let verify_backup = || {
-        check_backup()?;
-        for (id, pkg) in &record.packages {
-            context(
-                ensure_tree(
-                    &directory(backups, &format!("originals/{id}"))?,
-                    &pkg.originals,
-                    None,
-                    check,
-                ),
-                id,
-            )?;
-        }
-        check_backup()
-    };
+    let verify_backup = || verify_backup(backups, record, check);
     if stage.is_none() {
         for (id, pkg) in &record.packages {
             installed_root(roots, id, pkg)?;
@@ -944,12 +1167,15 @@ fn install(
         };
         *used = used.saturating_add(growth);
     }
-    if let Some((_, progress)) = stage {
-        progress("Preflight passed. Recording the replacement before installed writes…");
+    if let Some(installation) = &stage {
+        (installation.progress)(
+            "Preflight passed. Recording the replacement before installed writes…",
+        );
         check()?;
+        (installation.verify_remaining_backups)()?;
         verify_backup()?;
         write_record(state, record_name, record)?;
-        progress("Applying verified files. If interrupted, use Restore originals.");
+        (installation.progress)("Applying verified files. If interrupted, use Restore originals.");
     }
     check()?;
     for root in roots {
@@ -970,8 +1196,9 @@ fn install(
             let pkg = directory(backups, &format!("originals/{}", job.package))?;
             regular(&directory(&pkg, parent_path)?, name)
         };
-        let input = match stage {
-            Some((stage, _)) => stage
+        let input = match &stage {
+            Some(installation) => installation
+                .stage
                 .open_dir(job.package)?
                 .open(job.staged_path)?
                 .into_std(),
@@ -1037,7 +1264,7 @@ fn restore_with_state(
     let check = checked(&cancelled);
     with_recovery_state(source, state_path, |roots, state, active| {
         let Some((name, record)) = active else {
-            return if staging::recover(state, state_path, roots, &check)? {
+            return if staging::recover(state, state_path, roots, &check, None)? {
                 Ok(RestoreOutcome::CleanedPreparation)
             } else {
                 Err(invalid("no active replacement for this package"))
@@ -1050,7 +1277,7 @@ fn restore_with_state(
         staging::mark_cleanup_only(state, &name)?;
         state.remove_file(&name)?;
         sync_dir(state)?;
-        let cleanup_pending = staging::recover(state, state_path, roots, &check)
+        let cleanup_pending = staging::recover(state, state_path, roots, &check, None)
             .err()
             .map(|e| e.to_string());
         Ok(RestoreOutcome::Restored {

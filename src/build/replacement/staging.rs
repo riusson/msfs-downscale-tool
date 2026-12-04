@@ -48,7 +48,34 @@ pub(super) fn expected_digest(transaction: &Transaction) -> io::Result<String> {
     tree_digest(&entries)
 }
 
-pub(super) fn run<T>(
+pub(super) struct Cleanup {
+    record: Preparation,
+    name: PathBuf,
+}
+
+impl Cleanup {
+    pub(super) fn finish<T>(
+        self,
+        result: io::Result<T>,
+        state: &Dir,
+        roots: &[Root],
+    ) -> io::Result<T> {
+        if let Err(cleanup) = self.record.cleanup(state, &self.name, roots) {
+            let location = self.record.parent.join(&self.record.child);
+            let warning = format!(
+                "staging cleanup pending at {}: {cleanup}",
+                location.display()
+            );
+            return Err(match result {
+                Err(error) => io::Error::new(error.kind(), format!("{error}; {warning}")),
+                Ok(_) => io::Error::other(warning),
+            });
+        }
+        result
+    }
+}
+
+pub(super) fn prepare<T>(
     state: &Dir,
     name: &str,
     roots: &[Root],
@@ -56,7 +83,7 @@ pub(super) fn run<T>(
     parent: PathBuf,
     (backup_path, backup_parent, tree_sha256): (&Path, &Dir, String),
     operation: impl FnOnce(&Dir) -> io::Result<T>,
-) -> io::Result<T> {
+) -> io::Result<(T, Cleanup)> {
     let temp = private_temp_dir(work)?;
     #[cfg(unix)]
     rustix::fs::mkdirat(&*temp, "package", rustix::fs::Mode::RWXU)?;
@@ -103,20 +130,14 @@ pub(super) fn run<T>(
     } else {
         Path::new(name)
     };
-    if let Err(cleanup) = record.cleanup(state, name, roots) {
-        let location = record.parent.join(&record.child);
-        let warning = format!(
-            "staging cleanup pending at {}: {cleanup}",
-            location.display()
-        );
-        return match result {
-            Err(error) => Err(io::Error::new(error.kind(), format!("{error}; {warning}"))),
-            Ok(_) => Err(io::Error::other(format!(
-                "installed replacement completed; {warning}"
-            ))),
-        };
+    let cleanup = Cleanup {
+        record,
+        name: name.to_owned(),
+    };
+    match result {
+        Ok(value) => Ok((value, cleanup)),
+        Err(error) => cleanup.finish(Err(error), state, roots),
     }
-    result
 }
 
 // After recording intent, recovery can finish the no-overwrite rename but
@@ -228,7 +249,7 @@ impl Preparation {
                 return Ok(());
             };
             let [target, stage, records] =
-                prepare_writable_roots(roots, &dest.path, &self.parent, state_path)?;
+                prepare_writable_roots(roots, &dest.path, &self.parent, state_path, None)?;
             let writes = [
                 dest.path.clone(),
                 self.parent.clone(),
@@ -435,6 +456,7 @@ pub(super) fn recover(
     state_path: &Path,
     roots: &[Root],
     check: &Check<'_>,
+    protected: Option<&[Root]>,
 ) -> io::Result<bool> {
     let mut cleaned = false;
     for entry in state.entries()? {
@@ -451,6 +473,7 @@ pub(super) fn recover(
             &name.display().to_string(),
         )?;
         if roots.iter().any(|r| record.sources.contains(&r.existing)) {
+            let roots = protected.unwrap_or(roots);
             if matches!(
                 name.extension().and_then(|s| s.to_str()),
                 Some("publishing" | "published")

@@ -13,8 +13,8 @@ pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
 pub(crate) use paths::folded;
 pub(crate) use paths::{
-    Root, check_disjoint, check_root_pairs, checked_sources, same_directory, source_roots,
-    writable_roots,
+    Root, check_disjoint, check_root_pairs, check_writes, checked_sources, same_directory,
+    source_roots, writable_roots,
 };
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 
