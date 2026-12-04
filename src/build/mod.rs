@@ -1,5 +1,6 @@
 //! Build an inactive local bundle from an approved Aggressive preview.
 mod platform;
+pub mod replacement;
 
 use crate::converter::{Converter, ConverterInput, ResizeSource};
 use crate::formats::dds::Dds;
@@ -347,7 +348,9 @@ pub fn log_directory() -> io::Result<PathBuf> {
 
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
-    prepare_roots(sources, destination, work, &log_directory()?).map(|_| ())
+    let logs = log_directory()?;
+    prepare_roots(sources, destination, work, &logs)?;
+    replacement::guard_overlay(sources, &[destination.into(), work.into(), logs], false).map(|_| ())
 }
 
 fn prepare_roots(
@@ -590,6 +593,7 @@ fn build(
     }
     check(BuildPhase::Staging)?;
     recheck_roots().map_err(local)?;
+    let _backup_guard = replacement::guard_overlay(sources, &writable, true)?;
     let work = materialize(&work_root)?;
     let parent = materialize(&parent_root)?;
     recheck_roots().map_err(local)?;
@@ -753,6 +757,22 @@ fn write_textures(
     converter: Option<&Converter>,
     check: impl Fn() -> io::Result<()>,
 ) -> io::Result<(u64, BTreeMap<String, String>)> {
+    let (layout, resized) =
+        stage_textures(sources, fresh, inventory, output, stage, converter, check)?;
+    let total = layout.iter().map(|e| e.size).sum();
+    write_json(output, "layout.json", &json!({ "content": layout }))?;
+    Ok((total, resized))
+}
+
+fn stage_textures<'a>(
+    sources: &[Root],
+    fresh: &'a Plan,
+    inventory: &'a Inventory,
+    output: &Dir,
+    stage: &Dir,
+    converter: Option<&Converter>,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<(Vec<LayoutEntry<'a>>, BTreeMap<String, String>)> {
     let mut resized = BTreeMap::new();
     let mut layout = Vec::new();
     for source in sources {
@@ -802,9 +822,7 @@ fn write_textures(
         }
     }
     layout.sort_unstable_by_key(|e| e.path);
-    let total = layout.iter().map(|e| e.size).sum();
-    write_json(output, "layout.json", &json!({ "content": layout }))?;
-    Ok((total, resized))
+    Ok((layout, resized))
 }
 
 pub(crate) fn planned_manifest(

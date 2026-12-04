@@ -1,6 +1,7 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
 mod discovery;
 pub use discovery::discover_packages;
+pub(crate) use discovery::{is_optional_member, optional_family};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 mod mapping;
@@ -10,9 +11,10 @@ pub(crate) mod windows;
 
 pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
-#[cfg(windows)]
 pub(crate) use paths::folded;
-pub(crate) use paths::{Root, check_disjoint, checked_sources, same_directory, writable_roots};
+pub(crate) use paths::{
+    Root, check_disjoint, check_root_pairs, checked_sources, same_directory, writable_roots,
+};
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 
 use crate::models::{
@@ -89,7 +91,28 @@ struct Manifest {
 }
 #[derive(Deserialize)]
 struct Layout {
-    content: Vec<LayoutEntry>,
+    content: Vec<Object<LayoutEntry>>,
+}
+// Serde's derived struct decoder also accepts positional arrays. Package
+// metadata uses named fields (including in each layout row).
+struct Object<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with named fields")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Visitor(std::marker::PhantomData))
+    }
 }
 #[derive(Deserialize)]
 struct LayoutEntry {
@@ -120,12 +143,14 @@ fn parse_manifest_fields<T: serde::de::DeserializeOwned>(text: &str) -> Result<T
 }
 
 fn parse_layout(bytes: &[u8]) -> Result<Layout> {
-    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).map_err(|_| {
-        InventoryError::at(
-            "invalid package JSON or missing required field",
-            "layout.json",
-        )
-    })
+    serde_json::from_slice::<Object<Layout>>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+        .map(|layout| layout.0)
+        .map_err(|_| {
+            InventoryError::at(
+                "invalid package JSON or missing required field",
+                "layout.json",
+            )
+        })
 }
 
 #[derive(PartialEq, Eq)]
@@ -430,7 +455,7 @@ impl<'a> Package<'a> {
             ));
         }
         let mut paths = BTreeMap::new();
-        for entry in &layout.content {
+        for Object(entry) in &layout.content {
             validate_virtual_path(&entry.path)?;
             let key = paths::folded(&entry.path);
             if paths.contains_key(&key)
@@ -453,7 +478,7 @@ impl<'a> Package<'a> {
             }
         }
         let mut missing = BTreeSet::new();
-        for entry in layout.content {
+        for Object(entry) in layout.content {
             let stamp = match Stamp::read(root, &entry.path) {
                 Err(error) if error.reason == SOURCE_NOT_FOUND => {
                     if stamps.contains_key(&entry.path) {

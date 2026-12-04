@@ -158,16 +158,32 @@ pub(super) fn publish(
     name: &OsStr,
     before_rename: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    use rustix::fs::{RenameFlags, renameat_with};
     before_rename()?;
     check_child(stage, "package", &output)?;
-    Ok(renameat_with(
-        stage,
-        "package",
-        parent,
-        name,
-        RenameFlags::NOREPLACE,
-    )?)
+    rename_new(stage, "package".as_ref(), parent, name)
+}
+
+pub(super) fn rename_new(from: &Dir, old: &OsStr, to: &Dir, new: &OsStr) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{RenameFlags, renameat_with};
+        Ok(renameat_with(from, old, to, new, RenameFlags::NOREPLACE)?)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let from = wide_path(from, old)?;
+        let to = wide_path(to, new)?;
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (from, old, to, new);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -185,7 +201,7 @@ pub(super) fn publish(
 }
 
 #[cfg(windows)]
-fn wide_path(dir: &Dir, child: &OsStr) -> io::Result<Vec<u16>> {
+pub(super) fn wide_path(dir: &Dir, child: &OsStr) -> io::Result<Vec<u16>> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_DOS;
     let path =

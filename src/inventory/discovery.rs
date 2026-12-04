@@ -7,6 +7,26 @@ const A320: &str = "fnx-aircraft-320";
 const COMMON: &str = "fnx-aircraft-a32x-common";
 const EXPANSION: &str = "fnx-aircraft-319-321";
 
+pub(crate) fn optional_family(
+    roots: &[super::Root],
+) -> Option<([&super::Root; 2], Option<&super::Root>)> {
+    if !is_family(roots) {
+        return None;
+    }
+    let find = |id: &str| {
+        roots.iter().find(|r| {
+            r.spelling
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case(id))
+        })
+    };
+    Some(([find(A320)?, find(COMMON)?], find(EXPANSION)))
+}
+
+pub(crate) fn is_optional_member(id: &str) -> bool {
+    id.eq_ignore_ascii_case(EXPANSION)
+}
+
 fn member_id(name: &str) -> Option<&'static str> {
     [A320, COMMON, EXPANSION]
         .into_iter()
