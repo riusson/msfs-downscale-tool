@@ -14,6 +14,8 @@ use std::time::SystemTime;
 
 type Check<'a> = dyn Fn() -> io::Result<()> + 'a;
 
+const BACKUP_COMPLETE: &[u8] = b"All original package folders verified.\n";
+
 pub struct ReplacementPreview {
     pub id: String,
     pub rows: Vec<String>,
@@ -444,7 +446,7 @@ fn apply_with_state(
             "restore the existing replacement before starting another",
         ));
     }
-    if staging::recover(&state, state_path, &roots)? {
+    if staging::recover(&state, state_path, &roots, &check)? {
         // Recovery may just have published the backup at this selection's destination.
         paths(selection, state_path)?;
     }
@@ -485,7 +487,11 @@ fn apply_with_state(
         &roots,
         &work,
         work_root.existing.join(&work_root.missing),
-        (&backup_path, &parent),
+        (
+            &backup_path,
+            &parent,
+            staging::expected_digest(&transaction)?,
+        ),
         |pending| {
             let backup = pending.open_dir("package")?;
             backup.create_dir("originals")?;
@@ -512,11 +518,7 @@ fn apply_with_state(
                     id,
                 )?;
             }
-            write_bytes(
-                &backup,
-                "BACKUP-COMPLETE",
-                b"All original package folders verified.\n",
-            )?;
+            write_bytes(&backup, "BACKUP-COMPLETE", BACKUP_COMPLETE)?;
             sync_dir(&originals)?;
             drop(originals);
             sync_dir(&backup)?;
@@ -1032,9 +1034,10 @@ fn restore_with_state(
     cancelled: impl Fn() -> bool,
     state_path: &Path,
 ) -> io::Result<RestoreOutcome> {
+    let check = checked(&cancelled);
     with_recovery_state(source, state_path, |roots, state, active| {
         let Some((name, record)) = active else {
-            return if staging::recover(state, state_path, roots)? {
+            return if staging::recover(state, state_path, roots, &check)? {
                 Ok(RestoreOutcome::CleanedPreparation)
             } else {
                 Err(invalid("no active replacement for this package"))
@@ -1043,19 +1046,11 @@ fn restore_with_state(
         #[cfg(target_os = "linux")]
         protect_backups(state, &retention_paths(roots))?;
         let backups = Root::open(&record.backup, false).map_err(local)?;
-        install(
-            roots,
-            &record,
-            &backups.dir,
-            None,
-            &checked(&cancelled),
-            state,
-            &name,
-        )?;
+        install(roots, &record, &backups.dir, None, &check, state, &name)?;
         staging::preserve_legacy_backup(state, &name)?;
         state.remove_file(&name)?;
         sync_dir(state)?;
-        let cleanup_pending = staging::recover(state, state_path, roots)
+        let cleanup_pending = staging::recover(state, state_path, roots, &check)
             .err()
             .map(|e| e.to_string());
         Ok(RestoreOutcome::Restored {

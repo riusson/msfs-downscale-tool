@@ -18,6 +18,34 @@ struct Preparation {
 struct Destination {
     path: PathBuf,
     parent_id: String,
+    #[serde(default)]
+    tree_sha256: Option<String>,
+}
+
+fn tree_digest(entries: &impl Serialize) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, entries)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+// Use the reviewed originals, not a second scan that could bless changed files.
+pub(super) fn expected_digest(transaction: &Transaction) -> io::Result<String> {
+    let marker = Content {
+        size: BACKUP_COMPLETE.len() as u64,
+        hash: format!("{:x}", Sha256::digest(BACKUP_COMPLETE)),
+    };
+    let mut entries = BTreeMap::from([
+        ("BACKUP-COMPLETE".to_owned(), Some(&marker)),
+        ("originals".to_owned(), None),
+    ]);
+    for (id, pkg) in &transaction.packages {
+        let root = format!("originals/{id}");
+        for (path, content) in &pkg.originals {
+            entries.insert(format!("{root}/{path}"), content.as_ref());
+        }
+        entries.insert(root, None);
+    }
+    tree_digest(&entries)
 }
 
 pub(super) fn run<T>(
@@ -26,7 +54,7 @@ pub(super) fn run<T>(
     roots: &[Root],
     work: &Dir,
     parent: PathBuf,
-    backup: (&Path, &Dir),
+    (backup_path, backup_parent, tree_sha256): (&Path, &Dir, String),
     operation: impl FnOnce(&Dir) -> io::Result<T>,
 ) -> io::Result<T> {
     let temp = private_temp_dir(work)?;
@@ -44,8 +72,9 @@ pub(super) fn run<T>(
         backup_id: identity(&temp.open_dir("package")?)?,
         textures_id: identity(&temp.open_dir("textures")?)?,
         destination: Some(Destination {
-            path: backup.0.to_owned(),
-            parent_id: identity(backup.1)?,
+            path: backup_path.to_owned(),
+            parent_id: identity(backup_parent)?,
+            tree_sha256: Some(tree_sha256),
         }),
     };
     sync_dir(&temp)?;
@@ -64,7 +93,7 @@ pub(super) fn run<T>(
             error.kind(),
             format!(
                 "{error}; backup publication pending at {}; use Restore originals",
-                backup.0.display()
+                backup_path.display()
             ),
         ));
     }
@@ -146,9 +175,26 @@ impl Preparation {
         roots: &[Root],
         state: &Dir,
         state_path: &Path,
+        check: &Check<'_>,
     ) -> io::Result<()> {
-        let work = self.open_work(roots)?;
-        let child = self.open_child(&work.dir)?;
+        let Some(expected) = &dest.tree_sha256 else {
+            return Err(invalid(
+                "legacy publication record has no backup digest; preserving staging and destination",
+            ));
+        };
+        let verify = |candidate: &Dir| {
+            if identity(candidate)? != self.backup_id {
+                return Err(invalid(
+                    "backup directory was replaced; preserving staging and destination",
+                ));
+            }
+            if tree_digest(&tree(candidate, None, check)?)? != *expected {
+                return Err(invalid(
+                    "backup contents changed; preserving staging and destination",
+                ));
+            }
+            Ok(())
+        };
         let parent_path = dest
             .path
             .parent()
@@ -162,41 +208,38 @@ impl Preparation {
         if parent.existing != parent_path || identity(&parent.dir)? != dest.parent_id {
             return Err(invalid("backup destination parent was replaced"));
         }
-        let staged = dir_entry_exists(&child, Path::new("package"))?;
-        let published = dir_entry_exists(&parent.dir, Path::new(name))?;
-        match (staged, published) {
-            (true, false) => {
-                let package = directory(&child, "package")?;
-                if identity(&package)? != self.backup_id {
-                    return Err(invalid("staged backup was replaced"));
-                }
-                let sources: Vec<_> = roots.iter().map(|r| r.spelling.clone()).collect();
-                let (_, [target, stage, records]) =
-                    prepare_roots(&sources, &dest.path, &self.parent, state_path)?;
-                let writes = [
-                    dest.path.clone(),
-                    self.parent.clone(),
-                    state_path.to_owned(),
-                ];
-                #[cfg(target_os = "linux")]
-                validate_retention(roots, &writes)?;
-                protect_backups(state, &writes)?;
-                platform::publish(&child, package, &parent.dir, name.as_ref(), || {
-                    platform::check_directory(&parent.dir, &target)?;
-                    platform::check_directory(&work.dir, &stage)?;
-                    platform::check_directory(state, &records)?;
-                    drop(self.open_child(&work.dir)?);
-                    Ok(())
-                })?;
-            }
-            (false, true) if identity(&directory(&parent.dir, name)?)? == self.backup_id => (),
-            _ => {
-                return Err(invalid(
-                    "cannot identify the sole verified backup; preserving staging and destination",
-                ));
-            }
+        if !dir_entry_exists(&parent.dir, Path::new(name))? {
+            let work = self.open_work(roots)?;
+            let child = self.open_child(&work.dir)?;
+            let package = directory(&child, "package")?;
+            verify(&package)?;
+            let sources: Vec<_> = roots.iter().map(|r| r.spelling.clone()).collect();
+            let (_, [target, stage, records]) =
+                prepare_roots(&sources, &dest.path, &self.parent, state_path)?;
+            let writes = [
+                dest.path.clone(),
+                self.parent.clone(),
+                state_path.to_owned(),
+            ];
+            #[cfg(target_os = "linux")]
+            validate_retention(roots, &writes)?;
+            protect_backups(state, &writes)?;
+            platform::publish(&child, package, &parent.dir, name.as_ref(), || {
+                check()?;
+                platform::check_directory(&parent.dir, &target)?;
+                platform::check_directory(&work.dir, &stage)?;
+                platform::check_directory(state, &records)?;
+                drop(self.open_child(&work.dir)?);
+                Ok(())
+            })?;
+            sync_dir(&child)?;
         }
-        sync_dir(&child)?;
+        let published = directory(&parent.dir, name)?;
+        verify(&published)?;
+        platform::check_directory(&parent.dir, &parent)?;
+        if identity(&directory(&parent.dir, name)?)? != self.backup_id {
+            return Err(invalid("published backup moved during verification"));
+        }
         sync_dir(&parent.dir)
     }
 
@@ -204,11 +247,13 @@ impl Preparation {
         let work = self.open_work(roots)?;
         match self.open_child(&work.dir) {
             Ok(dir) => {
-                let published = name.extension().is_some_and(|ext| ext == "published")
-                    || dir_entry_exists(state, &name.with_extension("json"))?;
+                let published = matches!(
+                    name.extension().and_then(|s| s.to_str()),
+                    Some("publishing" | "published")
+                ) || dir_entry_exists(state, &name.with_extension("json"))?;
                 for (child, expected) in [
-                    ("textures", &self.textures_id),
                     ("package", &self.backup_id),
+                    ("textures", &self.textures_id),
                 ] {
                     if !dir_entry_exists(&dir, Path::new(child))? {
                         continue;
@@ -228,7 +273,9 @@ impl Preparation {
                 drop(self.open_child(&work.dir)?);
                 work.dir.remove_dir(&self.child)?;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && !dir_entry_exists(&work.dir, Path::new(&self.child))? => {}
             Err(e) => return Err(e),
         }
         sync_dir(&work.dir)?;
@@ -281,7 +328,12 @@ fn empty_owned_directory(dir: &Dir, backup_id: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn recover(state: &Dir, state_path: &Path, roots: &[Root]) -> io::Result<bool> {
+pub(super) fn recover(
+    state: &Dir,
+    state_path: &Path,
+    roots: &[Root],
+    check: &Check<'_>,
+) -> io::Result<bool> {
     let mut cleaned = false;
     for entry in state.entries()? {
         let name = entry?.file_name();
@@ -297,27 +349,20 @@ pub(super) fn recover(state: &Dir, state_path: &Path, roots: &[Root]) -> io::Res
             &name.display().to_string(),
         )?;
         if roots.iter().any(|r| record.sources.contains(&r.existing)) {
-            let published;
-            let name = if name.extension().is_some_and(|ext| ext == "publishing") {
+            if name.extension().is_some_and(|ext| ext == "publishing") {
                 let dest = record
                     .destination
                     .as_ref()
                     .ok_or_else(|| invalid("missing publication destination"))?;
                 context(
-                    record.finish_publication(dest, roots, state, state_path),
+                    record.finish_publication(dest, roots, state, state_path, check),
                     &format!(
                         "{} -> {}",
                         record.parent.join(&record.child).display(),
                         dest.path.display()
                     ),
                 )?;
-                published = name.with_extension("published");
-                state.rename(name, state, &published)?;
-                sync_dir(state)?;
-                published.as_path()
-            } else {
-                name
-            };
+            }
             context(
                 record.cleanup(state, name, roots),
                 &record.parent.join(&record.child).display().to_string(),

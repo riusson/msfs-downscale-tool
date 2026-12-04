@@ -1053,12 +1053,29 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
             ));
             assert!(!s.output.exists());
         } else if matches!(mode, "before-rename" | "after-rename") {
+            let intent = fs::read_dir(&state)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "publishing"))
+                .unwrap();
+            let record = fs::read(&intent).unwrap();
+            let mut legacy: serde_json::Value = serde_json::from_slice(&record).unwrap();
+            let workspace = work.join(legacy["child"].as_str().unwrap());
+            legacy["destination"]
+                .as_object_mut()
+                .unwrap()
+                .remove("tree_sha256");
+            fs::write(&intent, legacy.to_string()).unwrap();
+            let recover = || restore_with_state(&s.source, || false, &state);
+            assert!(
+                recover()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no backup digest")
+            );
+            assert!(intent.is_file());
+            fs::write(&intent, &record).unwrap();
             let verified = if mode == "before-rename" {
-                let staged = fs::read_dir(&work)
-                    .unwrap()
-                    .map(|e| e.unwrap().path().join("package"))
-                    .find(|p| p.is_dir())
-                    .unwrap();
                 fs::create_dir(&s.output).unwrap();
                 fs::write(s.output.join("sentinel"), b"keep").unwrap();
                 let error = restore_with_state(&s.source, || false, &state)
@@ -1072,11 +1089,38 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                 );
                 assert_eq!(fs::read(s.output.join("sentinel")).unwrap(), b"keep");
                 fs::rename(&s.output, f.0.join("unrelated-destination")).unwrap();
-                staged
+                workspace.join("package")
             } else {
                 s.output.clone()
             };
             let id = identity(&Root::open(&verified, false).unwrap().dir).unwrap();
+            let texture = verified.join("originals/aircraft/panel.ktx2");
+            let expect_mismatch = || {
+                let error = recover().unwrap_err();
+                assert!(
+                    error.to_string().contains("backup contents changed"),
+                    "{error}"
+                );
+                assert_eq!(fs::read(&intent).unwrap(), record);
+                assert_eq!(s.output.exists(), mode == "after-rename");
+                assert!(workspace.join("textures").is_dir());
+                assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), bytes);
+            };
+            fs::remove_file(&texture).unwrap();
+            expect_mismatch();
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            fs::write(&texture, changed).unwrap();
+            expect_mismatch();
+            fs::write(&texture, &bytes).unwrap();
+            let extra = verified.join("unrecorded-directory");
+            fs::create_dir(&extra).unwrap();
+            expect_mismatch();
+            fs::remove_dir(extra).unwrap();
+            let marker = verified.join("BACKUP-COMPLETE");
+            fs::write(&marker, b"incorrect marker").unwrap();
+            expect_mismatch();
+            fs::write(marker, BACKUP_COMPLETE).unwrap();
             if mode == "before-rename" {
                 let p = preview(&s, || false).unwrap();
                 let error = apply_with_state(
@@ -1090,11 +1134,21 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                 .unwrap_err();
                 assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
             } else {
+                let moved = f.0.join("moved-workspace");
+                fs::rename(&workspace, &moved).unwrap();
+                fs::create_dir(&workspace).unwrap();
+                fs::write(workspace.join("sentinel"), b"unrelated").unwrap();
+                assert!(recover().unwrap_err().to_string().contains("replaced"));
+                assert_eq!(fs::read(workspace.join("sentinel")).unwrap(), b"unrelated");
+                assert!(intent.is_file());
+                fs::rename(&workspace, f.0.join("unrelated-workspace")).unwrap();
                 assert!(matches!(
-                    restore_with_state(&s.source, || false, &state).unwrap(),
+                    recover().unwrap(),
                     RestoreOutcome::CleanedPreparation
                 ));
+                assert!(moved.join("textures/aircraft/panel.ktx2").is_file());
             }
+            assert!(!intent.exists());
             assert_eq!(
                 identity(&Root::open(&s.output, false).unwrap().dir).unwrap(),
                 id
