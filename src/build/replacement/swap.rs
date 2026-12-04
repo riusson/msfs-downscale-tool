@@ -382,7 +382,7 @@ impl Journal<'_> {
         input: File,
         restoring: bool,
         check: &Check<'_>,
-        check_backup: &Check<'_>,
+        check_backup: impl FnOnce() -> io::Result<Option<File>>,
     ) -> io::Result<()> {
         let (parent_path, name) = job
             .installed_path
@@ -436,15 +436,17 @@ impl Journal<'_> {
         }
         pending.preparing = false;
         write_record(self.state, &self.name, &pending)?;
+        check()?;
+        // On Windows this handle also denies writes and deletion through the exchange.
+        let backup_file = check_backup()?;
         if identity(&scratch)? != pending.scratch_id
             || !inventory::same_directory(&parent, &job.root.existing.join(parent_path))?
         {
             return Err(invalid("installed or recovery directory changed"));
         }
-        check()?;
-        check_backup()?;
         files::single_link(&regular(&parent, name)?)?;
         exchange(&parent, name, &scratch)?;
+        drop(backup_file);
         sync_dir(&scratch)?;
         sync_dir(&parent)?;
         drop(scratch);

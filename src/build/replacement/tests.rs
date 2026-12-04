@@ -104,8 +104,16 @@ fn backup_and_recovery_follow_the_reviewed_folders_and_file_hashes() {
         .to_string()
         .contains("restore the existing")
     );
+    let layout_alias = f.0.join("original-layout-alias");
+    fs::hard_link(&layout, &layout_alias).unwrap();
     restore_with_state(&s.source, || false, &state).unwrap();
     assert_eq!(read(&other), original);
+    assert_eq!(read(&layout), before_layout);
+    assert_eq!(
+        files::file_identity(&File::open(&layout).unwrap()).unwrap(),
+        files::file_identity(&File::open(&layout_alias).unwrap()).unwrap()
+    );
+    fs::remove_file(layout_alias).unwrap();
     assert!(backup.exists());
 
     apply(&s, &|| false).unwrap();
@@ -293,7 +301,11 @@ fn active_backup_is_not_an_installation_or_output_workspace() {
 
 #[test]
 fn published_backup_must_still_be_the_verified_tree() {
-    for substitute in [false, true] {
+    for (phase, substitute, path) in [
+        ("Checking the published backup", true, ""),
+        ("Checking the published backup", false, "unlisted/note"),
+        ("Preflight passed", false, "panel.ktx2"),
+    ] {
         let f = Fixture::new();
         let mut s = selection(&f);
         let state = f.0.join("state");
@@ -305,7 +317,7 @@ fn published_backup_must_still_be_the_verified_tree() {
             &p.id,
             || false,
             |msg| {
-                if !msg.starts_with("Checking the published backup") {
+                if !msg.starts_with(phase) {
                     return;
                 }
                 if substitute {
@@ -319,7 +331,7 @@ fn published_backup_must_still_be_the_verified_tree() {
                     fs::create_dir(&s.output).unwrap();
                 } else {
                     fs::write(
-                        s.output.join("originals/aircraft/unlisted/note"),
+                        s.output.join("originals/aircraft").join(path),
                         b"altered backup",
                     )
                     .unwrap();
@@ -343,6 +355,38 @@ fn published_backup_must_still_be_the_verified_tree() {
         } else {
             result.unwrap();
         }
+    }
+}
+
+#[test]
+fn backup_edits_after_the_first_swap_are_not_reported_as_success() {
+    for path in ["panel.ktx2", "unlisted/note"] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let panel = s.source.join("panel.ktx2");
+        let first = s.source.join("other.ktx2");
+        let original = fs::read(&panel).unwrap();
+        let edited = s.output.join("originals/aircraft").join(path);
+        let saved = fs::read(s.source.join(path)).unwrap();
+        let changed = Cell::new(false);
+        let inject = || {
+            if !changed.get() && fs::metadata(&first).unwrap().len() != original.len() as u64 {
+                fs::write(&edited, b"corrupt").unwrap();
+                changed.set(true);
+            }
+            false
+        };
+        let p = preview(&s, || false).unwrap();
+        let error =
+            apply_with_state(&s, &p.id, inject, |_| {}, &state, platform::available).unwrap_err();
+        assert!(changed.get() && error.to_string().contains(path), "{error}");
+        assert!(state.join(format!("{}.json", p.id)).is_file());
+        assert_eq!(fs::read(&panel).unwrap() == original, path == "panel.ktx2");
+        fs::write(edited, saved).unwrap();
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), original);
+        assert_eq!(fs::read(&panel).unwrap(), original);
     }
 }
 
@@ -881,6 +925,19 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         let original_len = fs::metadata(s.source.join("panel.ktx2")).unwrap().len();
         let interrupt = || {
             let staging = s.output.with_file_name(".msfs-downscale-staging");
+            if matches!(mode.as_str(), "before-rename" | "after-rename")
+                && state.read_dir().is_ok_and(|mut entries| {
+                    entries.any(|e| {
+                        e.unwrap()
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "publishing")
+                    })
+                })
+                && s.output.exists() == (mode == "after-rename")
+            {
+                stop();
+            }
             let staged_before_publication = mode == "stage"
                 && !s.output.exists()
                 && fs::read_dir(staging).is_ok_and(|mut dirs| {
@@ -931,6 +988,8 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
     }
     for mode in [
         "stage",
+        "before-rename",
+        "after-rename",
         "before-active",
         "active",
         "swapped",
@@ -993,6 +1052,75 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                 RestoreOutcome::CleanedPreparation
             ));
             assert!(!s.output.exists());
+        } else if matches!(mode, "before-rename" | "after-rename") {
+            let verified = if mode == "before-rename" {
+                let staged = fs::read_dir(&work)
+                    .unwrap()
+                    .map(|e| e.unwrap().path().join("package"))
+                    .find(|p| p.is_dir())
+                    .unwrap();
+                fs::create_dir(&s.output).unwrap();
+                fs::write(s.output.join("sentinel"), b"keep").unwrap();
+                let error = restore_with_state(&s.source, || false, &state)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("preserving") && error.contains(&s.output.display().to_string()),
+                    "{error}"
+                );
+                assert_eq!(fs::read(s.output.join("sentinel")).unwrap(), b"keep");
+                fs::rename(&s.output, f.0.join("unrelated-destination")).unwrap();
+                staged
+            } else {
+                s.output.clone()
+            };
+            let id = identity(&Root::open(&verified, false).unwrap().dir).unwrap();
+            if mode == "before-rename" {
+                let p = preview(&s, || false).unwrap();
+                let error = apply_with_state(
+                    &s,
+                    &p.id,
+                    || false,
+                    |_| panic!("retry must stop before staging"),
+                    &state,
+                    platform::available,
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+            } else {
+                assert!(matches!(
+                    restore_with_state(&s.source, || false, &state).unwrap(),
+                    RestoreOutcome::CleanedPreparation
+                ));
+            }
+            assert_eq!(
+                identity(&Root::open(&s.output, false).unwrap().dir).unwrap(),
+                id
+            );
+            assert_eq!(
+                fs::read(s.output.join("originals/aircraft/panel.ktx2")).unwrap(),
+                bytes
+            );
+            assert_eq!(
+                fs::read(s.source.join("layout.json")).unwrap(),
+                original_layout
+            );
+            let fresh = Selection {
+                source: s.source.clone(),
+                output: f.0.join("fresh"),
+                cap: s.cap,
+            };
+            let preview = preview(&fresh, || false).unwrap();
+            apply_with_state(
+                &fresh,
+                &preview.id,
+                || false,
+                |_| {},
+                &state,
+                platform::available,
+            )
+            .unwrap();
+            restore_with_state(&s.source, || false, &state).unwrap();
         } else if mode == "before-active" || mode == "active" {
             let active = fs::read_dir(&state)
                 .unwrap()
@@ -1008,6 +1136,10 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                     .map(|e| e.unwrap().path())
                     .find(|p| p.extension().is_some_and(|x| x == "published"))
                     .unwrap();
+                let mut legacy: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+                legacy.as_object_mut().unwrap().remove("destination");
+                fs::write(&entry, legacy.to_string()).unwrap();
                 fs::rename(&entry, entry.with_extension("preparing")).unwrap();
                 let path = entry.with_extension("json");
                 let mut record: serde_json::Value =

@@ -444,7 +444,10 @@ fn apply_with_state(
             "restore the existing replacement before starting another",
         ));
     }
-    staging::recover(&state, &roots)?;
+    if staging::recover(&state, state_path, &roots)? {
+        // Recovery may just have published the backup at this selection's destination.
+        paths(selection, state_path)?;
+    }
     let name = selection
         .output
         .file_name()
@@ -482,6 +485,7 @@ fn apply_with_state(
         &roots,
         &work,
         work_root.existing.join(&work_root.missing),
+        (&backup_path, &parent),
         |pending| {
             let backup = pending.open_dir("package")?;
             backup.create_dir("originals")?;
@@ -606,9 +610,11 @@ fn apply_with_state(
                     platform::check_directory(&work, &work_root)?;
                     platform::check_directory(&state, &state_root)?;
                     platform::check_directory(&parent, &parent_root)
-                })
+                })?;
+                sync_dir(pending)?;
+                sync_dir(&parent)?;
+                check()
             })?;
-            sync_dir(&parent)?;
             let record_name = format!("{}.json", preview.id);
             let published = directory(
                 &parent,
@@ -822,19 +828,26 @@ fn install(
         state,
         name: format!("{record_name}.swap"),
     };
-    for (id, pkg) in &record.packages {
-        installed_root(roots, id, pkg)?;
-        context(
-            ensure_tree(
-                &directory(backups, &format!("originals/{id}"))?,
-                &pkg.originals,
-                None,
-                check,
-            ),
-            id,
-        )?;
-    }
+    let verify_backup = || {
+        check_backup()?;
+        for (id, pkg) in &record.packages {
+            context(
+                ensure_tree(
+                    &directory(backups, &format!("originals/{id}"))?,
+                    &pkg.originals,
+                    None,
+                    check,
+                ),
+                id,
+            )?;
+        }
+        check_backup()
+    };
     if stage.is_none() {
+        for (id, pkg) in &record.packages {
+            installed_root(roots, id, pkg)?;
+        }
+        verify_backup()?;
         journal.recover(roots, record, check)?;
     }
     for (id, pkg) in &record.packages {
@@ -880,8 +893,11 @@ fn install(
                 directory(&root.dir, parent)
                     .and_then(|dir| regular(&dir, name))
                     .and_then(|file| {
-                        files::single_link(&file)?;
-                        copy_hash(file, io::sink(), check)
+                        let current = copy_hash(file.try_clone()?, io::sink(), check)?;
+                        if stage.is_some() || (current != *after && current == *before) {
+                            files::single_link(&file)?;
+                        }
+                        Ok(current)
                     }),
                 &format!("{id}/{path}"),
             )?;
@@ -929,7 +945,7 @@ fn install(
     if let Some((_, progress)) = stage {
         progress("Preflight passed. Recording the replacement before installed writes…");
         check()?;
-        check_backup()?;
+        verify_backup()?;
         write_record(state, record_name, record)?;
         progress("Applying verified files. If interrupted, use Restore originals.");
     }
@@ -948,22 +964,42 @@ fn install(
             .installed_path
             .rsplit_once('/')
             .unwrap_or(("", job.installed_path));
+        let backed_up_file = || {
+            let pkg = directory(backups, &format!("originals/{}", job.package))?;
+            regular(&directory(&pkg, parent_path)?, name)
+        };
         let input = match stage {
             Some((stage, _)) => stage
                 .open_dir(job.package)?
                 .open(job.staged_path)?
                 .into_std(),
-            None => {
-                let pkg = directory(backups, &format!("originals/{}", job.package))?;
-                regular(&directory(&pkg, parent_path)?, name)?
-            }
+            None => backed_up_file()?,
+        };
+        let check_swap_backup = || {
+            let original = if stage.is_some() {
+                let file = backed_up_file()?;
+                if copy_hash(file.try_clone()?, io::sink(), check)? != *job.before
+                    || files::file_identity(&file)? != files::file_identity(&backed_up_file()?)?
+                {
+                    return Err(invalid("backed-up original changed before replacement"));
+                }
+                Some(file)
+            } else {
+                None
+            };
+            check_backup()?;
+            Ok(original)
         };
         context(
-            journal.replace(&job, input, stage.is_none(), check, &check_backup),
+            journal.replace(&job, input, stage.is_none(), check, check_swap_backup),
             &format!("{}/{}", job.package, job.installed_path),
         )?;
     }
-    check_backup()
+    if stage.is_some() {
+        verify_backup()
+    } else {
+        check_backup()
+    }
 }
 
 pub fn restore(source: &Path, cancelled: impl Fn() -> bool) -> io::Result<PathBuf> {
@@ -998,7 +1034,7 @@ fn restore_with_state(
 ) -> io::Result<RestoreOutcome> {
     with_recovery_state(source, state_path, |roots, state, active| {
         let Some((name, record)) = active else {
-            return if staging::recover(state, roots)? {
+            return if staging::recover(state, state_path, roots)? {
                 Ok(RestoreOutcome::CleanedPreparation)
             } else {
                 Err(invalid("no active replacement for this package"))
@@ -1019,7 +1055,9 @@ fn restore_with_state(
         staging::preserve_legacy_backup(state, &name)?;
         state.remove_file(&name)?;
         sync_dir(state)?;
-        let cleanup_pending = staging::recover(state, roots).err().map(|e| e.to_string());
+        let cleanup_pending = staging::recover(state, state_path, roots)
+            .err()
+            .map(|e| e.to_string());
         Ok(RestoreOutcome::Restored {
             backup: record.backup,
             cleanup_pending,
