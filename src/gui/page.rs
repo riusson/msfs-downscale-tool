@@ -182,10 +182,10 @@ impl Desktop {
                         self.start(ui.ctx(), Task::Restore);
                     }
                     if let Some(id) = self.retirement.clone() {
-                        if primary(ui, !busy, "Confirm retirement for the reinstalled folders") {
+                        if primary(ui, !busy, "Confirm retirement for the reviewed folders") {
                             self.start(ui.ctx(), Task::Retire(id));
                         }
-                    } else if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Review previous replacement after reinstall")).clicked() {
+                    } else if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Review previous replacement after reinstall or expansion removal")).clicked() {
                         self.start(ui.ctx(), Task::ReviewRetirement);
                     }
                     return;

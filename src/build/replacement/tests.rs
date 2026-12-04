@@ -291,6 +291,160 @@ fn active_backup_is_not_an_installation_or_output_workspace() {
     restore_with_state(&s.source, || false, &state).unwrap();
 }
 
+#[test]
+fn published_backup_must_still_be_the_verified_tree() {
+    for substitute in [false, true] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let original = fs::read(s.source.join("panel.ktx2")).unwrap();
+        let p = preview(&s, || false).unwrap();
+        let changed = Cell::new(false);
+        let result = apply_with_state(
+            &s,
+            &p.id,
+            || false,
+            |msg| {
+                if !msg.starts_with("Applying verified") {
+                    return;
+                }
+                if substitute {
+                    if let Err(e) = fs::rename(&s.output, f.0.join("moved")) {
+                        #[cfg(windows)]
+                        if matches!(e.raw_os_error(), Some(5 | 32)) {
+                            return;
+                        }
+                        panic!("{e}");
+                    }
+                    fs::create_dir(&s.output).unwrap();
+                } else {
+                    fs::write(
+                        s.output.join("originals/aircraft/unlisted/note"),
+                        b"altered backup",
+                    )
+                    .unwrap();
+                }
+                changed.set(true);
+            },
+            &state,
+            platform::available,
+        );
+        if changed.get() {
+            assert!(result.is_err());
+            for path in ["panel.ktx2", "other.ktx2"] {
+                assert_eq!(fs::read(s.source.join(path)).unwrap(), original);
+            }
+            assert!(state.join(format!("{}.json", p.id)).exists());
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn listed_manifest_total_uses_exact_serialized_size() {
+    for field in [json!("0000000000"), json!(0)] {
+        let f = Fixture::new();
+        let bytes = texture(133, 4096, 8, 2, &[]);
+        let source = f.package("aircraft", &[("p.ktx2", &bytes)]);
+        let s = Selection {
+            source,
+            output: f.0.join("backup"),
+            cap: 2048,
+        };
+        let manifest = s.source.join("manifest.json");
+        let mut value = json!({"package_version":"1","total_package_size":field});
+        loop {
+            let size = value.to_string().len() + bytes.len();
+            let total = if field.is_string() {
+                json!(format!("{size:010}"))
+            } else {
+                json!(size)
+            };
+            if value["total_package_size"] == total {
+                break;
+            }
+            value["total_package_size"] = total;
+        }
+        let original = value.to_string();
+        fs::write(&manifest, &original).unwrap();
+        crate::synthetic_package::layout(
+            &s.source,
+            &[
+                ("manifest.json", original.len() as u64),
+                ("p.ktx2", bytes.len() as u64),
+            ],
+        );
+        let layout = s.source.join("layout.json");
+        let old_layout = fs::read(&layout).unwrap();
+        let p = preview(&s, || false).unwrap();
+        let state = f.0.join("state");
+        apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+        let new_manifest = fs::read(&manifest).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&new_manifest).unwrap();
+        let layout_doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout).unwrap()).unwrap();
+        let rows = layout_doc["content"].as_array().unwrap();
+        assert_eq!(rows[0]["size"], new_manifest.len());
+        let total: u64 = rows.iter().map(|r| r["size"].as_u64().unwrap()).sum();
+        if field.is_string() {
+            assert_eq!(total, 4314);
+            assert_eq!(doc["total_package_size"], format!("{total:010}"));
+        } else {
+            assert!(total < 10000 && value["total_package_size"].as_u64().unwrap() >= 10000);
+            assert_eq!(doc["total_package_size"], total);
+        }
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(fs::read(manifest).unwrap(), original.as_bytes());
+        assert_eq!(fs::read(layout).unwrap(), old_layout);
+    }
+}
+
+#[test]
+fn retire_only_a_confirmed_uninstalled_optional_member() {
+    let f = Fixture::new();
+    let bytes = texture(133, 4096, 8, 2, &[]);
+    let [base,common,expansion]=[("fnx-aircraft-320","Fenix A320"),("fnx-aircraft-a32x-common","Fenix A32X Common"),("fnx-aircraft-319-321","Fenix A319 A321")].map(|(id,title)|{
+        let path=f.package(id,&[("panel.ktx2",&bytes)]);
+        fs::write(path.join("manifest.json"),json!({"title":title,"creator":"Fenix Simulations","content_type":"AIRCRAFT","package_version":"1"}).to_string()).unwrap();
+        path
+    });
+    let s = Selection {
+        source: base.clone(),
+        output: f.0.join("backup"),
+        cap: 2048,
+    };
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let removed = f.0.join("removed");
+    fs::rename(&expansion, &removed).unwrap();
+    let review = |source: &Path, confirm: Option<&str>| {
+        retire::retirement(source, &state, confirm, &|| Ok(()))
+    };
+    assert!(review(&common, None).is_err());
+    let r = review(&base, None).unwrap();
+    fs::rename(&removed, &expansion).unwrap();
+    assert!(review(&base, Some(&r.id)).is_err());
+    fs::rename(&expansion, &removed).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.0.join("offline"), &expansion).unwrap();
+        assert!(review(&base, None).is_err());
+        fs::remove_file(&expansion).unwrap();
+    }
+    let r = review(&base, None).unwrap();
+    review(&base, Some(&r.id)).unwrap();
+    restore_with_state(&base, || false, &state).unwrap();
+    for dir in [base, common] {
+        assert_eq!(fs::read(dir.join("panel.ktx2")).unwrap(), bytes);
+    }
+    assert_eq!(
+        fs::read(s.output.join("originals/fnx-aircraft-319-321/panel.ktx2")).unwrap(),
+        bytes
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn published_backup_is_private_under_normal_umask() {
@@ -603,11 +757,23 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         };
         let state = root.join("state");
         let interrupt = || {
-            if let Some(intent) = pending_swap(&state)
-                && intent["preparing"] == true
-                && File::open(scratch_path(&s.source, &intent).join("replacement"))
-                    .is_ok_and(|f| f.metadata().unwrap().len() > 0)
-            {
+            let staging = s.output.with_file_name(".msfs-downscale-staging");
+            let staged_before_publication = std::env::var_os("MSFS_TEST_KILL_STAGE").is_some()
+                && !s.output.exists()
+                && fs::read_dir(staging).is_ok_and(|mut dirs| {
+                    dirs.any(|d| {
+                        d.unwrap()
+                            .path()
+                            .join("textures/aircraft/panel.ktx2")
+                            .is_file()
+                    })
+                });
+            let copying = pending_swap(&state).is_some_and(|intent| {
+                intent["preparing"] == true
+                    && File::open(scratch_path(&s.source, &intent).join("replacement"))
+                        .is_ok_and(|f| f.metadata().unwrap().len() > 0)
+            });
+            if copying || staged_before_publication {
                 println!("\nCOPY-IN-PROGRESS");
                 io::stdout().flush().unwrap();
                 let mut line = String::new();
@@ -626,7 +792,7 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         }
         panic!("no partial copy observed");
     }
-    for restoring in [false, true] {
+    for mode in ["stage", "apply", "restore"] {
         let f = Fixture::new();
         let bytes = texture(133, 4096, 512, 2, &[]);
         let s = Selection {
@@ -636,9 +802,14 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         };
         let state = f.0.join("state");
         let mut command = Command::new(std::env::current_exe().unwrap());
-        if restoring {
+        if mode == "restore" {
             command.env("MSFS_TEST_KILL_RESTORE", "1");
+        } else if mode == "stage" {
+            command.env("MSFS_TEST_KILL_STAGE", "1");
         }
+        let work = s.output.with_file_name(".msfs-downscale-staging");
+        fs::create_dir_all(work.join("other-operation")).unwrap();
+        fs::write(work.join("other-operation/note"), b"keep").unwrap();
         let mut child = command
             .args([
                 "--exact",
@@ -657,12 +828,46 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         );
         child.kill().unwrap();
         child.wait().unwrap();
-        let intent = pending_swap(&state).unwrap();
-        let partial = scratch_path(&s.source, &intent);
-        let len = fs::metadata(partial.join("replacement")).unwrap().len();
-        assert!(len > 0 && len < bytes.len() as u64);
-        restore_with_state(&s.source, || false, &state).unwrap();
-        assert!(!partial.exists());
+        if mode == "stage" {
+            let owned = fs::read_dir(&work)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.join("textures").exists())
+                .unwrap();
+            let moved = f.0.join("moved-stage");
+            fs::rename(&owned, &moved).unwrap();
+            fs::create_dir(&owned).unwrap();
+            fs::write(owned.join("sentinel"), b"unrelated").unwrap();
+            assert!(
+                restore_with_state(&s.source, || false, &state)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("replaced")
+            );
+            assert_eq!(fs::read(owned.join("sentinel")).unwrap(), b"unrelated");
+            fs::rename(&owned, f.0.join("substitute")).unwrap();
+            fs::rename(moved, &owned).unwrap();
+            assert!(
+                restore_with_state(&s.source, || false, &state)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("preparation cleaned")
+            );
+            assert!(!s.output.exists());
+        } else {
+            let intent = pending_swap(&state).unwrap();
+            let partial = scratch_path(&s.source, &intent);
+            let len = fs::metadata(partial.join("replacement")).unwrap().len();
+            assert!(len > 0 && len < bytes.len() as u64);
+            restore_with_state(&s.source, || false, &state).unwrap();
+            assert!(!partial.exists());
+            assert!(s.output.join("BACKUP-COMPLETE").is_file());
+        }
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+        assert_eq!(
+            fs::read(work.join("other-operation/note")).unwrap(),
+            b"keep"
+        );
         assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), bytes);
         assert!(pending_swap(&state).is_none());
     }

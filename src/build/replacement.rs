@@ -1,7 +1,9 @@
 //! Confirmed, recoverable installed-file replacement. Overlay builds never enter here.
 mod files;
 mod retire;
+use retire::OptionalMember;
 pub use retire::{Retirement, retire_previous, review_retirement};
+mod staging;
 mod swap;
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,10 @@ struct Target {
 #[derive(Serialize, Deserialize)]
 struct Transaction {
     backup: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    optional_member: Option<OptionalMember>,
     packages: BTreeMap<String, Package>,
 }
 
@@ -94,6 +100,8 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
     .map_err(|e| invalid(e.local_detail()))?;
     let mut transaction = Transaction {
         backup: backup.to_owned(),
+        backup_identity: None,
+        optional_member: OptionalMember::record(roots)?,
         packages: BTreeMap::new(),
     };
     let mut preview = ReplacementPreview {
@@ -370,6 +378,9 @@ fn active(state: &Dir, roots: &[Root]) -> io::Result<Option<(String, Transaction
                     package.root == root.existing || package.identity == identity(&root.dir)?;
             }
         }
+        if let Some(optional) = &record.optional_member {
+            overlaps |= optional.matches_family(roots)?;
+        }
         if overlaps && found.replace((name.to_owned(), record)).is_some() {
             return Err(invalid(
                 "multiple active replacements; select the original package set",
@@ -416,6 +427,7 @@ fn apply_with_state(
     let state_root = state;
     let state = materialize(&state_root)?;
     let _lock = lock(&state, false)?;
+    staging::recover(&state, &roots)?;
     protect_backups(&state, &replacement_paths(&roots, selection))?;
     if active(&state, &roots)?.is_some() {
         return Err(invalid(
@@ -452,141 +464,155 @@ fn apply_with_state(
     }
     .check("full backups and staging")?;
     progress("Backing up every file in the affected package folders…");
-    let pending = private_temp_dir(&work)?;
-    #[cfg(unix)]
-    rustix::fs::mkdirat(&*pending, "package", rustix::fs::Mode::RWXU)?;
-    #[cfg(not(unix))]
-    pending.create_dir("package")?;
-    let backup = pending.open_dir("package")?;
-    backup.create_dir("originals")?;
-    let originals = backup.open_dir("originals")?;
-    for root in &roots {
-        let id = source_id(root).map_err(local)?;
-        if let Some(pkg) = transaction.packages.get(id) {
-            originals.create_dir(id)?;
-            context(
-                ensure_tree(
-                    &root.dir,
-                    &pkg.originals,
-                    Some(&originals.open_dir(id)?),
-                    &check,
-                ),
-                id,
-            )?;
-        }
-    }
-    progress("Verifying all full-folder backups…");
-    for (id, pkg) in &transaction.packages {
-        context(
-            ensure_tree(&originals.open_dir(id)?, &pkg.originals, None, &check),
-            id,
-        )?;
-    }
-    write_bytes(
-        &backup,
-        "BACKUP-COMPLETE",
-        b"All original package folders verified.\n",
-    )?;
-    sync_dir(&originals)?;
-    drop(originals);
-    sync_dir(&backup)?;
-    progress("Staging and validating the replacement files…");
-    let stage = private_temp_dir(&work)?;
-    let output_space = Space {
-        path: &backup_path,
-        required: preview.staging_bytes,
-        available: available(&work)?,
-    };
-    output_space.check("staged replacement files")?;
-    let converter = if preview.converter_bytes > 0 {
-        Some(
-            ConverterInput::detect(None)?.prepare(&roots, &work, |dir, exe| {
-                check_resize_space(
-                    &output_space,
-                    Space {
-                        path: &backup_path,
-                        required: preview.converter_bytes,
-                        available: platform::available(dir)?,
-                    },
-                    exe,
-                    platform::volume_id(dir)? == platform::volume_id(&work)?,
-                )
-            })?,
-        )
-    } else {
-        None
-    };
-    let staged = (|| {
-        for root in &roots {
-            let id = source_id(root).map_err(local)?;
-            if let Some(pkg) = transaction.packages.get_mut(id) {
-                stage.create_dir(id)?;
-                stage_package(
-                    root,
-                    &plan,
-                    &inventory,
-                    &stage.open_dir(id)?,
-                    converter.as_ref(),
-                    &check,
-                    pkg,
+    staging::run(
+        &state,
+        &format!("{}.preparing", preview.id),
+        &roots,
+        &work,
+        work_root.existing.join(&work_root.missing),
+        |pending| {
+            let backup = pending.open_dir("package")?;
+            backup.create_dir("originals")?;
+            let originals = backup.open_dir("originals")?;
+            for root in &roots {
+                let id = source_id(root).map_err(local)?;
+                if let Some(pkg) = transaction.packages.get(id) {
+                    originals.create_dir(id)?;
+                    context(
+                        ensure_tree(
+                            &root.dir,
+                            &pkg.originals,
+                            Some(&originals.open_dir(id)?),
+                            &check,
+                        ),
+                        id,
+                    )?;
+                }
+            }
+            progress("Verifying all full-folder backups…");
+            for (id, pkg) in &transaction.packages {
+                context(
+                    ensure_tree(&originals.open_dir(id)?, &pkg.originals, None, &check),
+                    id,
                 )?;
             }
-        }
-        Ok::<_, io::Error>(())
-    })();
-    let cleanup = converter.map_or(Ok(()), Converter::close);
-    staged?;
-    cleanup?;
-    for root in &roots {
-        if let Some(pkg) = transaction.packages.get(source_id(root).map_err(local)?) {
-            context(
-                ensure_tree(&root.dir, &pkg.originals, None, &check),
-                source_id(root).map_err(local)?,
+            write_bytes(
+                &backup,
+                "BACKUP-COMPLETE",
+                b"All original package folders verified.\n",
             )?;
-        }
-    }
-    if selection.sources()? != roots.iter().map(|r| r.spelling.clone()).collect::<Vec<_>>() {
-        return Err(invalid("selected packages changed; preview again"));
-    }
-    // The full-tree check covers unlisted files too. Only unchanged packages
-    // still need their layout inventory rechecked at this boundary.
-    for root in &roots {
-        let id = source_id(root).map_err(local)?;
-        if !transaction.packages.contains_key(id) {
-            let fresh = inventory::scan_with_inspection(
-                std::slice::from_ref(root),
-                |path, _| check().map_err(|_| InventoryError::at("replacement cancelled", path)),
-                |_, _, _, _| Ok(()),
-            )
-            .map_err(local)?;
-            if fresh.packages[id].files != inventory.packages[id].files
-                || fresh.packages[id].missing != inventory.packages[id].missing
-            {
-                return Err(invalid(format!("{id}: package changed since preview")));
+            sync_dir(&originals)?;
+            drop(originals);
+            sync_dir(&backup)?;
+            progress("Staging and validating the replacement files…");
+            let stage = pending.open_dir("textures")?;
+            let output_space = Space {
+                path: &backup_path,
+                required: preview.staging_bytes,
+                available: available(&work)?,
+            };
+            output_space.check("staged replacement files")?;
+            let converter = if preview.converter_bytes > 0 {
+                Some(
+                    ConverterInput::detect(None)?.prepare(&roots, &work, |dir, exe| {
+                        check_resize_space(
+                            &output_space,
+                            Space {
+                                path: &backup_path,
+                                required: preview.converter_bytes,
+                                available: platform::available(dir)?,
+                            },
+                            exe,
+                            platform::volume_id(dir)? == platform::volume_id(&work)?,
+                        )
+                    })?,
+                )
+            } else {
+                None
+            };
+            let staged = (|| {
+                for root in &roots {
+                    let id = source_id(root).map_err(local)?;
+                    if let Some(pkg) = transaction.packages.get_mut(id) {
+                        stage.create_dir(id)?;
+                        stage_package(
+                            root,
+                            &plan,
+                            &inventory,
+                            &stage.open_dir(id)?,
+                            converter.as_ref(),
+                            &check,
+                            pkg,
+                        )?;
+                    }
+                }
+                Ok::<_, io::Error>(())
+            })();
+            let cleanup = converter.map_or(Ok(()), Converter::close);
+            staged?;
+            cleanup?;
+            for root in &roots {
+                if let Some(pkg) = transaction.packages.get(source_id(root).map_err(local)?) {
+                    context(
+                        ensure_tree(&root.dir, &pkg.originals, None, &check),
+                        source_id(root).map_err(local)?,
+                    )?;
+                }
             }
-        }
-    }
-    check()?;
-    platform::publish(&pending, backup, &parent, name, || {
-        check()?;
-        for root in &roots {
-            root.check_location().map_err(local)?;
-        }
-        platform::check_directory(&work, &work_root)?;
-        platform::check_directory(&state, &state_root)?;
-        platform::check_directory(&parent, &parent_root)
-    })?;
-    sync_dir(&parent)?;
-    let record_name = format!("{}.json", preview.id);
-    write_record(&state, &record_name, &transaction)?;
-    progress("Applying verified files. If interrupted, use Restore originals.");
-    install(
-        &roots,
-        &transaction,
-        Some(&stage),
-        &check,
-        &state,
-        &record_name,
+            if selection.sources()? != roots.iter().map(|r| r.spelling.clone()).collect::<Vec<_>>()
+            {
+                return Err(invalid("selected packages changed; preview again"));
+            }
+            // The full-tree check covers unlisted files too. Only unchanged packages
+            // still need their layout inventory rechecked at this boundary.
+            for root in &roots {
+                let id = source_id(root).map_err(local)?;
+                if !transaction.packages.contains_key(id) {
+                    let fresh = inventory::scan_with_inspection(
+                        std::slice::from_ref(root),
+                        |path, _| {
+                            check().map_err(|_| InventoryError::at("replacement cancelled", path))
+                        },
+                        |_, _, _, _| Ok(()),
+                    )
+                    .map_err(local)?;
+                    if fresh.packages[id].files != inventory.packages[id].files
+                        || fresh.packages[id].missing != inventory.packages[id].missing
+                    {
+                        return Err(invalid(format!("{id}: package changed since preview")));
+                    }
+                }
+            }
+            check()?;
+            transaction.backup_identity = Some(identity(&backup)?);
+            platform::publish(pending, backup, &parent, name, || {
+                check()?;
+                for root in &roots {
+                    root.check_location().map_err(local)?;
+                }
+                platform::check_directory(&work, &work_root)?;
+                platform::check_directory(&state, &state_root)?;
+                platform::check_directory(&parent, &parent_root)
+            })?;
+            sync_dir(&parent)?;
+            let record_name = format!("{}.json", preview.id);
+            write_record(&state, &record_name, &transaction)?;
+            let published = directory(
+                &parent,
+                name.to_str()
+                    .ok_or_else(|| invalid("invalid backup name"))?,
+            )?;
+            progress("Applying verified files. If interrupted, use Restore originals.");
+            install(
+                &roots,
+                &transaction,
+                &published,
+                Some(&stage),
+                &check,
+                &state,
+                &record_name,
+            )
+        },
     )
 }
 
@@ -658,36 +684,70 @@ fn stage_package(
     }
     // Installed files retain their original mtimes, so existing layout dates remain valid.
     let mut manifest = read_json(root, "manifest.json", &info.files["manifest.json"])?;
-    if let Some(field) = manifest.get_mut("total_package_size") {
+    if let Some(field) = manifest.get("total_package_size") {
         let total = field
             .as_str()
             .and_then(|s| s.parse::<u64>().ok())
             .or_else(|| field.as_u64())
             .ok_or_else(|| invalid("invalid manifest total_package_size"))?;
-        let updated = u64::try_from(i128::from(total) - reduction)
-            .map_err(|_| invalid("invalid updated package size"))?;
-        *field = if let Some(s) = field.as_str() {
-            format!("{updated:0width$}", width = s.len()).into()
-        } else {
-            updated.into()
+        let width = field.as_str().map(str::len);
+        let listed = rows.iter().position(|row| row["path"] == "manifest.json");
+        let sum = |rows: &[serde_json::Value]| {
+            rows.iter().try_fold(0u64, |sum, row| {
+                row["size"]
+                    .as_u64()
+                    .and_then(|n| sum.checked_add(n))
+                    .ok_or_else(|| invalid("invalid layout size total"))
+            })
         };
-        stage_json(root, output, "manifest.json", &manifest, package, check)?;
-        if let Some(row) = rows.iter_mut().find(|r| r["path"] == "manifest.json") {
-            row["size"] = package.writes["manifest.json"].applied.size.into();
+        if let Some(i) = listed {
+            rows[i]["size"] = 0.into();
         }
+        let mut updated = if listed.is_some() {
+            sum(rows)?
+        } else {
+            u64::try_from(i128::from(total) - reduction)
+                .map_err(|_| invalid("invalid updated package size"))?
+        };
+        // Only the decimal width can change the serialized length. Start below
+        // the final size so each iteration grows until the two totals agree.
+        let bytes = loop {
+            manifest["total_package_size"] = match width {
+                Some(width) => format!("{updated:0width$}").into(),
+                None => updated.into(),
+            };
+            let bytes = serde_json::to_vec_pretty(&manifest)?;
+            if let Some(i) = listed {
+                rows[i]["size"] = bytes.len().into();
+                let actual = sum(rows)?;
+                if updated != actual {
+                    updated = actual;
+                    continue;
+                }
+            }
+            break bytes;
+        };
+        stage_json(root, output, "manifest.json", &bytes, package, check)?;
     }
-    stage_json(root, output, "layout.json", &layout, package, check)
+    stage_json(
+        root,
+        output,
+        "layout.json",
+        &serde_json::to_vec_pretty(&layout)?,
+        package,
+        check,
+    )
 }
 
 fn stage_json(
     root: &Root,
     output: &Dir,
     path: &str,
-    value: &serde_json::Value,
+    bytes: &[u8],
     package: &mut Package,
     check: &Check<'_>,
 ) -> io::Result<()> {
-    write_json(output, path, value)?;
+    write_bytes(output, path, bytes)?;
     let applied = copy_hash(output.open(path)?.into_std(), io::sink(), check)?;
     let modified = root
         .source_file(path)
@@ -726,30 +786,40 @@ fn installed_root<'a>(roots: &'a [Root], id: &str, pkg: &Package) -> io::Result<
 fn install(
     roots: &[Root],
     record: &Transaction,
+    backups: &Dir,
     stage: Option<&Dir>,
     check: &Check<'_>,
     state: &Dir,
     record_name: &str,
 ) -> io::Result<()> {
     let mut jobs = vec![];
-    let backups = Root::open(&record.backup, false).map_err(local)?;
+    if let Some(expected) = &record.backup_identity
+        && &identity(backups)? != expected
+    {
+        return Err(invalid("published backup folder was replaced"));
+    }
+    let check_backup = || {
+        if !inventory::same_directory(backups, &record.backup)? {
+            return Err(invalid("published backup moved"));
+        }
+        Ok(())
+    };
+    check_backup()?;
     let journal = swap::Journal {
         state,
         name: format!("{record_name}.swap"),
     };
     for (id, pkg) in &record.packages {
         installed_root(roots, id, pkg)?;
-        if stage.is_none() {
-            context(
-                ensure_tree(
-                    &directory(&backups.dir, &format!("originals/{id}"))?,
-                    &pkg.originals,
-                    None,
-                    check,
-                ),
-                id,
-            )?;
-        }
+        context(
+            ensure_tree(
+                &directory(backups, &format!("originals/{id}"))?,
+                &pkg.originals,
+                None,
+                check,
+            ),
+            id,
+        )?;
     }
     journal.recover(roots, record, check)?;
     for (id, pkg) in &record.packages {
@@ -858,16 +928,16 @@ fn install(
                 .open(job.staged_path)?
                 .into_std(),
             None => {
-                let pkg = directory(&backups.dir, &format!("originals/{}", job.package))?;
+                let pkg = directory(backups, &format!("originals/{}", job.package))?;
                 regular(&directory(&pkg, parent_path)?, name)?
             }
         };
         context(
-            journal.replace(&job, input, stage.is_none(), check),
+            journal.replace(&job, input, stage.is_none(), check, &check_backup),
             &format!("{}/{}", job.package, job.installed_path),
         )?;
     }
-    Ok(())
+    check_backup()
 }
 
 pub fn restore(source: &Path, cancelled: impl Fn() -> bool) -> io::Result<PathBuf> {
@@ -882,7 +952,16 @@ fn restore_with_state(
     with_active(source, state_path, |roots, state, name, record| {
         #[cfg(target_os = "linux")]
         protect_backups(state, &retention_paths(roots))?;
-        install(roots, &record, None, &checked(&cancelled), state, name)?;
+        let backups = Root::open(&record.backup, false).map_err(local)?;
+        install(
+            roots,
+            &record,
+            &backups.dir,
+            None,
+            &checked(&cancelled),
+            state,
+            name,
+        )?;
         state.remove_file(name)?;
         sync_dir(state)?;
         Ok(record.backup)
@@ -904,8 +983,14 @@ fn with_active<T>(
     #[cfg(target_os = "linux")]
     platform::check_writable_ancestry(&state)?;
     let _lock = lock(&state.dir, false)?;
-    let (name, record) = active(&state.dir, &roots)?
-        .ok_or_else(|| invalid("no active replacement for this package"))?;
+    let cleaned = staging::recover(&state.dir, &roots)?;
+    let (name, record) = active(&state.dir, &roots)?.ok_or_else(|| {
+        invalid(if cleaned {
+            "interrupted preparation cleaned up; no installed files to restore"
+        } else {
+            "no active replacement for this package"
+        })
+    })?;
     inventory::validate_roots(&sources, &[state.spelling.clone(), record.backup.clone()])
         .map_err(local)?;
     #[cfg(target_os = "linux")]

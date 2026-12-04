@@ -1,6 +1,7 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
 mod discovery;
 pub use discovery::discover_packages;
+pub(crate) use discovery::{is_optional_member, optional_family};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 mod mapping;

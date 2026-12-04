@@ -119,7 +119,7 @@ pub(super) fn probe(root: &Dir) -> io::Result<()> {
     Ok(())
 }
 
-fn scratch_name(dir: &Dir) -> io::Result<String> {
+pub(super) fn scratch_name(dir: &Dir) -> io::Result<String> {
     #[cfg(target_os = "linux")]
     let path = {
         use std::os::fd::AsRawFd;
@@ -361,6 +361,7 @@ impl Journal<'_> {
         input: File,
         restoring: bool,
         check: &Check<'_>,
+        check_backup: &Check<'_>,
     ) -> io::Result<()> {
         let (parent_path, name) = job
             .installed_path
@@ -419,6 +420,7 @@ impl Journal<'_> {
             return Err(invalid("installed or recovery directory changed"));
         }
         check()?;
+        check_backup()?;
         exchange(&parent, name, &scratch)?;
         sync_dir(&scratch)?;
         sync_dir(&parent)?;

@@ -166,7 +166,7 @@ impl Task {
                     &id,
                     cancelled,
                 )?;
-                Ok(Outcome::FinishedReplacement("Previous replacement record archived for the reinstalled folders. The backup and retained files are still available.".into()))
+                Ok(Outcome::FinishedReplacement("Previous replacement record archived for the reviewed folders. The backup and retained files are still available.".into()))
             }
             Self::PreviewReplacement => {
                 progress("Inspecting installed textures and measuring full-folder backups…");
