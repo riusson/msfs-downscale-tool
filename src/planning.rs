@@ -15,12 +15,20 @@ use std::{
     path::PathBuf,
 };
 
-pub const RULE_REVISION: &str = "aggressive-v4";
+pub const RULE_REVISION: &str = "aggressive-v5";
 
-fn single_level_sidecar_blocker(mut file: &File) -> io::Result<Option<&'static str>> {
+#[derive(Clone, Copy, Default)]
+enum MipRequirement {
+    #[default]
+    Optional,
+    Required,
+    Invalid(&'static str),
+}
+
+fn sidecar_requirement(mut file: &File) -> io::Result<MipRequirement> {
     const LIMIT: u64 = 1024 * 1024;
     if file.metadata()?.len() > LIMIT {
-        return Ok(Some(
+        return Ok(MipRequirement::Invalid(
             "cannot check single-level mip policy: sidecar exceeds 1 MiB",
         ));
     }
@@ -33,15 +41,16 @@ fn single_level_sidecar_blocker(mut file: &File) -> io::Result<Option<&'static s
         #[serde(rename = "Flags", default)]
         flags: Vec<String>,
     }
-    let reason = match serde_json::from_slice::<Sidecar>(bytes) {
-        Ok(sidecar) if bytes.trim_ascii_start().starts_with(b"{") => sidecar
-            .flags
-            .iter()
-            .any(|f| f == "FL_BITMAP_MIPMAP")
-            .then_some("sidecar FL_BITMAP_MIPMAP requires multiple mip levels"),
-        _ => Some("cannot check single-level mip policy: invalid sidecar flags"),
-    };
-    Ok(reason)
+    Ok(match serde_json::from_slice::<Sidecar>(bytes) {
+        Ok(sidecar) if bytes.trim_ascii_start().starts_with(b"{") => {
+            if sidecar.flags.iter().any(|f| f == "FL_BITMAP_MIPMAP") {
+                MipRequirement::Required
+            } else {
+                MipRequirement::Optional
+            }
+        }
+        _ => MipRequirement::Invalid("cannot check single-level mip policy: invalid sidecar flags"),
+    })
 }
 
 #[derive(Debug)]
@@ -92,42 +101,40 @@ fn decision(action: TextureAction, reason: impl Into<String>) -> Decision {
     }
 }
 
-fn inspect(kind: FileKind, file: &File, cap: u32) -> io::Result<(Decision, u32)> {
+// Keep only the inspected metadata until the same scan has read the companion.
+struct TextureInfo {
+    dimensions: Dimensions,
+    lengths: Vec<u64>,
+    asobo_flags: bool,
+    conversion: io::Result<Surface>,
+}
+
+fn inspect(kind: FileKind, file: &File) -> io::Result<Result<TextureInfo, Decision>> {
     if kind == FileKind::Dds {
         let dds = match Dds::read(file) {
             Ok(dds) => dds,
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                return Ok((decision(TextureAction::Unsupported, e.to_string()), 0));
+                return Ok(Err(decision(TextureAction::Unsupported, e.to_string())));
             }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                return Ok((decision(TextureAction::Blocked, e.to_string()), 0));
+                return Ok(Err(decision(TextureAction::Blocked, e.to_string())));
             }
             Err(e) => return Err(e),
         };
-        let mut row = plan_texture(cap, dds.surface.size, &dds.lengths, false, |size, count| {
-            dds.resize_surface(size, count)
-        })?;
-        if let TextureAction::RetainMipTail { target, .. } | TextureAction::Resize { target, .. } =
-            row.action
-            && (!target.width.is_multiple_of(4) || !target.height.is_multiple_of(4))
-        {
-            row = decision(
-                TextureAction::Blocked,
-                format!(
-                    "DDS target {}x{}: top-level width and height must be multiples of 4 for block compression",
-                    target.width, target.height
-                ),
-            );
-        }
-        return Ok((row, dds.surface.count));
+        return Ok(Ok(TextureInfo {
+            dimensions: dds.surface.size,
+            conversion: dds.resize_surface(dds.surface.size, 1),
+            lengths: dds.lengths,
+            asobo_flags: false,
+        }));
     }
     let texture = match Ktx2::read_classified(file) {
         Ok(texture) => texture,
         Err(Ktx2ReadError::Unsupported(reason)) => {
-            return Ok((decision(TextureAction::Unsupported, reason), 0));
+            return Ok(Err(decision(TextureAction::Unsupported, reason)));
         }
         Err(Ktx2ReadError::Malformed(reason)) => {
-            return Ok((decision(TextureAction::Blocked, reason), 0));
+            return Ok(Err(decision(TextureAction::Blocked, reason)));
         }
         Err(Ktx2ReadError::Io(error)) => return Err(error),
     };
@@ -135,112 +142,149 @@ fn inspect(kind: FileKind, file: &File, cap: u32) -> io::Result<(Decision, u32)>
     let lengths = (0..count)
         .map(|level| texture.payload_length(level))
         .collect::<io::Result<Vec<_>>>()?;
-    let row = plan_texture(
-        cap,
-        texture.texture().dimensions,
-        &lengths,
-        texture.has_asobo_flags(),
-        |size, count| texture.surface(size, count),
-    )?;
-    Ok((row, count))
+    let dimensions = texture.texture().dimensions;
+    Ok(Ok(TextureInfo {
+        dimensions,
+        lengths,
+        asobo_flags: texture.has_asobo_flags(),
+        conversion: texture.surface(dimensions, 1),
+    }))
 }
 
 fn plan_texture(
     cap: u32,
-    dimensions: Dimensions,
-    lengths: &[u64],
-    asobo_flags: bool,
-    surface: impl FnOnce(Dimensions, u32) -> io::Result<Surface>,
+    info: TextureInfo,
+    requirement: MipRequirement,
+    kind: FileKind,
 ) -> io::Result<Decision> {
+    let TextureInfo {
+        dimensions,
+        lengths,
+        asobo_flags,
+        conversion,
+    } = info;
     let count = lengths.len() as u32;
     let source_payload_bytes = lengths.iter().sum();
-    let (action, reason, result_payload_bytes, overlay_payload_bytes) =
-        match first_fitting_mip(dimensions, count, cap) {
-            Some((0, _)) => (
+    let estimated =
+        |action: TextureAction, reason: &str, result_payload_bytes, resize_input_bytes| {
+            let overlay_payload_bytes = if action.writes_texture() {
+                result_payload_bytes
+            } else {
+                0
+            };
+            Decision {
+                action,
+                reason: reason.into(),
+                payload_estimate: Some(PayloadEstimate {
+                    source_payload_bytes,
+                    result_payload_bytes,
+                    overlay_payload_bytes,
+                    resize_input_bytes,
+                }),
+            }
+        };
+    let fit = first_fitting_mip(dimensions, count, cap);
+    let (source_level, target) = match fit {
+        Some((0, _)) => {
+            return Ok(estimated(
                 TextureAction::Keep { dimensions },
                 "base level fits the cap",
                 source_payload_bytes,
-                0,
-            ),
-            Some((first_level, target)) => {
-                if count - first_level == 1 && asobo_flags {
-                    return Ok(decision(
-                        TextureAction::Blocked,
-                        "cannot establish single-level mip policy for embedded ASOBO_flags",
-                    ));
-                }
-                let retained = lengths[first_level as usize..].iter().sum();
-                (
-                    TextureAction::RetainMipTail {
-                        first_level,
-                        target,
-                    },
-                    "retain the largest stored mip that fits the cap and all smaller levels",
-                    retained,
-                    retained,
-                )
-            }
-            None => {
-                let longest = u64::from(dimensions.width.max(dimensions.height));
-                let scale = |n: u32| {
-                    ((u64::from(n) * u64::from(cap) + longest / 2) / longest).max(1) as u32
-                };
-                let target = Dimensions {
-                    width: scale(dimensions.width),
-                    height: scale(dimensions.height),
-                };
-                let source_level = count - 1;
-                if let Err(e) =
-                    crate::formats::dds::check_resize_input_size(lengths[source_level as usize])
-                {
-                    return Ok(decision(TextureAction::Blocked, e.to_string()));
-                }
-                let mip_count = if source_level == 0 {
-                    1
-                } else {
-                    cap.ilog2() + 1
-                };
-                if mip_count == 1 && source_level != 0 && asobo_flags {
-                    return Ok(decision(
-                        TextureAction::Blocked,
-                        "cannot reduce mip count to one with embedded ASOBO_flags",
-                    ));
-                }
-                let surface = match surface(target, mip_count) {
-                    Ok(surface) => surface,
-                    Err(e) => return Ok(decision(TextureAction::Blocked, e.to_string())),
-                };
-                let bytes = surface
-                    .lengths()?
-                    .iter()
-                    .try_fold(0u64, |sum, n| sum.checked_add(*n))
-                    .ok_or_else(|| io::Error::other("converted payload size overflow"))?;
-                (
-                    TextureAction::Resize {
-                        source_level,
-                        target,
-                        mip_count,
-                    },
-                    "resize with pinned Windows texconv",
-                    bytes,
-                    bytes,
-                )
-            }
-        };
-    let resize_input_bytes = match action {
-        TextureAction::Resize { source_level, .. } => Some(lengths[source_level as usize]),
-        _ => None,
+                None,
+            ));
+        }
+        Some(pair) => pair,
+        None => {
+            let longest = u64::from(dimensions.width.max(dimensions.height));
+            let scale =
+                |n: u32| ((u64::from(n) * u64::from(cap) + longest / 2) / longest).max(1) as u32;
+            let target = Dimensions {
+                width: scale(dimensions.width),
+                height: scale(dimensions.height),
+            };
+            (count - 1, target)
+        }
     };
-    Ok(Decision {
-        action,
-        reason: reason.into(),
-        payload_estimate: Some(PayloadEstimate {
-            source_payload_bytes,
-            result_payload_bytes,
-            overlay_payload_bytes,
-            resize_input_bytes,
-        }),
-    })
+    if kind == FileKind::Dds
+        && (!target.width.is_multiple_of(4) || !target.height.is_multiple_of(4))
+    {
+        return Ok(decision(
+            TextureAction::Blocked,
+            format!(
+                "DDS target {}x{}: top-level width and height must be multiples of 4 for block compression",
+                target.width, target.height
+            ),
+        ));
+    }
+    let full_count = target.width.max(target.height).ilog2() + 1;
+    let mut mip_count = if fit.is_none() && source_level != 0 {
+        full_count
+    } else {
+        count - source_level
+    };
+    let needs_chain = mip_count == 1 && matches!(requirement, MipRequirement::Required);
+    if mip_count == 1 {
+        match requirement {
+            MipRequirement::Required if full_count > 1 => mip_count = full_count,
+            MipRequirement::Required => {
+                return Ok(decision(
+                    TextureAction::Blocked,
+                    "1x1 output cannot contain multiple mip levels",
+                ));
+            }
+            MipRequirement::Invalid(reason) => return Ok(decision(TextureAction::Blocked, reason)),
+            MipRequirement::Optional if source_level != 0 && asobo_flags => {
+                return Ok(decision(
+                    TextureAction::Blocked,
+                    "cannot establish single-level mip policy for embedded ASOBO_flags",
+                ));
+            }
+            MipRequirement::Optional => (),
+        }
+    }
+    if fit.is_some() && !needs_chain {
+        return Ok(estimated(
+            TextureAction::RetainMipTail {
+                first_level: source_level,
+                target,
+            },
+            "retain the largest stored mip that fits the cap and all smaller levels",
+            lengths[source_level as usize..].iter().sum(),
+            None,
+        ));
+    }
+    let input_bytes = lengths[source_level as usize];
+    if let Err(e) = crate::formats::dds::check_resize_input_size(input_bytes) {
+        return Ok(decision(TextureAction::Blocked, e.to_string()));
+    }
+    let mut surface = match conversion {
+        Ok(surface) => surface,
+        Err(e) => return Ok(decision(TextureAction::Blocked, e.to_string())),
+    };
+    surface.size = target;
+    surface.count = mip_count;
+    let bytes = surface
+        .lengths()?
+        .iter()
+        .try_fold(0u64, |sum, n| sum.checked_add(*n))
+        .ok_or_else(|| io::Error::other("converted payload size overflow"))?;
+    Ok(estimated(
+        TextureAction::Resize {
+            source_level,
+            target,
+            mip_count,
+            retain_top: fit.is_some(),
+        },
+        if fit.is_some() {
+            "retain the compressed top mip and generate smaller levels through 1x1"
+        } else if needs_chain {
+            "resize and generate required mip levels through 1x1"
+        } else {
+            "resize with pinned Windows texconv"
+        },
+        bytes,
+        Some(input_bytes),
+    ))
 }
 
 #[test]
@@ -250,9 +294,17 @@ fn texconv_input_limit_applies_to_the_selected_mip_including_its_dx10_header() {
         height: 65536,
     };
     let plan = |lengths: &[u64]| {
-        plan_texture(512, dimensions, lengths, false, |size, count| {
-            Surface::new(145, 1, false, size, count)
-        })
+        plan_texture(
+            512,
+            TextureInfo {
+                dimensions,
+                lengths: lengths.to_vec(),
+                asobo_flags: false,
+                conversion: Surface::new(145, 1, false, dimensions, 1),
+            },
+            MipRequirement::Optional,
+            FileKind::Ktx2,
+        )
         .unwrap()
     };
     let limit = u64::from(u32::MAX) - 148;
@@ -339,21 +391,19 @@ pub(crate) fn snapshot(
             "max_dimension must be positive".into(),
         ));
     }
-    let mut inspected = BTreeMap::<String, BTreeMap<String, (Decision, u32)>>::new();
-    let mut sidecar_blockers = BTreeMap::<String, BTreeMap<String, &'static str>>::new();
+    let mut inspected = BTreeMap::<String, BTreeMap<String, _>>::new();
+    let mut sidecars = BTreeMap::<String, BTreeMap<String, MipRequirement>>::new();
     let inventory = inventory::scan_with_inspection(sources, on_chunk, |id, path, kind, file| {
         if kind == FileKind::Sidecar {
-            if let Some(reason) = single_level_sidecar_blocker(file)
-                .map_err(|_| InventoryError::at("cannot inspect sidecar for planning", path))?
-            {
-                sidecar_blockers
-                    .entry(id.into())
-                    .or_default()
-                    .insert(path.into(), reason);
-            }
+            let requirement = sidecar_requirement(file)
+                .map_err(|_| InventoryError::at("cannot inspect sidecar for planning", path))?;
+            sidecars
+                .entry(id.into())
+                .or_default()
+                .insert(path.into(), requirement);
             return Ok(());
         }
-        let row = inspect(kind, file, max_dimension)
+        let row = inspect(kind, file)
             .map_err(|_| InventoryError::at("cannot inspect texture for planning", path))?;
         inspected
             .entry(id.into())
@@ -375,38 +425,41 @@ pub(crate) fn snapshot(
             );
         }
         for (path, file) in &package.files {
-            if let Some((inspected_row, source_count)) = inspected
+            if let Some(info) = inspected
                 .get_mut(id)
                 .and_then(|entries| entries.remove(path))
             {
-                let row = rows.entry(path.clone()).or_insert(inspected_row);
-                // A positive source count means the container passed structural validation.
-                if source_count > 0
-                    && !matches!(row.action, TextureAction::Keep { .. })
+                let info = match info {
+                    Ok(info) => info,
+                    Err(row) => {
+                        rows.insert(path.clone(), row);
+                        continue;
+                    }
+                };
+                let row = if info.dimensions.width.max(info.dimensions.height) > max_dimension
                     && file
                         .sidecar
                         .as_ref()
                         .is_some_and(|s| package.missing.contains(s))
                 {
-                    *row = decision(
+                    decision(
                         TextureAction::Unsupported,
                         "declared texture sidecar is missing",
-                    );
-                    continue;
-                }
-                let count = match row.action {
-                    TextureAction::RetainMipTail { first_level, .. } => source_count - first_level,
-                    TextureAction::Resize { mip_count, .. } => mip_count,
-                    _ => continue,
+                    )
+                } else {
+                    let requirement = file
+                        .sidecar
+                        .as_ref()
+                        .and_then(|sidecar| sidecars.get(id)?.get(sidecar))
+                        .copied()
+                        .unwrap_or_default();
+                    plan_texture(max_dimension, info, requirement, file.kind)
+                        .map_err(|_| InventoryError::at("cannot calculate planned payload", path))?
                 };
-                if count == 1
-                    && let Some(sidecar) = &file.sidecar
-                    && let Some(reason) = sidecar_blockers.get(id).and_then(|b| b.get(sidecar))
-                {
-                    *row = decision(TextureAction::Blocked, format!("{sidecar}: {reason}"));
-                    continue;
+                if row.action.writes_texture() {
+                    replacements.push((id.as_str(), path.as_str()));
                 }
-                replacements.push((id.as_str(), path.as_str()));
+                rows.insert(path.clone(), row);
             }
         }
     }

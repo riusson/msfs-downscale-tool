@@ -36,7 +36,7 @@ For tightly packed DDS inputs, the reader calculates mip sizes from the dimensio
 
 For either DDS or KTX2 resizing, the converter reads one selected source mip in a temporary DDS. That mip plus its 148-byte header must be smaller than 4 GiB. Other mips in the source file do not count toward this limit.
 
-Single-level outputs are blocked if the companion's `Flags` includes `FL_BITMAP_MIPMAP` or its flags cannot be read (including a sidecar over 1 MiB). Opaque embedded KTX2 `ASOBO_flags` block changing from multiple levels to one. The tool preserves these flags.
+When only one level would remain and the companion's `Flags` includes `FL_BITMAP_MIPMAP`, generate the lower levels through 1×1. A fitting stored mip stays byte-identical as the top (`resize` with `retain_top: true`); otherwise resize the top to the cap. A trim that leaves at least two levels needs no converter. Unreadable flags (including a sidecar over 1 MiB) block a one-level decision. Opaque embedded KTX2 `ASOBO_flags` still block changing from multiple levels to one. The tool preserves these flags.
 
 When available, the three estimates count compressed mip payload bytes: all source levels, the levels remaining in the effective texture, and the levels the overlay would supply. A kept texture has the same source and result payload and zero overlay payload. These numbers exclude container metadata, padding and sidecars; they do not measure resident VRAM.
 

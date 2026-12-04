@@ -135,6 +135,9 @@ pub enum TextureAction {
         source_level: u32,
         target: Dimensions,
         mip_count: u32,
+        /// Generate lower levels but copy the selected source mip as the output top.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retain_top: bool,
     },
     /// No build output is possible; the decision's reason explains why.
     Blocked,

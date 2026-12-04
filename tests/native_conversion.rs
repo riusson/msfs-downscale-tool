@@ -59,7 +59,7 @@ fn rgb_bc3(block: &[u8]) -> [i32; 3] {
 #[test]
 fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
     let f = package::Fixture::new();
-    let mut legacy = dds::texture(b"BC5S", 32, 16, 1);
+    let mut legacy = dds::texture(b"BC5S", 16, 8, 2);
     let mut dx10 = dds::dx10(84, 3, 32, 16, 1);
     for payload in [&mut legacy[128..], &mut dx10[148..]] {
         for block in payload.chunks_exact_mut(16) {
@@ -89,7 +89,9 @@ fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
         "synthetic-scenery",
         &[
             ("legacy.dds", &legacy),
+            ("legacy.dds.json", br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
             ("dx10.dds", &dx10),
+            ("dx10.dds.json", br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
             ("srgb.dds", &srgb),
             ("partial.dds", &partial),
         ],
@@ -104,6 +106,7 @@ fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
                 height: 4
             },
             mip_count: 4,
+            retain_top: false,
         }
     );
     let dest = f.0.join("overlay");
@@ -126,6 +129,13 @@ fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
         let out = fs::read(dest.join(path)).unwrap();
         assert_eq!(&out[84..88], &source[84..88]);
         assert_eq!(&out[128..header], &source[128..header]);
+        assert_eq!(out[28], 4);
+        if path == "legacy.dds" {
+            assert_eq!(&out[header..header + 32], &source[source.len() - 32..]);
+        }
+        let smallest = &out[out.len() - 16..];
+        assert!((channel(smallest, true) + 64).abs() <= 3);
+        assert!((channel(&smallest[8..], true) - 48).abs() <= 3);
         assert!((channel(&out[header..], true) + 64).abs() <= 3);
         assert!((channel(&out[header + 8..], true) - 48).abs() <= 3);
     }
@@ -179,7 +189,8 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
         ("bc7", 145, 1, false),
     ] {
         let kvd = b"\x04\0\0\0k\0v\0";
-        let mut bytes = ktx2::texture(vk, 32, 16, count, kvd);
+        let (width, height) = if name == "bc5" { (16, 8) } else { (32, 16) };
+        let mut bytes = ktx2::texture(vk, width, height, count, kvd);
         let dfd = 80 + count as usize * 24;
         bytes[dfd + 15] = u8::from(premult);
         if name == "bc3-srgb" {
@@ -212,7 +223,8 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
                 _ => block[0] = 0x40, // valid BC7 mode 6
             }
         }
-        let sidecar: &[u8] = if count == 1 {
+        let requires_mips = count > 1 || name == "bc3";
+        let sidecar: &[u8] = if !requires_mips {
             br#"{"Flags":[]}"#
         } else {
             br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#
@@ -235,7 +247,7 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
         let package = dest;
         assert_eq!(fs::read(package.join("t.ktx2.json")).unwrap(), sidecar);
         let out = fs::read(package.join("t.ktx2")).unwrap();
-        assert_eq!(out[40], if count == 1 { 1 } else { 4 });
+        assert_eq!(out[40], if requires_mips { 4 } else { 1 });
         let top = &out[level(&out, 0)..];
         match vk {
             133 => {
@@ -254,6 +266,10 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
                 "linear average"
             ),
             142 => {
+                assert_eq!(top, &bytes[start..start + 32]);
+                let smallest = &out[level(&out, 3)..];
+                assert!((channel(smallest, true) + 64).abs() <= 3);
+                assert!((channel(&smallest[8..], true) - 48).abs() <= 3);
                 assert!((channel(top, true) + 64).abs() <= 3, "signed red");
                 assert!((channel(&top[8..], true) - 48).abs() <= 3, "signed green");
             }

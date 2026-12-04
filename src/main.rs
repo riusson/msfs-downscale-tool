@@ -127,7 +127,10 @@ fn show_preview(out: &mut impl Write, preview: &Preview) -> Result<(), Failure> 
                     dimensions.width, dimensions.height
                 )?,
                 TextureAction::Resize {
-                    target, mip_count, ..
+                    target,
+                    mip_count,
+                    retain_top,
+                    source_level,
                 } => {
                     let build_hint = if cfg!(not(windows)) {
                         "building this resize requires Windows"
@@ -136,11 +139,21 @@ fn show_preview(out: &mut impl Write, preview: &Preview) -> Result<(), Failure> 
                     } else {
                         "pass --texconv PATH to build"
                     };
-                    write!(
-                        out,
-                        "change {path}: resize to {}x{}, {mip_count} mip(s); {build_hint}",
-                        target.width, target.height
-                    )?;
+                    if retain_top {
+                        write!(
+                            out,
+                            "change {path}: retain mip {source_level} at {}x{}, generate {} smaller mip(s); {build_hint}",
+                            target.width,
+                            target.height,
+                            mip_count - 1
+                        )?;
+                    } else {
+                        write!(
+                            out,
+                            "change {path}: resize to {}x{}, {mip_count} mip(s); {build_hint}",
+                            target.width, target.height
+                        )?;
+                    }
                 }
                 TextureAction::Unsupported => write!(out, "exclude {path}")?,
                 TextureAction::Blocked => {

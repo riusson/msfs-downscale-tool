@@ -21,6 +21,7 @@ Resolution caps: **4K, 2K, 1K and 512**. No upscaling and no stretching rectangu
 
 - **Resolution cap** is the only v1 policy. Downscale every supported static texture whose longest side exceeds the cap. Leave smaller and exact-cap textures unchanged. Cockpit lettering gets the same cap as exterior paint and may become harder to read.
 - Prefer existing compressed mip levels without re-encoding.
+- When a downscale would leave only one mip and the sidecar requires mipmaps, generate the smaller levels through 1×1. A fitting stored top mip stays byte-identical.
 - If an above-cap texture lacks a suitable mip and its format and metadata support resizing, the packaged Windows GUI resizes it with its pinned DirectXTex converter. Linux can preview the resize and verify the resulting pack.
 - Live instrument displays, browser UI and menu thumbnails are outside the initial static-texture scope.
 

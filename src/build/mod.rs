@@ -794,16 +794,11 @@ fn stage_textures<'a>(
                         Ktx2::read(input)?.write_mip_tail(first_level, file)
                     }
                 }
-                TextureAction::Resize {
-                    source_level,
-                    target,
-                    mip_count,
-                } => {
+                TextureAction::Resize { .. } => {
                     let src = read_resize_source(input, &package.files[path], &check)?;
-                    let surface = src.surface(target, mip_count)?;
                     let hash = converter
                         .ok_or_else(|| invalid("missing resize backend"))?
-                        .resize(src, source_level, surface, stage, file, &check)?;
+                        .resize(src, &row.action, stage, file, &check)?;
                     resized.insert(path.clone(), hash);
                     Ok(())
                 }

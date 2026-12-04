@@ -111,6 +111,26 @@ fn historical_plan(plan: &Plan, revision: &str) -> Plan {
 }
 
 #[test]
+fn v4_packs_keep_dds_decisions_and_manifest_priority() {
+    for overlay in [Overlay::new(), Overlay::legacy()] {
+        let mut previous = overlay.plan.clone();
+        previous.rule_revision = "aggressive-v4".into();
+        overlay.record_plan(&previous);
+        overlay.verify(true).unwrap();
+        edit(overlay.package.join("manifest.json"), |doc| {
+            doc["package_order_hint"] = "CUSTOM_SCENERY_PATCH".into()
+        });
+        assert!(
+            overlay
+                .verify(true)
+                .unwrap_err()
+                .to_string()
+                .contains("package_order_hint")
+        );
+    }
+}
+
+#[test]
 fn v2_packs_match_current_and_saved_v3_mip_decisions() {
     for mut overlay in [Overlay::new(), Overlay::legacy()] {
         let kept = overlay.plan.packages["base"]["kept.dds"].action.clone();
@@ -159,6 +179,7 @@ fn v2_identity_cannot_authorize_a_v3_resize() {
             source_level: first_level,
             target,
             mip_count: 3,
+            retain_top: false,
         };
         let mut v2 = overlay.plan.clone();
         v2.rule_revision = "aggressive-v2".into();

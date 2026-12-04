@@ -2,7 +2,7 @@ use crate::formats::{
     dds::{Dds, Surface},
     ktx2::Ktx2,
 };
-use crate::models::Dimensions;
+use crate::models::{Dimensions, TextureAction};
 use cap_tempfile::{TempDir, cap_std::fs::Dir};
 use std::{fs::File, io, path::Path};
 
@@ -154,12 +154,21 @@ impl Converter {
     pub fn resize(
         &self,
         mut source: ResizeSource,
-        level: u32,
-        surface: Surface,
+        action: &TextureAction,
         _stage: &Dir,
         out: &mut File,
         check: &impl Fn() -> io::Result<()>,
     ) -> io::Result<String> {
+        let TextureAction::Resize {
+            source_level,
+            target,
+            mip_count,
+            retain_top,
+        } = *action
+        else {
+            return Err(io::Error::other("expected a conversion plan"));
+        };
+        let surface = source.surface(target, mip_count)?;
         #[cfg(not(windows))]
         let parent = _stage;
         #[cfg(windows)]
@@ -170,7 +179,7 @@ impl Converter {
         };
         let scratch = TempDir::new_in(parent)?;
         source.write_dds_input(
-            level,
+            source_level,
             scratch.open_with(
                 "source.dds",
                 cap_tempfile::cap_std::fs::OpenOptions::new()
@@ -196,7 +205,24 @@ impl Converter {
             }
         }
         let mut writer = HashedOutput(out, Sha256::new());
-        let mut converted = scratch.open("source_resized.dds")?;
+        let mut converted = scratch.open_with(
+            "source_resized.dds",
+            cap_tempfile::cap_std::fs::OpenOptions::new()
+                .read(true)
+                .write(retain_top),
+        )?;
+        if retain_top {
+            use std::io::{Seek, SeekFrom};
+            // Validate before substituting the original top: never repair truncated output.
+            let lengths = surface.validate(&mut converted)?;
+            let mut input = scratch.open("source.dds")?;
+            input.seek(SeekFrom::Start(crate::formats::dds::HEADER_BYTES as u64))?;
+            if input.metadata()?.len() != crate::formats::dds::HEADER_BYTES as u64 + lengths[0]
+                || io::copy(&mut input, &mut converted)? != lengths[0]
+            {
+                return Err(io::Error::other("retained top mip length differs"));
+            }
+        }
         match source {
             ResizeSource::Ktx2(src) => src.write_resized(surface, &mut converted, &mut writer)?,
             ResizeSource::Dds(src) => src.write_resized(surface, &mut converted, &mut writer)?,
