@@ -459,7 +459,7 @@ fn apply_with_state(
         available,
         None,
     )?;
-    prepared.finish(&state, &check, &progress, &|| Ok(()))
+    prepared.finish(&state, &check, &progress, &|_| Ok(()))
 }
 
 struct Prepared {
@@ -472,12 +472,21 @@ struct Prepared {
 }
 
 impl Prepared {
+    fn check_originals(&self, check: &Check<'_>) -> io::Result<()> {
+        for (id, pkg) in &self.transaction.packages {
+            let root = installed_root(&self.roots, id, pkg)?;
+            root.check_location().map_err(local)?;
+            context(ensure_tree(&root.dir, &pkg.originals, None, check), id)?;
+        }
+        Ok(())
+    }
+
     fn finish(
         self,
         state: &Dir,
         check: &Check<'_>,
         progress: &dyn Fn(&'static str),
-        verify_remaining_backups: &Check<'_>,
+        check_collection: &dyn Fn(&Prepared) -> io::Result<()>,
     ) -> io::Result<()> {
         progress("Checking the published backup and installed targets…");
         let result = install(
@@ -487,7 +496,10 @@ impl Prepared {
             Some(Installation {
                 stage: &self.stage,
                 progress,
-                verify_remaining_backups,
+                before_activation: &|| {
+                    check_collection(&self)?;
+                    self.cleanup.verify_published(&self.roots, check)
+                },
             }),
             check,
             state,
@@ -608,26 +620,25 @@ pub fn apply_collection(
             let (selection, _) = &jobs[i];
             let ready = guard.collection.check_group(selection).and_then(|_| {
                 platform::check_directory(&state, &state_root)?;
-                check_group_writes(protected, &group.roots, selection, &state_path)?;
-                for (id, pkg) in &group.transaction.packages {
-                    let root = installed_root(&group.roots, id, pkg)?;
-                    root.check_location().map_err(local)?;
-                    ensure_tree(&root.dir, &pkg.originals, None, &check)?;
-                }
-                Ok(())
+                check_group_writes(protected, &group.roots, selection, &state_path)
             });
-            let barrier = || {
+            let barrier = |current: &Prepared| {
                 if i == 0 {
                     for (n, later) in &pending {
                         progress(
                             *n,
                             "Verifying published full-folder backup before batch installation…",
                         );
-                        verify_backup(&later.backup, &later.transaction, &check)
+                        guard
+                            .collection
+                            .check_group(&jobs[*n].0)
+                            .and_then(|_| later.check_originals(&check))
+                            .and_then(|_| later.cleanup.verify_published(&later.roots, &check))
                             .inspect_err(|_| failed_index.set(*n))?;
                     }
                 }
-                Ok(())
+                guard.collection.check_group(selection)?;
+                current.check_originals(&check)
             };
             match ready {
                 Ok(()) => group
@@ -1068,7 +1079,7 @@ fn verify_backup(backups: &Dir, record: &Transaction, check: &Check<'_>) -> io::
 struct Installation<'a> {
     stage: &'a Dir,
     progress: &'a dyn Fn(&'static str),
-    verify_remaining_backups: &'a Check<'a>,
+    before_activation: &'a Check<'a>,
 }
 
 fn install(
@@ -1192,8 +1203,8 @@ fn install(
             "Preflight passed. Recording the replacement before installed writes…",
         );
         check()?;
-        (installation.verify_remaining_backups)()?;
-        verify_backup()?;
+        (installation.before_activation)()?;
+        check_backup()?;
         write_record(state, record_name, record)?;
         (installation.progress)("Applying verified files. If interrupted, use Restore originals.");
     }

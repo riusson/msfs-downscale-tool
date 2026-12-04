@@ -54,6 +54,10 @@ pub(super) struct Cleanup {
 }
 
 impl Cleanup {
+    pub(super) fn verify_published(&self, roots: &[Root], check: &Check<'_>) -> io::Result<()> {
+        self.record.check_publication(roots, false, None, check)
+    }
+
     pub(super) fn finish<T>(
         self,
         result: io::Result<T>,
