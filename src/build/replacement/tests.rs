@@ -28,6 +28,49 @@ fn recorded_workspace(state: &Path) -> PathBuf {
 }
 
 #[test]
+fn collection_recovery_keeps_alias_views_out_of_the_recovered_package_set() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state_path = f.0.join("state");
+    let id = preview(&s, || false).unwrap().id;
+    let intent = state_path.join(format!("{id}.publishing"));
+    apply_with_state(
+        &s,
+        &id,
+        || intent.exists(),
+        |_| {},
+        &state_path,
+        platform::available,
+    )
+    .unwrap_err();
+    let workspace = recorded_workspace(&intent);
+    let collection = crate::workflow::collection::discover(&s.source, || false).unwrap();
+    let mut guard = collection.guard(&s).unwrap();
+    // Two held views of one package, without requiring a private mount namespace.
+    guard.protected.push(Root::open(&s.source, false).unwrap());
+    let roots = inventory::source_roots(&s.sources().unwrap()).unwrap();
+    let state = Root::open(&state_path, true).unwrap();
+    let recover = |guard: &Guard<'_>| {
+        staging::recover(&state.dir, &state_path, &roots, &|| Ok(()), Some(guard))
+    };
+    let mut check_conflict = |path: &Path| {
+        fs::create_dir_all(path).unwrap();
+        guard.protected.push(Root::open(path, false).unwrap());
+        assert!(recover(&guard).unwrap_err().to_string().contains("overlap"));
+        assert!(intent.exists() && workspace.exists() && !s.output.exists());
+        guard.protected.pop();
+    };
+    check_conflict(&s.output.with_file_name(".msfs-downscale-staging"));
+    #[cfg(target_os = "linux")]
+    for path in retention_paths(&roots) {
+        check_conflict(&path);
+    }
+    assert!(recover(&guard).unwrap());
+    assert!(s.output.join("BACKUP-COMPLETE").is_file());
+    assert!(!workspace.exists() && !intent.exists());
+}
+
+#[test]
 fn newly_protected_backup_parent_is_untouched_by_single_package_apply() {
     let f = Fixture::new();
     let mut s = selection(&f);

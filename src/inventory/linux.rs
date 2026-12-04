@@ -388,12 +388,139 @@ pub(crate) fn read_regular(file: fs::File, path: &str) -> Result<fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{synthetic_package::Fixture, workflow::collection};
+    use crate::{
+        synthetic_package::Fixture,
+        workflow::{Selection, collection},
+    };
     use rustix::mount::mount_bind;
+
+    const CHILD: &str = "MSFS_TEST_BACKUP_BIND_ROOT";
+
+    #[test]
+    fn collection_skips_bind_duplicates_and_protects_both_views() {
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let library = Selection {
+                source: root.join("library"),
+                output: root.join("output"),
+                cap: 2048,
+            };
+            let aircraft = library.source.join("aircraft");
+            let alias_view = library.source.join("second-view");
+            mount_bind(&aircraft, &alias_view).unwrap();
+            let found = collection::discover(&library.source, || false).unwrap();
+            let guard = found.guard(&library).unwrap();
+            let mut preview = guard.preview_paths(false);
+            let selected: Vec<_> = found
+                .selections(&library)
+                .into_iter()
+                .map(|s| {
+                    preview(&s).unwrap();
+                    s.source
+                })
+                .collect();
+            assert_eq!(selected, [aircraft.clone(), library.source.join("other")]);
+            assert!(
+                found
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("second-view") && s.contains("duplicate"))
+            );
+
+            // A linked bind view outside the library can expose a different subtree.
+            let external = root.join("external-view");
+            let nested = root.join("external-data");
+            fs::create_dir(aircraft.join("textures")).unwrap();
+            fs::create_dir(&external).unwrap();
+            mount_bind(&aircraft, &external).unwrap();
+            mount_bind(&nested, external.join("textures")).unwrap();
+            std::os::unix::fs::symlink(&external, library.source.join("third-view")).unwrap();
+            let found = collection::discover(&library.source, || false).unwrap();
+            found.guard(&library).unwrap();
+            let unsafe_output = Selection {
+                output: nested.join("output"),
+                ..library.clone()
+            };
+            assert!(
+                matches!(found.guard(&unsafe_output), Err(e) if e.to_string().contains("overlap"))
+            );
+
+            std::os::unix::fs::symlink(&nested, library.source.join("linked-other")).unwrap();
+            let overlapping = collection::discover(&library.source, || false).unwrap();
+            assert!(
+                matches!(overlapping.guard(&library), Err(e) if e.to_string().contains("overlap"))
+            );
+            return;
+        }
+
+        let fixture = Fixture::new();
+        fixture.package("library/aircraft", &[]);
+        fixture.package("library/other", &[]);
+        fixture.package("external-data", &[]);
+        fs::create_dir(fixture.0.join("library/second-view")).unwrap();
+        run_in_bind_namespace(
+            &fixture,
+            "collection_skips_bind_duplicates_and_protects_both_views",
+        );
+    }
+
+    #[test]
+    fn collection_excludes_packages_visible_in_a_retained_bind_view() {
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let library = Selection {
+                source: root.join("library"),
+                output: root.join("output"),
+                cap: 2048,
+            };
+            let package = library.source.join("aircraft");
+            let originals = root.join("originals");
+            mount_bind(&package, &originals).unwrap();
+            std::os::unix::fs::symlink(&originals, library.source.join("saved")).unwrap();
+            let backup = root.join("backup");
+            mount_bind(library.source.join("scenery"), backup.join("copy")).unwrap();
+            std::os::unix::fs::symlink(&backup, library.source.join("complete")).unwrap();
+
+            let found = collection::discover(&library.source, || false).unwrap();
+            let groups = found.selections(&library);
+            assert_eq!(groups.len(), 1, "{:?}", found.skipped);
+            assert_eq!(groups[0].source, library.source.join("other"));
+            for package in ["aircraft", "scenery"] {
+                assert!(found.skipped.iter().any(|message| {
+                    message.starts_with(&library.source.join(package).display().to_string())
+                        && message.contains("retained backup")
+                }));
+            }
+            let guard = found.guard(&library).unwrap();
+            guard.preview_paths(true)(&groups[0]).unwrap();
+
+            // The skipped bind view is still pinned while a sibling is processed.
+            mount_bind(&package, &originals).unwrap();
+            let writes = [Root::open(&root.join("elsewhere"), true).unwrap()];
+            assert!(guard.check_external_writes(&writes).is_err());
+            mount_bind(&groups[0].source, backup.join("copy")).unwrap();
+            assert!(
+                matches!(found.guard(&library), Err(e) if e.to_string().contains("retained backup"))
+            );
+            return;
+        }
+
+        let fixture = Fixture::new();
+        fixture.package("library/aircraft", &[]);
+        fixture.package("library/aircraft/child", &[]);
+        fixture.package("library/scenery", &[]);
+        fixture.package("library/other", &[]);
+        fs::create_dir(fixture.0.join("originals")).unwrap();
+        fs::create_dir_all(fixture.0.join("backup/copy")).unwrap();
+        fs::write(fixture.0.join("backup/BACKUP-COMPLETE"), b"keep").unwrap();
+        run_in_bind_namespace(
+            &fixture,
+            "collection_excludes_packages_visible_in_a_retained_bind_view",
+        );
+    }
 
     #[test]
     fn backup_ancestry_through_a_bind_mount() {
-        const CHILD: &str = "MSFS_TEST_BACKUP_BIND_ROOT";
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
             let backup = root.join("backup");
@@ -442,11 +569,16 @@ mod tests {
         fs::create_dir(fixture.0.join("alias")).unwrap();
         fs::create_dir(fixture.0.join("empty")).unwrap();
         fs::create_dir(fixture.0.join(".msfs-downscale-retained")).unwrap();
+        run_in_bind_namespace(&fixture, "backup_ancestry_through_a_bind_mount");
+    }
+
+    fn run_in_bind_namespace(fixture: &Fixture, test: &str) {
         let output = std::process::Command::new("unshare")
             .args(["-Urm", "--propagation=private"])
             .arg(std::env::current_exe().unwrap())
-            .arg("backup_ancestry_through_a_bind_mount")
+            .arg(test)
             .env(CHILD, &fixture.0)
+            .env("XDG_STATE_HOME", fixture.0.join("state"))
             .env("LC_ALL", "C")
             .output()
             .unwrap();

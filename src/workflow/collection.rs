@@ -11,6 +11,7 @@ pub struct Collection {
     groups: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub skipped: Vec<String>,
     sources: BTreeSet<PathBuf>,
+    retained: BTreeMap<PathBuf, DirectoryId>,
     // Bind confirmation to directory identities as well as package contents.
     identities: BTreeMap<PathBuf, DirectoryId>,
 }
@@ -34,6 +35,29 @@ fn directory_id(path: &Path) -> io::Result<DirectoryId> {
     }
 }
 
+fn held_id(root: &Root) -> io::Result<DirectoryId> {
+    #[cfg(unix)]
+    {
+        use cap_tempfile::cap_std::fs::MetadataExt;
+        let metadata = root.dir.dir_metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(windows)]
+    {
+        inventory::windows::identity(&root.dir.try_clone()?.into_std_file())
+    }
+}
+
+fn check_candidate(retained: &[Root], paths: &[PathBuf]) -> io::Result<()> {
+    if !retained.is_empty() {
+        let candidate = inventory::source_roots(paths).map_err(local)?;
+        inventory::check_writes(retained, &candidate).map_err(|e| {
+            io::Error::other(format!("cannot separate package from retained backup: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
 fn has_marker(path: &Path, name: &str) -> io::Result<bool> {
     entry_exists(&path.join(name))
 }
@@ -46,12 +70,17 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-// A Community link can point directly inside a backup, bypassing its top directory.
-fn tool_directory(resolved: &Path) -> io::Result<Option<PathBuf>> {
-    reserved_ancestor(resolved, true)
+enum Reserved {
+    Workspace,
+    Completed,
+    Originals,
 }
 
-fn reserved_ancestor(resolved: &Path, include_workspaces: bool) -> io::Result<Option<PathBuf>> {
+// A Community link can point directly inside a backup, bypassing its top directory.
+fn reserved_ancestor(
+    resolved: &Path,
+    include_workspaces: bool,
+) -> io::Result<Option<(PathBuf, Reserved)>> {
     #[cfg(target_os = "linux")]
     let ancestry = || {
         inventory::linux::Mounts::read()
@@ -70,8 +99,11 @@ fn reserved_ancestor(resolved: &Path, include_workspaces: bool) -> io::Result<Op
                     s.eq_ignore_ascii_case(".msfs-downscale-staging")
                         || s.eq_ignore_ascii_case(".msfs-downscale-retained")
                 });
-            if private || has_marker(parent, "BACKUP-COMPLETE")? {
-                return Ok(Some(parent.to_owned()));
+            if has_marker(parent, "BACKUP-COMPLETE")? {
+                return Ok(Some((parent.to_owned(), Reserved::Completed)));
+            }
+            if private {
+                return Ok(Some((parent.to_owned(), Reserved::Workspace)));
             }
             if parent
                 .file_name()
@@ -90,7 +122,7 @@ fn reserved_ancestor(resolved: &Path, include_workspaces: bool) -> io::Result<Op
                 && (has_marker(&entry.path(), "manifest.json")?
                     || has_marker(&entry.path(), "layout.json")?)
             {
-                return Ok(Some(parent.to_owned()));
+                return Ok(Some((parent.to_owned(), Reserved::Originals)));
             }
         }
     }
@@ -106,7 +138,7 @@ fn reserved_ancestor(resolved: &Path, include_workspaces: bool) -> io::Result<Op
 
 pub(crate) fn reject_backup_writes(writable: &[Root]) -> io::Result<()> {
     for root in writable {
-        if let Some(parent) = reserved_ancestor(&root.existing, false)? {
+        if let Some((parent, _)) = reserved_ancestor(&root.existing, false)? {
             return Err(io::Error::other(format!(
                 "destination inside retained backup {}",
                 parent.display()
@@ -121,6 +153,7 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
         groups: BTreeMap::new(),
         skipped: vec![],
         sources: BTreeSet::new(),
+        retained: BTreeMap::new(),
         identities: BTreeMap::new(),
     };
     let mut pending = vec![library.to_owned()];
@@ -146,6 +179,7 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
             let layout = has_marker(&path, "layout.json")?;
             if manifest || layout {
                 found.sources.insert(actual.clone());
+                found.identities.insert(actual.clone(), identity);
                 found.identities.insert(path.clone(), identity);
             }
             if manifest && layout {
@@ -224,9 +258,28 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
             .then_with(|| named_b.cmp(named_a))
             .then_with(|| a.cmp(b))
     });
-    let mut claimed: BTreeSet<PathBuf> = BTreeSet::new();
+    // Applying the nested-path check to every spelling also claims bind aliases.
+    let mut views = BTreeMap::<DirectoryId, BTreeSet<PathBuf>>::new();
+    for (_, roots, _) in &candidates {
+        for root in roots {
+            views
+                .entry(found.identities[root])
+                .or_default()
+                .insert(root.clone());
+        }
+    }
+    let mut claimed = BTreeSet::<&PathBuf>::new();
+    let retained = found.retained_roots()?;
     for (source, roots, _) in candidates {
-        if roots.iter().any(|r| {
+        check()?;
+        if let Err(error) = check_candidate(&retained, &roots) {
+            found.skipped.push(format!("{}: {error}", source.display()));
+            continue;
+        }
+        let spellings = roots
+            .iter()
+            .flat_map(|root| &views[&found.identities[root]]);
+        if spellings.clone().any(|r| {
             claimed
                 .iter()
                 .any(|other| other.starts_with(r) || r.starts_with(other))
@@ -236,7 +289,7 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
                 source.display()
             ));
         } else {
-            claimed.extend(roots.iter().cloned());
+            claimed.extend(spellings);
             found.groups.insert(source, roots);
         }
     }
@@ -246,14 +299,12 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
 
 impl Collection {
     fn check_discovered_path(&mut self, resolved: &Path) -> io::Result<()> {
-        if let Some(reserved) = tool_directory(resolved)? {
-            if has_marker(&reserved, "BACKUP-COMPLETE")? {
-                self.sources.insert(reserved.clone());
-            } else if reserved
-                .file_name()
-                .is_some_and(|s| s.eq_ignore_ascii_case("originals"))
-            {
-                self.sources.insert(reserved.clone());
+        if let Some((reserved, reason)) = reserved_ancestor(resolved, true)? {
+            if matches!(reason, Reserved::Completed | Reserved::Originals) {
+                self.retained
+                    .insert(reserved.clone(), directory_id(&reserved)?);
+            }
+            if matches!(reason, Reserved::Originals) {
                 return Err(io::Error::other(format!(
                     "possible retained backup: {} contains an originals package layout; if this is a user category, rename it before scanning",
                     reserved.display()
@@ -289,12 +340,56 @@ impl Collection {
             .collect()
     }
 
-    fn sources(&self) -> Vec<PathBuf> {
-        self.sources
+    fn retained_roots(&self) -> io::Result<Vec<Root>> {
+        self.retained
+            .iter()
+            .map(|(path, id)| {
+                let root = Root::open(path, false).map_err(local)?;
+                if held_id(&root)? != *id {
+                    return Err(io::Error::other("retained backup changed; preview again"));
+                }
+                Ok(root)
+            })
+            .collect()
+    }
+
+    fn protected_sources(&self, writable: &[Root]) -> io::Result<Vec<Root>> {
+        let mut by_directory = BTreeMap::<_, Vec<Root>>::new();
+        for path in self
+            .sources
             .iter()
             .filter(|p| !p.ancestors().skip(1).any(|a| self.sources.contains(a)))
-            .cloned()
-            .collect()
+        {
+            let root = Root::open(path, false).map_err(local)?;
+            let id = held_id(&root)?;
+            if self.identities.get(path) != Some(&id) {
+                return Err(io::Error::other("source folder changed; preview again"));
+            }
+            by_directory.entry(id).or_default().push(root);
+        }
+        let (single, aliased): (Vec<_>, Vec<_>) = by_directory
+            .into_values()
+            .partition(|views| views.len() == 1);
+        let mut protected: Vec<_> = single.into_iter().flatten().collect();
+        inventory::check_root_pairs(&protected, writable).map_err(local)?;
+        for views in aliased {
+            // Bind views can expose different nested mounts. Check every view against
+            // writes and all distinct sources, then keep its handle for later checks.
+            for view in &views {
+                inventory::check_writes(&protected, std::slice::from_ref(view)).map_err(local)?;
+            }
+            inventory::check_writes(&views, writable).map_err(local)?;
+            protected.extend(views);
+        }
+        let retained = self.retained_roots()?;
+        if !retained.is_empty() {
+            for paths in self.groups.values() {
+                check_candidate(&retained, paths)?;
+            }
+            inventory::check_writes(&retained, writable).map_err(local)?;
+            protected.extend(retained);
+        }
+        Ok(protected)
     }
 
     pub fn guard(&self, library: &Selection) -> io::Result<Guard<'_>> {
@@ -308,18 +403,14 @@ impl Collection {
         let writable = inventory::writable_roots(&writes).map_err(local)?;
         inventory::check_writes(std::slice::from_ref(&library_root), &writable).map_err(local)?;
         for root in &writable {
-            if let Some(reserved) = tool_directory(&root.existing)? {
+            if let Some((reserved, _)) = reserved_ancestor(&root.existing, true)? {
                 return Err(io::Error::other(format!(
                     "destination inside backup or private workspace {}",
                     reserved.display()
                 )));
             }
         }
-        let protected = if self.sources.is_empty() {
-            vec![]
-        } else {
-            inventory::checked_sources(&self.sources(), &writable).map_err(local)?
-        };
+        let protected = self.protected_sources(&writable)?;
         Ok(Guard {
             collection: self,
             library_root,
@@ -339,7 +430,7 @@ impl Collection {
             ));
         }
         for root in current {
-            if let Some(reserved) = tool_directory(&root)? {
+            if let Some((reserved, _)) = reserved_ancestor(&root, true)? {
                 return Err(io::Error::other(format!(
                     "package inside backup or private workspace {}",
                     reserved.display()

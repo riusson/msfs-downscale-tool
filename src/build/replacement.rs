@@ -275,7 +275,11 @@ fn replacement_writable_roots(
     let work = selection.output.with_file_name(".msfs-downscale-staging");
     let writable = prepare_writable_roots(roots, &selection.output, &work, state, protected)?;
     #[cfg(target_os = "linux")]
-    validate_retention(roots, &[selection.output.clone(), work, state.to_owned()])?;
+    validate_retention(
+        roots,
+        &[selection.output.clone(), work, state.to_owned()],
+        protected,
+    )?;
     if writable[2].missing.as_os_str().is_empty() {
         protect_backups(&writable[2].dir, &replacement_paths(roots, selection))?;
     }
@@ -286,11 +290,19 @@ fn replacement_writable_roots(
 }
 
 #[cfg(target_os = "linux")]
-fn validate_retention(roots: &[Root], other: &[PathBuf]) -> io::Result<()> {
+fn validate_retention(
+    roots: &[Root],
+    other: &[PathBuf],
+    protected: Option<&Guard<'_>>,
+) -> io::Result<()> {
     let mut paths = retention_paths(roots);
     paths.extend_from_slice(other);
-    inventory::check_disjoint(roots, &inventory::writable_roots(&paths).map_err(local)?)
-        .map_err(local)
+    let writable = inventory::writable_roots(&paths).map_err(local)?;
+    inventory::check_disjoint(roots, &writable).map_err(local)?;
+    if let Some(guard) = protected {
+        inventory::check_writes(&guard.protected, &writable).map_err(local)?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1430,7 +1442,7 @@ fn with_recovery_state<T>(
     if let Some((_, record)) = &active {
         let paths = [state.spelling.clone(), record.backup.clone()];
         #[cfg(target_os = "linux")]
-        validate_retention(&roots, &paths)?;
+        validate_retention(&roots, &paths, None)?;
         #[cfg(not(target_os = "linux"))]
         inventory::check_disjoint(&roots, &inventory::writable_roots(&paths).map_err(local)?)
             .map_err(local)?;

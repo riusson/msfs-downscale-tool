@@ -64,7 +64,8 @@ pub(super) struct Cleanup {
 
 impl Cleanup {
     pub(super) fn verify_published(&self, roots: &[Root], check: &Check<'_>) -> io::Result<()> {
-        self.record.check_publication(roots, false, None, check)
+        self.record
+            .check_publication(roots, false, None, None, check)
     }
 
     pub(super) fn finish<T>(
@@ -75,7 +76,7 @@ impl Cleanup {
     ) -> io::Result<T> {
         if let Err(cleanup) = self
             .record
-            .cleanup(state, &self.state_path, &self.name, roots)
+            .cleanup(state, &self.state_path, &self.name, roots, None)
         {
             let location = self.record.parent.join(&self.record.child);
             let warning = format!(
@@ -237,9 +238,12 @@ impl Preparation {
         Ok(dir)
     }
 
-    fn open_work(&self, roots: &[Root]) -> io::Result<Root> {
+    fn open_work(&self, roots: &[Root], protected: Option<&Guard<'_>>) -> io::Result<Root> {
         let work = Root::open(&self.parent, true).map_err(local)?;
         inventory::check_disjoint(roots, std::slice::from_ref(&work)).map_err(local)?;
+        if let Some(guard) = protected {
+            guard.check_external_writes(std::slice::from_ref(&work))?;
+        }
         if !work.missing.as_os_str().is_empty() || identity(&work.dir)? != self.parent_id {
             return Err(invalid("staging parent changed; leaving it untouched"));
         }
@@ -254,6 +258,7 @@ impl Preparation {
         roots: &[Root],
         pending_rename: bool,
         recovery_state: Option<(&Dir, &Path)>,
+        protected: Option<&Guard<'_>>,
         check: &Check<'_>,
     ) -> io::Result<()> {
         let dest = self
@@ -290,7 +295,7 @@ impl Preparation {
             return Err(invalid("backup destination parent was replaced"));
         }
         if pending_rename && !dir_entry_exists(&parent.dir, Path::new(name))? {
-            let work = self.open_work(roots)?;
+            let work = self.open_work(roots, protected)?;
             let child = self.open_child(&work.dir)?;
             let package = directory(&child, "package")?;
             verify(&package)?;
@@ -298,14 +303,14 @@ impl Preparation {
                 return Ok(());
             };
             let writable =
-                prepare_writable_roots(roots, &dest.path, &self.parent, state_path, None)?;
+                prepare_writable_roots(roots, &dest.path, &self.parent, state_path, protected)?;
             let writes = [
                 dest.path.clone(),
                 self.parent.clone(),
                 state_path.to_owned(),
             ];
             #[cfg(target_os = "linux")]
-            validate_retention(roots, &writes)?;
+            validate_retention(roots, &writes, protected)?;
             protect_backups(state, &writes)?;
             platform::publish(&child, package, &parent.dir, name.as_ref(), || {
                 check()?;
@@ -336,8 +341,9 @@ impl Preparation {
         state_path: &Path,
         name: &Path,
         roots: &[Root],
+        protected: Option<&Guard<'_>>,
     ) -> io::Result<()> {
-        let work = self.open_work(roots)?;
+        let work = self.open_work(roots, protected)?;
         // Check both before removing either the workspace or its retry record.
         check_unmarked_directory(state, state_path)?;
         crate::workflow::collection::reject_backup_writes(std::slice::from_ref(&work))?;
@@ -446,6 +452,7 @@ pub(super) fn archive_unverified_preparation(
         let reason = match record.check_publication(
             roots,
             name.extension().is_some_and(|ext| ext == "publishing"),
+            None,
             None,
             check,
         ) {
@@ -644,11 +651,12 @@ pub(super) fn recover(
                 if let Some(destination) = &record.destination {
                     writes.push(destination.path.clone());
                 }
-                guard
-                    .outside_library(&inventory::writable_roots(&writes).map_err(local)?)
-                    .map_err(local)?;
+                let writable = inventory::writable_roots(&writes).map_err(local)?;
+                guard.outside_library(&writable).map_err(local)?;
+                // An existing destination is only verified. A pending rename checks
+                // the destination against the full guard in prepare_writable_roots.
+                guard.check_external_writes(&writable[..2])?;
             }
-            let roots = protected.map_or(roots, |guard| &guard.protected);
             if matches!(
                 name.extension().and_then(|s| s.to_str()),
                 Some("publishing" | "published")
@@ -658,6 +666,7 @@ pub(super) fn recover(
                         roots,
                         name.extension().is_some_and(|ext| ext == "publishing"),
                         Some((state, state_path)),
+                        protected,
                         check,
                     ),
                     &format!(
@@ -672,7 +681,7 @@ pub(super) fn recover(
                 )?;
             }
             context(
-                record.cleanup(state, state_path, name, roots),
+                record.cleanup(state, state_path, name, roots, protected),
                 &record.parent.join(&record.child).display().to_string(),
             )?;
             cleaned = true;
