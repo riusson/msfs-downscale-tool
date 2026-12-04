@@ -229,6 +229,21 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     replacement::apply(&single, &p.id, || false, |_| {}).unwrap();
     replacement::restore(&first, || false).unwrap();
     let retained = single.output.join("originals/alpha");
+    let staging = sel(&community, "external-staging");
+    fs::create_dir(&staging.output).unwrap();
+    directory_link(
+        &retained,
+        &staging.output.join(".msfs-downscale-staging"),
+        true,
+    );
+    for replace in [false, true] {
+        let review = batch::preview(&staging, replace, &|| false, &|_| {}).unwrap();
+        assert!(
+            review.blocker.is_some() && review.summary.contains("backup"),
+            "{}",
+            review.summary
+        );
+    }
     directory_link(&retained, &library.join("backup-alias"), true);
     let s = sel(&library, "after-restore");
     let report = review(&s, true).run(&s, &|| false, &|_| {});

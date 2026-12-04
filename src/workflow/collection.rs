@@ -223,11 +223,11 @@ impl Collection {
                     "{:x}",
                     Sha256::digest(relative.as_os_str().as_encoded_bytes())
                 );
+                let suffix = format!("-{}-{}", library.cap, &key[..16]);
+                let prefix = &name[..name.floor_char_boundary(255 - suffix.len())];
                 Selection {
                     source: source.clone(),
-                    output: library
-                        .output
-                        .join(format!("{name}-{}-{}", library.cap, &key[..16])),
+                    output: library.output.join(format!("{prefix}{suffix}")),
                     cap: library.cap,
                 }
             })
@@ -325,17 +325,44 @@ impl Guard<'_> {
         )
     }
 
-    pub fn check_paths(&self, selection: &Selection, replace: bool) -> io::Result<()> {
-        self.collection.check_group(selection)?;
-        let work = selection.output.with_file_name(".msfs-downscale-staging");
-        if replace {
-            crate::build::replacement::check_collection_paths(&self.protected, selection)
-        } else {
-            inventory::check_writes(
-                &self.protected,
-                &inventory::writable_roots(&[selection.output.clone(), work]).map_err(local)?,
-            )
-            .map_err(local)
+    /// Cache shared directory checks only for the read-only preview. Building
+    /// and replacing validate the actual writable handles against all sources.
+    pub fn preview_paths(&self, replace: bool) -> impl FnMut(&Selection) -> io::Result<()> {
+        let mut directories = BTreeMap::new();
+        let mut check = move |path: PathBuf| {
+            directories
+                .entry(path)
+                .or_insert_with_key(|path| {
+                    let result = || -> io::Result<()> {
+                        let root = Root::open(path, true).map_err(local)?;
+                        let writable = std::slice::from_ref(&root);
+                        reject_backup_writes(writable)?;
+                        inventory::check_writes(&self.protected, writable).map_err(local)
+                    };
+                    result().map_err(|error| error.to_string())
+                })
+                .clone()
+                .map_err(io::Error::other)
+        };
+        move |selection| {
+            self.collection.check_group(selection)?;
+            // The common output parent was checked by Collection::guard; only
+            // an existing destination can redirect its last component.
+            if selection.output.try_exists()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("output already exists: {}", selection.output.display()),
+                ));
+            }
+            check(selection.output.with_file_name(".msfs-downscale-staging"))?;
+            if replace {
+                crate::build::replacement::check_collection_paths(
+                    selection,
+                    &self.collection.groups[&selection.source],
+                    &mut check,
+                )?;
+            }
+            Ok(())
         }
     }
 }
@@ -344,6 +371,28 @@ impl Guard<'_> {
 mod tests {
     use super::*;
     use crate::synthetic_package::Fixture;
+
+    #[test]
+    fn long_package_names_leave_space_for_the_stable_suffix() {
+        let fixture = Fixture::new();
+        let library = Selection {
+            source: fixture.0.join("library"),
+            output: fixture.0.join("output"),
+            cap: 2048,
+        };
+        let stem = "é".repeat(125);
+        for id in ["a", "b"] {
+            fixture.package(&format!("library/{stem}{id}"), &[]);
+        }
+        let groups = discover(&library.source, || false)
+            .unwrap()
+            .selections(&library);
+        assert_eq!(groups.len(), 2);
+        assert_ne!(groups[0].output, groups[1].output);
+        for group in groups {
+            fs::create_dir_all(group.output).unwrap();
+        }
+    }
 
     #[test]
     fn a_discovered_family_claims_its_members_once_and_binds_the_preview_to_them() {

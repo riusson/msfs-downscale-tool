@@ -36,19 +36,26 @@ pub fn preview(
     };
     let mut details = Vec::new();
     let mut summaries = vec![];
+    let check_cancel = || {
+        if cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "preview cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     let guard = batch.collection.guard(library)?;
+    let mut check_paths = guard.preview_paths(replace);
     for selection in selections {
         let label = selection.source.display().to_string();
         progress(&format!("Previewing {label}…"));
-        let result = guard
-            .check_paths(&selection, replace)
-            .and_then(|_| preview_package(&selection, replace, cancelled));
-        if cancelled() {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "preview cancelled",
-            ));
-        }
+        check_cancel()?;
+        let result =
+            check_paths(&selection).and_then(|_| preview_package(&selection, replace, cancelled));
+        check_cancel()?;
         let review = match result {
             Ok(review) => review,
             Err(error) => {
@@ -71,6 +78,7 @@ pub fn preview(
             batch.jobs.push((selection, review.id));
         }
     }
+    drop(check_paths);
     summaries.extend(batch.skipped.iter().cloned());
     Ok(Review {
         id: String::new(),
@@ -110,8 +118,20 @@ impl Batch {
                 ))
             };
             if self.replace {
-                for (selection, _) in &self.jobs {
-                    guard.check_paths(selection, true)?;
+                let mut check_paths = guard.preview_paths(true);
+                for (i, (selection, _)) in self.jobs.iter().enumerate() {
+                    notify(i, "Checking the reviewed replacement and destination…");
+                    if cancelled() {
+                        return Ok(vec!["Cancelled — not started".into(); self.jobs.len()]);
+                    }
+                    if let Err(error) = check_paths(selection) {
+                        let mut reports = vec![
+                            "Skipped — another group failed preflight".into();
+                            self.jobs.len()
+                        ];
+                        reports[i] = format!("Failed — {error}");
+                        return Ok(reports);
+                    }
                 }
                 return replacement::apply_collection(&guard, &self.jobs, cancelled, notify);
             }
@@ -135,10 +155,8 @@ impl Batch {
                 .collect())
         })();
         let reports = result.unwrap_or_else(|e| {
-            vec![
-                format!("{} — {e}", if cancelled() { "Cancelled" } else { "Failed" });
-                self.jobs.len()
-            ]
+            let status = if cancelled() { "Cancelled" } else { "Skipped" };
+            vec![format!("{status} — collection could not start: {e}"); self.jobs.len()]
         });
         let mut lines: Vec<_> = self
             .labels
@@ -154,5 +172,58 @@ impl Batch {
             );
         }
         lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, fs};
+
+    #[test]
+    fn replacement_preflight_reports_the_group_and_can_cancel_before_backups() {
+        let fixture = crate::package::Fixture::new();
+        let texture = crate::ktx2::texture(133, 4096, 8, 2, &[]);
+        for package in ["library/alpha", "library/bravo"] {
+            fixture.package(package, &[("panel.ktx2", &texture)]);
+        }
+        let library = Selection {
+            source: fixture.0.join("library"),
+            output: fixture.0.join("backups"),
+            cap: 2048,
+        };
+        let review = || {
+            preview(&library, true, &|| false, &|_| {})
+                .unwrap()
+                .batch
+                .unwrap()
+        };
+        let batch = review();
+        let cancelled = Cell::new(false);
+        let report = batch.run(&library, &|| cancelled.get(), &|phase| {
+            if phase.starts_with("2 / 2") {
+                cancelled.set(true);
+            }
+        });
+        assert_eq!(report.matches(": Cancelled").count(), 2, "{report}");
+        assert!(!library.output.exists());
+
+        let batch = review();
+        let first = batch.jobs[0].0.output.clone();
+        fs::create_dir_all(&batch.jobs[1].0.output).unwrap();
+        let report = batch.run(&library, &|| false, &|_| {});
+        assert!(
+            report
+                .lines()
+                .any(|l| l.contains("alpha") && l.contains(": Skipped")),
+            "{report}"
+        );
+        assert!(
+            report.lines().any(|l| l.contains("bravo")
+                && l.contains(": Failed")
+                && l.contains("already exists")),
+            "{report}"
+        );
+        assert!(!first.exists());
     }
 }

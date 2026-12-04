@@ -531,15 +531,23 @@ impl Prepared {
     }
 }
 
-pub(crate) fn check_collection_paths(protected: &[Root], selection: &Selection) -> io::Result<()> {
-    let roots = inventory::checked_sources(&selection.sources()?, &[]).map_err(local)?;
-    let path = state_path()?;
-    check_group_writes(protected, &roots, selection, &path)?;
-    let state = Root::open(&path, true).map_err(local)?;
-    if state.missing.as_os_str().is_empty() && active(&state.dir, &roots)?.is_some() {
-        return Err(invalid(
-            "restore the existing replacement before starting another",
-        ));
+pub(crate) fn check_collection_paths(
+    selection: &Selection,
+    _resolved: &[PathBuf],
+    _check_directory: &mut impl FnMut(PathBuf) -> io::Result<()>,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    for path in _resolved {
+        _check_directory(swap::retention_path(path))?;
+    }
+    let state = Root::open(&state_path()?, true).map_err(local)?;
+    if state.missing.as_os_str().is_empty() {
+        let roots = inventory::source_roots(&selection.sources()?).map_err(local)?;
+        if active(&state.dir, &roots)?.is_some() {
+            return Err(invalid(
+                "restore the existing replacement before starting another",
+            ));
+        }
     }
     Ok(())
 }
@@ -573,6 +581,7 @@ pub fn apply_collection(
     progress: impl Fn(usize, &str),
 ) -> io::Result<Vec<String>> {
     let check = checked(&cancelled);
+    check()?;
     let state_path = state_path()?;
     let state_root = Root::open(&state_path, true).map_err(local)?;
     let protected = guard.protected.as_slice();
@@ -584,13 +593,20 @@ pub fn apply_collection(
     let _lock = lock(&state, false)?;
     let mut pending = std::collections::VecDeque::new();
     let mut reports = vec![None; jobs.len()];
-    let failed = |error: io::Error| {
+    let failed = |error: &io::Error| {
         format!(
             "{} — {error}",
             if cancelled() { "Cancelled" } else { "Failed" }
         )
     };
-    let mut stopped = false;
+    let stop_reason = || {
+        if cancelled() {
+            "Cancelled"
+        } else {
+            "Skipped — another group failed"
+        }
+    };
+    let mut stopped = None;
     for (i, (selection, id)) in jobs.iter().enumerate() {
         let result = check()
             .and_then(|_| guard.collection.check_group(selection))
@@ -609,19 +625,31 @@ pub fn apply_collection(
         match result {
             Ok(group) => pending.push_back((i, group)),
             Err(error) => {
-                reports[i] = Some(failed(error));
-                stopped = true;
+                reports[i] = Some(failed(&error));
+                stopped = Some(stop_reason());
                 break;
             }
         }
     }
     // Keep handles to every published backup until the first pre-write check.
     while let Some((i, group)) = pending.pop_front() {
-        let failed_index = std::cell::Cell::new(i);
-        let result = if stopped || cancelled() {
-            group.discard(&state, Ok(()))
-        } else {
-            let (selection, _) = &jobs[i];
+        if cancelled() {
+            stopped.get_or_insert("Cancelled");
+        }
+        let (selection, _) = &jobs[i];
+        if let Some(reason) = stopped {
+            let report = reports[i].get_or_insert_with(|| reason.to_string());
+            if let Err(error) = group.discard(&state, Ok(())) {
+                report.push_str(&format!("; {error}"));
+            }
+            report.push_str(&format!(
+                "; backup destination: {}",
+                selection.output.display()
+            ));
+            continue;
+        }
+        let barrier_failure = std::cell::Cell::new(None);
+        let result = {
             let ready = guard.collection.check_group(selection).and_then(|_| {
                 platform::check_directory(&state, &state_root)?;
                 check_group_writes(protected, &group.roots, selection, &state_path)
@@ -638,7 +666,13 @@ pub fn apply_collection(
                             .check_group(&jobs[*n].0)
                             .and_then(|_| later.check_originals(&check))
                             .and_then(|_| later.cleanup.verify_published(&later.roots, &check))
-                            .inspect_err(|_| failed_index.set(*n))?;
+                            .map_err(|error| {
+                                barrier_failure.set(Some((*n, failed(&error))));
+                                io::Error::new(
+                                    error.kind(),
+                                    "another group did not pass the backup check",
+                                )
+                            })?;
                     }
                 }
                 guard.collection.check_group(selection)?;
@@ -657,21 +691,24 @@ pub fn apply_collection(
             }
         };
         if let Err(error) = result {
-            reports[failed_index.get()] = Some(format!(
-                "{}. For interrupted installed writes, select the original package and Restore originals.",
-                failed(error)
-            ));
-            stopped = true;
+            stopped = Some(stop_reason());
+            reports[i] = Some(if let Some((n, reason)) = barrier_failure.take() {
+                reports[n] = Some(reason);
+                format!(
+                    "{} — {error}",
+                    if cancelled() { "Cancelled" } else { "Skipped" }
+                )
+            } else {
+                format!(
+                    "{}. For interrupted installed writes, select the original package and Restore originals.",
+                    failed(&error)
+                )
+            });
         }
     }
-    let skipped = if cancelled() {
-        "Cancelled"
-    } else {
-        "Skipped — another group failed"
-    };
     Ok(reports
         .into_iter()
-        .map(|r| r.unwrap_or_else(|| skipped.into()))
+        .map(|r| r.unwrap_or_else(|| stopped.unwrap_or("Skipped").into()))
         .collect())
 }
 
