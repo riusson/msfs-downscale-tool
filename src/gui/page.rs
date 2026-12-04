@@ -185,7 +185,7 @@ impl Desktop {
                         if primary(ui, !busy, "Confirm archival of the reviewed records") {
                             self.start(ui.ctx(), Task::Retire(id));
                         }
-                    } else if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Review previous replacement or legacy preparation")).clicked() {
+                    } else if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Review previous replacement or preparation")).clicked() {
                         self.start(ui.ctx(), Task::ReviewRetirement);
                     }
                     return;

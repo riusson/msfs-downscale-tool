@@ -118,7 +118,7 @@ pub(super) fn retirement(
 ) -> io::Result<Retirement> {
     with_recovery_state(source, state_path, |roots, state, active| {
         let Some((name, mut record)) = active else {
-            return staging::archive_legacy_preparation(source, roots, state, reviewed, check);
+            return staging::archive_unverified_preparation(source, roots, state, reviewed, check);
         };
         let name = name.as_str();
         let swap = format!("{name}.swap");

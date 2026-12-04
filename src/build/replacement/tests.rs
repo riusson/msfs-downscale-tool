@@ -927,7 +927,7 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
             let staging = s.output.with_file_name(".msfs-downscale-staging");
             if matches!(
                 mode.as_str(),
-                "before-rename" | "after-rename" | "legacy-before"
+                "before-rename" | "after-rename" | "legacy-before" | "damaged-before"
             ) && state.read_dir().is_ok_and(|mut entries| {
                 entries.any(|e| {
                     e.unwrap()
@@ -974,7 +974,7 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                 &p.id,
                 interrupt,
                 |phase| {
-                    if (matches!(mode.as_str(), "published" | "legacy")
+                    if (matches!(mode.as_str(), "published" | "legacy" | "damaged")
                         && phase.starts_with("Checking the published backup"))
                         || (mode == "before-active" && phase.starts_with("Preflight passed"))
                         || (mode == "active" && phase.starts_with("Applying verified"))
@@ -996,6 +996,8 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         "published",
         "legacy",
         "legacy-before",
+        "damaged",
+        "damaged-before",
         "before-active",
         "active",
         "swapped",
@@ -1183,8 +1185,11 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
             )
             .unwrap();
             restore_with_state(&s.source, || false, &state).unwrap();
-        } else if matches!(mode, "published" | "legacy" | "legacy-before") {
-            let phase = if mode == "legacy-before" {
+        } else if matches!(
+            mode,
+            "published" | "legacy" | "legacy-before" | "damaged" | "damaged-before"
+        ) {
+            let phase = if mode.ends_with("-before") {
                 "publishing"
             } else {
                 "published"
@@ -1197,7 +1202,7 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
             let mut prep: serde_json::Value =
                 serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
             let workspace = work.join(prep["child"].as_str().unwrap());
-            let backup = if mode == "legacy-before" {
+            let backup = if phase == "publishing" {
                 workspace.join("package")
             } else {
                 s.output.clone()
@@ -1226,29 +1231,46 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                 ));
                 assert!(!record.exists());
             } else {
-                prep["destination"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("tree_sha256");
-                let raw = prep.to_string();
-                fs::write(&record, &raw).unwrap();
-                assert!(
-                    recover()
-                        .unwrap_err()
-                        .to_string()
-                        .contains("no backup digest")
-                );
                 let archive = |confirm: Option<&str>| {
                     retire::retirement(&s.source, &state, confirm, &|| Ok(()))
                 };
+                let damaged = mode.starts_with("damaged");
+                let failure = if damaged {
+                    assert!(archive(None).is_err());
+                    assert_eq!(s.output.exists(), phase == "published");
+                    fs::remove_file(&backed_up).unwrap();
+                    "backup contents changed"
+                } else {
+                    prep["destination"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("tree_sha256");
+                    fs::write(&record, prep.to_string()).unwrap();
+                    "no backup digest"
+                };
+                let raw = fs::read_to_string(&record).unwrap();
+                assert!(recover().unwrap_err().to_string().contains(failure));
                 let review = archive(None).unwrap();
                 assert!(
                     review.summary.contains("Archive only")
+                        && review.summary.contains(failure)
+                        && review
+                            .summary
+                            .contains(prep["destination"]["path"].as_str().unwrap())
                         && review
                             .summary
                             .contains(workspace.file_name().unwrap().to_str().unwrap())
                 );
                 let confirm = || archive(Some(&review.id));
+                if damaged {
+                    fs::write(&backed_up, &bytes).unwrap();
+                    assert!(
+                        confirm().is_err(),
+                        "a repaired backup must invalidate confirmation"
+                    );
+                    assert_eq!(s.output.exists(), phase == "published");
+                    fs::remove_file(&backed_up).unwrap();
+                }
                 fs::write(&record, format!("{raw}\n")).unwrap();
                 assert!(confirm().is_err());
                 fs::write(&record, &raw).unwrap();
@@ -1272,7 +1294,7 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                 confirm().unwrap();
                 assert_eq!(fs::read_to_string(&archived).unwrap(), raw);
                 assert!(!record.exists());
-                assert_eq!(fs::read(&backed_up).unwrap(), bytes);
+                assert_eq!(backed_up.exists(), !damaged);
                 let staged_file = workspace.join("textures/aircraft/panel.ktx2");
                 let staged = fs::read(&staged_file).unwrap();
                 let fresh = Selection {
@@ -1297,7 +1319,13 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                 restore_with_state(&s.source, || false, &state).unwrap();
                 assert_eq!(fs::read(staged_file).unwrap(), staged);
             }
-            assert_eq!(fs::read(&backed_up).unwrap(), bytes);
+            if mode.starts_with("damaged") {
+                assert!(!backed_up.exists());
+                assert!(backup.join("BACKUP-COMPLETE").is_file());
+                assert_eq!(s.output.exists(), phase == "published");
+            } else {
+                assert_eq!(fs::read(&backed_up).unwrap(), bytes);
+            }
         } else if mode == "before-active" || mode == "active" {
             let active = fs::read_dir(&state)
                 .unwrap()
@@ -1367,7 +1395,11 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         }
         assert_eq!(
             fs::read_dir(&work).unwrap().count(),
-            if mode.starts_with("legacy") { 2 } else { 1 }
+            if mode.starts_with("legacy") || mode.starts_with("damaged") {
+                2
+            } else {
+                1
+            }
         );
         assert_eq!(
             fs::read(work.join("other-operation/note")).unwrap(),

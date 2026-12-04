@@ -178,19 +178,20 @@ impl Preparation {
         Ok(work)
     }
 
-    fn finish_publication(
+    // Archive review verifies the same candidate as recovery, without publishing it.
+    fn check_publication(
         &self,
-        dest: &Destination,
         roots: &[Root],
-        state: &Dir,
-        state_path: &Path,
-        may_publish: bool,
+        pending_rename: bool,
+        recovery_state: Option<(&Dir, &Path)>,
         check: &Check<'_>,
     ) -> io::Result<()> {
+        let dest = self
+            .destination
+            .as_ref()
+            .ok_or_else(|| invalid("legacy preparation has no recorded destination"))?;
         let Some(expected) = &dest.tree_sha256 else {
-            return Err(invalid(
-                "legacy publication record has no backup digest; preserving staging and destination. Choose Review previous replacement or legacy preparation to archive only the record",
-            ));
+            return Err(invalid("legacy publication record has no backup digest"));
         };
         let verify = |candidate: &Dir| {
             if identity(candidate)? != self.backup_id {
@@ -218,11 +219,14 @@ impl Preparation {
         if parent.existing != parent_path || identity(&parent.dir)? != dest.parent_id {
             return Err(invalid("backup destination parent was replaced"));
         }
-        if may_publish && !dir_entry_exists(&parent.dir, Path::new(name))? {
+        if pending_rename && !dir_entry_exists(&parent.dir, Path::new(name))? {
             let work = self.open_work(roots)?;
             let child = self.open_child(&work.dir)?;
             let package = directory(&child, "package")?;
             verify(&package)?;
+            let Some((state, state_path)) = recovery_state else {
+                return Ok(());
+            };
             let sources: Vec<_> = roots.iter().map(|r| r.spelling.clone()).collect();
             let (_, [target, stage, records]) =
                 prepare_roots(&sources, &dest.path, &self.parent, state_path)?;
@@ -250,7 +254,10 @@ impl Preparation {
         if identity(&directory(&parent.dir, name)?)? != self.backup_id {
             return Err(invalid("published backup moved during verification"));
         }
-        sync_dir(&parent.dir)
+        if recovery_state.is_some() {
+            sync_dir(&parent.dir)?;
+        }
+        Ok(())
     }
 
     fn cleanup(&self, state: &Dir, name: &Path, roots: &[Root]) -> io::Result<()> {
@@ -303,7 +310,7 @@ fn dir_entry_exists(dir: &Dir, path: &Path) -> io::Result<bool> {
 }
 
 // Called under the operation lock only when no active transaction matches the selection.
-pub(super) fn archive_legacy_preparation(
+pub(super) fn archive_unverified_preparation(
     source: &Path,
     roots: &[Root],
     state: &Dir,
@@ -326,13 +333,7 @@ pub(super) fn archive_legacy_preparation(
         let mut bytes = Vec::new();
         regular(state, file_name)?.read_to_end(&mut bytes)?;
         let record: Preparation = serde_json::from_slice(&bytes)?;
-        if record
-            .destination
-            .as_ref()
-            .and_then(|d| d.tree_sha256.as_ref())
-            .is_some()
-            || !roots.iter().any(|r| record.sources.contains(&r.existing))
-        {
+        if !roots.iter().any(|r| record.sources.contains(&r.existing)) {
             continue;
         }
         if dir_entry_exists(state, &name.with_extension("json"))?
@@ -342,29 +343,46 @@ pub(super) fn archive_legacy_preparation(
                 "an active transaction or unfinished swap exists; cannot archive the preparation",
             ));
         }
+        let reason = match record.check_publication(
+            roots,
+            name.extension().is_some_and(|ext| ext == "publishing"),
+            None,
+            check,
+        ) {
+            Ok(()) => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(error) => error.to_string(),
+        };
         let destination = record
             .destination
             .as_ref()
             .map(|d| d.path.display().to_string())
             .unwrap_or_else(|| "not recorded".into());
         let summary = format!(
-            "Selected package: {}\nBackup destination: {destination}\nStaging workspace: {}\nArchive only the legacy preparation record. Its backup has not been verified. All files remain in place. Preview again with an unused backup destination.",
+            "Selected package: {}\nBackup destination: {destination}\nStaging workspace: {}\nVerification failed: {reason}.\nArchive only the preparation record. All files remain in place. Preview again with an unused backup destination.",
             source.display(),
             record.parent.join(&record.child).display()
         );
         let content_hash = format!("{:x}", Sha256::digest(&bytes));
-        let id = tree_digest(&("archive-preparation-v1", source, &name, content_hash))?;
+        let id = tree_digest(&(
+            "archive-preparation-v2",
+            source,
+            &name,
+            content_hash,
+            reason,
+        ))?;
         if candidate
             .replace((name, Retirement { id, summary }))
             .is_some()
         {
             return Err(invalid(
-                "multiple legacy preparations match the selected package",
+                "multiple unverified preparations match the selected package",
             ));
         }
     }
-    let (name, review) = candidate
-        .ok_or_else(|| invalid("no active replacement or legacy publication for this package"))?;
+    let (name, review) = candidate.ok_or_else(|| {
+        invalid("no active replacement or unverified preparation to archive for this package")
+    })?;
     if let Some(reviewed) = reviewed {
         if reviewed != review.id {
             return Err(invalid("preparation changed; review archival again"));
@@ -438,24 +456,21 @@ pub(super) fn recover(
                 name.extension().and_then(|s| s.to_str()),
                 Some("publishing" | "published")
             ) {
-                let dest = record.destination.as_ref().ok_or_else(|| {
-                    invalid(
-                        "legacy preparation has no recorded destination; review it for archival",
-                    )
-                })?;
                 context(
-                    record.finish_publication(
-                        dest,
+                    record.check_publication(
                         roots,
-                        state,
-                        state_path,
                         name.extension().is_some_and(|ext| ext == "publishing"),
+                        Some((state, state_path)),
                         check,
                     ),
                     &format!(
-                        "{} -> {}",
+                        "Review previous replacement or preparation if verification fails. {} -> {}",
                         record.parent.join(&record.child).display(),
-                        dest.path.display()
+                        record
+                            .destination
+                            .as_ref()
+                            .map(|d| d.path.display().to_string())
+                            .unwrap_or_else(|| "destination not recorded".into())
                     ),
                 )?;
             }
