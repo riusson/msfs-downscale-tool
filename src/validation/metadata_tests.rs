@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
-    build::build_aggressive, planning::aggressive_snapshot, synthetic_ktx2,
+    build::build_aggressive, planning::preview_aggressive, synthetic_ktx2,
     synthetic_package::Fixture,
 };
+use cap_tempfile::ambient_authority;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -24,29 +25,45 @@ fn sidecar_access_failure_is_not_a_layout_parse_error() {
 }
 
 #[test]
-fn generated_manifest_requires_its_own_exact_package_version() {
+fn generated_manifest_requires_exact_package_version_and_content_type() {
     let temp = Fixture::new();
     let dir = Dir::open_ambient_dir(&temp.0, ambient_authority()).unwrap();
     let mut doc = json!({
+        "content_type": "MISC",
+        "notes": {"content_type": "MISC"},
+        "package_version": OVERLAY_PACKAGE_VERSION,
         "dependencies": [{"name": "base", "package_version": OVERLAY_PACKAGE_VERSION}],
         "package_order_hint": "CUSTOM_SIMOBJECTS_PATCH",
         "total_package_size": "1"
     });
-    for version in [None, Some(""), Some("1.0.1"), Some(OVERLAY_PACKAGE_VERSION)] {
-        if let Some(version) = version {
-            doc["package_version"] = version.into();
-        }
-        dir.write("manifest.json", doc.to_string()).unwrap();
-        let dependencies = BTreeMap::from([("base".into(), OVERLAY_PACKAGE_VERSION.into())]);
-        let result = verify_manifest(&dir, dependencies, None, 1, None);
-        if version == Some(OVERLAY_PACKAGE_VERSION) {
-            result.unwrap();
-        } else {
-            let err = result.unwrap_err().to_string();
-            assert!(
-                err.contains("manifest.json") && err.contains("package_version"),
-                "{err}"
+    for (field, wrong, valid) in [
+        ("package_version", "1.0.1", OVERLAY_PACKAGE_VERSION),
+        ("content_type", "AIRCRAFT", "MISC"),
+    ] {
+        doc.as_object_mut().unwrap().remove(field);
+        for value in [None, Some(""), Some(wrong), Some(valid)] {
+            if let Some(value) = value {
+                doc[field] = value.into();
+            }
+            dir.write("manifest.json", doc.to_string()).unwrap();
+            let dependencies = BTreeMap::from([("base".into(), OVERLAY_PACKAGE_VERSION.into())]);
+            let result = verify_manifest(
+                &dir,
+                dependencies,
+                None,
+                Some("CUSTOM_SIMOBJECTS_PATCH"),
+                1,
+                None,
             );
+            if value == Some(valid) {
+                result.unwrap();
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.contains("manifest.json") && err.contains(field),
+                    "{err}"
+                );
+            }
         }
     }
 }
@@ -66,7 +83,7 @@ fn completed_bundle_enforces_byte_limits_and_stops_before_decoding_an_excess_row
         json!({"package_version": "v".repeat(4096)}).to_string(),
     )
     .unwrap();
-    let (plan, inventory) = aggressive_snapshot(&roots, 8, |_, _| Ok(())).unwrap();
+    let (plan, inventory) = preview_aggressive(&roots, 8, || false).unwrap();
     let bundle = temp.0.join("out");
     build_aggressive(&roots, &plan, &bundle, &temp.0.join("work"), || false).unwrap();
     let package = &bundle;

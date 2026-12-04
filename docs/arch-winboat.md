@@ -1,6 +1,6 @@
 # Local checks with Podman and WinBoat
 
-Run the Linux build in the official Rust container and the Windows build in a WinBoat VM on the same Arch host. Both use the scaffold's synthetic tests. No host Rust installation is needed.
+Before merging a PR, test its head commit in the Linux container and in WinBoat. For packaging or converter changes, also run the [packaged conversion checks](#windows-packaging-and-native-conversion). Record the commit SHA, toolchain versions, pass counts, and any failures or skips on the PR. These checks use synthetic data and no GitHub Actions minutes.
 
 ## Check the Arch host
 
@@ -22,7 +22,7 @@ Look for accessible KVM, at least two CPU threads and 4 GiB RAM, rootless Podman
 
 ## Linux: build a read-only checkout
 
-From a clean repository root, record `git rev-parse HEAD`. To reproduce the run below, check out `09b75931c1872d8ed0db8ddb407a0d162cad78ca` in a clean clone. Run without `sudo`:
+From a clean checkout of the PR, record `git rev-parse HEAD`. Run without `sudo`:
 
 ```sh
 image=docker.io/library/rust@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94
@@ -32,11 +32,14 @@ podman run --rm -v "$PWD:/src:ro" -w /src -e CARGO_TARGET_DIR=/tmp/target "$imag
   cargo -V
   cargo fmt --version
   cargo clippy --version
-  cargo build --locked
+  cargo fetch --locked
+  export CARGO_NET_OFFLINE=true
+  cargo build --locked --features gui
   cargo fmt --all -- --check
-  cargo clippy --locked --workspace --all-targets
-  cargo test --locked --workspace
+  cargo clippy --locked --workspace --all-targets --features gui
+  cargo test --locked --workspace --features gui
   cargo run --locked -- --help
+  cargo run --locked -- --version
 '
 ```
 
@@ -46,7 +49,7 @@ The image digest pins the tested Bookworm image. Components and locked dependenc
 
 1. Start WinBoat, choose the **Podman** backend, allocate the guest disk and complete Windows setup. Open the Windows desktop.
 2. In the guest, install Git for Windows and Microsoft's **Visual Studio Build Tools**. Select **Desktop development with C++**, including the x64/x86 MSVC build tools and a Windows SDK.
-3. Install [rustup for Windows](https://rustup.rs/) and PowerShell 7 in the guest. Open `pwsh`, select `rustup default stable-x86_64-pc-windows-msvc` and run `rustup component add rustfmt clippy`. To match the recorded Linux compiler exactly, select `rustup default 1.100.0-x86_64-pc-windows-msvc` before adding the components.
+3. Use [rustup for Windows](https://rustup.rs/) with stable x64 MSVC, rustfmt and Clippy. Open PowerShell 7.4 or newer (`pwsh`) for the commands below.
 4. Clone onto the guest's own disk. For the private repository, use Git Credential Manager (included with Git for Windows). In guest PowerShell:
 
    ```powershell
@@ -57,13 +60,16 @@ The image digest pins the tested Bookworm image. Components and locked dependenc
 
    Enter the displayed code at <https://github.com/login/device> in your host browser and authorize the account with repository access before cloning.
 
-   Alternatively, keep GitHub credentials out of the guest: from the host checkout at the revision to test, run `git bundle create "$HOME/scaffold.bundle" HEAD`. Copy that file through a redirected folder to the guest's Downloads directory. In place of the HTTPS clone, run `git clone "$HOME\Downloads\scaffold.bundle" C:\src\msfs-downscale-tool` in guest PowerShell.
+   Alternatively, keep GitHub credentials out of the guest: from the host checkout run `git bundle create "$HOME/review.bundle" HEAD`. Copy it to the guest's Downloads directory, then run `git clone "$HOME\Downloads\review.bundle" C:\src\msfs-downscale-tool`. For subsequent runs, transfer a fresh bundle and run `git fetch "$HOME\Downloads\review.bundle" HEAD` from the guest checkout.
 
    For either clone, verify the revision and toolchain:
 
    ```powershell
    Set-Location C:\src\msfs-downscale-tool
-   git checkout --detach 09b75931c1872d8ed0db8ddb407a0d162cad78ca
+   $ErrorActionPreference = 'Stop'
+   $PSNativeCommandUseErrorActionPreference = $true
+   $sha = Read-Host 'Commit SHA tested on Linux'
+   git checkout --detach $sha
    git rev-parse HEAD
    rustc -Vv
    cargo -V
@@ -71,8 +77,47 @@ The image digest pins the tested Bookworm image. Components and locked dependenc
    cargo clippy --version
    ```
 
-   Confirm `C:` is NTFS, the SHA matches the Linux run (substitute that SHA for later runs), and `rustc -Vv` reports `x86_64-pc-windows-msvc`. Keep the checkout and Cargo target directory on the guest disk; WinBoat's shared Linux home and redirected drives exercise different filesystem semantics.
-5. In that PowerShell window, run the [scaffold build, CLI, fmt, Clippy and test commands](development.md#rust-bootstrap-linux-and-windows) one at a time. Record each exit status (`$LASTEXITCODE`), test count and the CLI usage line with the SHA and toolchain versions.
+   Confirm `C:` is NTFS, the checkout is clean, the SHA matches Linux, and `rustc -Vv` reports `x86_64-pc-windows-msvc`. Keep the checkout, `target` and `$env:TEMP` on guest-local NTFS; redirected drives exercise different filesystem semantics.
+5. Run the portable checks and launch the CLI through a junction using different filename case:
+
+   ```powershell
+   $env:CARGO_TARGET_DIR = Join-Path $PWD 'target'
+   $env:CARGO_NET_OFFLINE = 'false'
+   cargo fetch --locked
+   $env:CARGO_NET_OFFLINE = 'true'
+   cargo build --locked --features gui
+   cargo fmt --all -- --check
+   cargo clippy --locked --workspace --all-targets --features gui
+   cargo test --locked --workspace --features gui
+   cargo run --locked -- --help
+   cargo run --locked -- --version
+
+   $dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP "msfs-check-$([guid]::NewGuid())")
+   $package = New-Item -ItemType Directory -Path "$dir\Synthetic package"
+   Copy-Item target/debug/msfs-downscale.exe "$package\Tool.EXE"
+   $alias = New-Item -ItemType Junction -Path "$dir\Alias été" -Target $package.FullName
+   & "$alias\tool.exe" --version
+   ```
+
+## Windows packaging and native conversion
+
+In the same guest PowerShell session, with Python 3.9+ on `PATH`, run the checks below. Packaging fetches and verifies the pinned converter and notice files. The Rust documentation component supplies the standard-library notices.
+
+```powershell
+$env:RUSTUP_TOOLCHAIN = '1.100.1'
+rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rust-docs
+rustc -Vv
+./tests/package-windows.ps1
+$gui = ./scripts/package-windows.ps1 -Gui
+python -c "from pathlib import Path; import sys; doc = Path('target/windows-notices/THIRD-PARTY-NOTICES.txt').read_bytes(); sys.exit(0 if doc and doc in Path(sys.argv[1]).read_bytes() else 'Missing GUI notices')" $gui
+$cli = ./scripts/package-windows.ps1
+if (!((& $cli --help) -match 'Copyright \(c\) Microsoft Corporation')) { throw 'Missing CLI notice' }
+$env:MSFS_TEST_PACKAGED_CLI = Join-Path $dir.FullName 'standalone msfs-downscale.exe'
+Copy-Item -LiteralPath $cli -Destination $env:MSFS_TEST_PACKAGED_CLI
+cargo test --locked --release --workspace --features gui,bundled-texconv --target x86_64-pc-windows-msvc
+```
+
+Confirm `tests/native_conversion.rs` ran tests and the standalone CLI passed with and without a converter override. Report opt-in skips separately. After testing, delete the temporary `$dir` created in step 5 and close this shell to discard the test-specific environment variables. A successful VM run does not establish GUI rendering, MSFS loading or rollback.
 
 ## Verification record
 

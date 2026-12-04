@@ -2,7 +2,7 @@
 use crate::build::{BuildPhase, build_with_progress, plan_id, preflight_build};
 use crate::inventory::{discover_packages, validate_roots};
 use crate::models::{BuildReport, Inventory, Plan, TextureAction};
-use crate::planning::{PlanError, preview_aggressive};
+use crate::planning::{PlanError, preview_aggressive, verification_snapshot};
 use crate::validation::verify_completed_with_cancel;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -44,32 +44,27 @@ fn input(message: String) -> io::Error {
 }
 
 impl Selection {
-    fn sources(&self) -> io::Result<Vec<PathBuf>> {
+    pub(crate) fn sources(&self) -> io::Result<Vec<PathBuf>> {
         if !CAPS.contains(&self.cap) {
             return Err(input("expected 512, 1024, 2048 or 4096 pixels".into()));
         }
         discover_packages(&self.source).map_err(|e| input(e.local_detail()))
     }
 
-    fn snapshot(
-        &self,
-        sources: &[PathBuf],
-        cancelled: impl Fn() -> bool,
-    ) -> io::Result<(Plan, Inventory)> {
-        preview_aggressive(sources, self.cap, cancelled).map_err(|e| {
-            let detail = match e {
-                PlanError::Scan(error) => error.local_detail(),
-                other => other.to_string(),
-            };
-            input(format!("inspect {}: {detail}", self.source.display()))
-        })
+    fn inspection_error(&self, e: PlanError) -> io::Error {
+        input(format!(
+            "inspect {}: {}",
+            self.source.display(),
+            e.local_detail()
+        ))
     }
 
     pub fn preview(&self, work: &Path, cancelled: impl Fn() -> bool) -> io::Result<Preview> {
         let sources = self.sources()?;
         preflight_build(&sources, &self.output, work)
             .map_err(|e| input(format!("check source/output/work paths: {e}")))?;
-        let (plan, inventory) = self.snapshot(&sources, &cancelled)?;
+        let (plan, inventory) = preview_aggressive(&sources, self.cap, &cancelled)
+            .map_err(|e| self.inspection_error(e))?;
         let mut changed = 0;
         let mut blocked = 0;
         let mut overlay_bytes = 0;
@@ -119,7 +114,8 @@ impl Selection {
         let sources = self.sources()?;
         validate_roots(&sources, std::slice::from_ref(&self.output))
             .map_err(|e| input(format!("check source/output paths: {}", e.local_detail())))?;
-        let (plan, inventory) = self.snapshot(&sources, &cancelled)?;
+        let (plan, inventory) = verification_snapshot(&sources, self.cap, &cancelled)
+            .map_err(|e| self.inspection_error(e))?;
         verify_completed_with_cancel(&sources, &plan, &inventory, &self.output, true, cancelled)
     }
 }

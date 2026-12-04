@@ -20,7 +20,7 @@ impl MappingBlocker {
     }
 }
 
-/// Check the planner's proposed KTX2 writes (exact package ID, exact layout path)
+/// Check the planner's proposed texture writes (exact package ID, exact layout path)
 /// and their declared companions against a complete scan of all selected packages.
 /// This checks virtual names only; it neither validates texture contents nor
 /// authorizes filesystem access from a saved inventory.
@@ -74,9 +74,9 @@ pub(crate) fn overlay_mapping_blockers(
             .packages
             .get(id)
             .and_then(|p| p.files.get(path))
-            .filter(|f| f.kind == FileKind::Ktx2)
+            .filter(|f| matches!(f.kind, FileKind::Ktx2 | FileKind::Dds))
         else {
-            block("replacement is not an inventoried KTX2");
+            block("replacement is not an inventoried texture");
             continue;
         };
         let key = paths::folded(path);

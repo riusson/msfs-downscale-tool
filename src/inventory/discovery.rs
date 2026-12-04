@@ -1,4 +1,4 @@
-use super::{InventoryError, Result, parse_metadata, paths::root_spelling};
+use super::{InventoryError, Result, parse_manifest_fields, paths::root_spelling};
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,6 +6,26 @@ use std::path::{Path, PathBuf};
 const A320: &str = "fnx-aircraft-320";
 const COMMON: &str = "fnx-aircraft-a32x-common";
 const EXPANSION: &str = "fnx-aircraft-319-321";
+
+pub(crate) fn optional_family(
+    roots: &[super::Root],
+) -> Option<([&super::Root; 2], Option<&super::Root>)> {
+    if !is_family(roots) {
+        return None;
+    }
+    let find = |id: &str| {
+        roots.iter().find(|r| {
+            r.spelling
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case(id))
+        })
+    };
+    Some(([find(A320)?, find(COMMON)?], find(EXPANSION)))
+}
+
+pub(crate) fn is_optional_member(id: &str) -> bool {
+    id.eq_ignore_ascii_case(EXPANSION)
+}
 
 fn member_id(name: &str) -> Option<&'static str> {
     [A320, COMMON, EXPANSION]
@@ -48,14 +68,15 @@ pub fn discover_packages(selected: &Path) -> Result<Vec<PathBuf>> {
     Ok(members.into_values().collect())
 }
 
-pub(super) fn is_family(roots: &[(PathBuf, PathBuf)]) -> bool {
-    let Some((first, _)) = roots.first() else {
+pub(super) fn is_family(roots: &[super::paths::Root]) -> bool {
+    let Some(first) = roots.first() else {
         return false;
     };
     let mut base = false;
     let mut common = false;
-    for (path, _) in roots {
-        if path.parent() != first.parent() {
+    for root in roots {
+        let path = &root.spelling;
+        if path.parent() != first.spelling.parent() {
             return false;
         }
         match path
@@ -72,14 +93,14 @@ pub(super) fn is_family(roots: &[(PathBuf, PathBuf)]) -> bool {
     base && common
 }
 
-pub(super) fn validate_manifest(id: &str, bytes: &[u8], version: &str) -> Result<()> {
+pub(super) fn validate_manifest(id: &str, text: &str, version: &str) -> Result<()> {
     #[derive(Deserialize)]
     struct Identity {
         creator: String,
         content_type: String,
         title: String,
     }
-    let manifest: Identity = parse_metadata(bytes, "manifest.json")?;
+    let manifest: Identity = parse_manifest_fields(text)?;
     let title_has = |word: &str| {
         manifest
             .title

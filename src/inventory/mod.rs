@@ -1,8 +1,9 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
 mod discovery;
 pub use discovery::discover_packages;
+pub(crate) use discovery::{is_optional_member, optional_family};
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 mod mapping;
 mod paths;
 #[cfg(windows)]
@@ -10,9 +11,10 @@ pub(crate) mod windows;
 
 pub(crate) use mapping::overlay_mapping_blockers;
 pub use mapping::validate_overlay_mapping;
-#[cfg(windows)]
 pub(crate) use paths::folded;
-pub(crate) use paths::resolved_root;
+pub(crate) use paths::{
+    Root, check_disjoint, check_root_pairs, checked_sources, same_directory, writable_roots,
+};
 pub use paths::{open_source_file, validate_roots, validate_virtual_path};
 
 use crate::models::{
@@ -22,8 +24,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::File;
-use std::fs::{self, Metadata};
+use std::fs::{File, Metadata};
 use std::io::Read;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -51,7 +52,7 @@ impl InventoryError {
         }
     }
 
-    fn new(reason: &'static str) -> Self {
+    pub(crate) fn new(reason: &'static str) -> Self {
         Self {
             reason,
             local_package: None,
@@ -66,7 +67,7 @@ impl InventoryError {
         }
     }
 
-    fn in_package(mut self, id: &str) -> Self {
+    pub(crate) fn in_package(mut self, id: &str) -> Self {
         self.local_package = Some(id.into());
         self
     }
@@ -90,7 +91,28 @@ struct Manifest {
 }
 #[derive(Deserialize)]
 struct Layout {
-    content: Vec<LayoutEntry>,
+    content: Vec<Object<LayoutEntry>>,
+}
+// Serde's derived struct decoder also accepts positional arrays. Package
+// metadata uses named fields (including in each layout row).
+struct Object<T>(T);
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visitor<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object with named fields")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Visitor(std::marker::PhantomData))
+    }
 }
 #[derive(Deserialize)]
 struct LayoutEntry {
@@ -98,9 +120,37 @@ struct LayoutEntry {
     size: u64,
 }
 
-fn parse_metadata<T: serde::de::DeserializeOwned>(bytes: &[u8], path: &str) -> Result<T> {
-    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
-        .map_err(|_| InventoryError::at("invalid package JSON or missing required field", path))
+pub(crate) fn source_manifest_text(bytes: &[u8]) -> Result<&str> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| InventoryError::at("invalid UTF-8", "manifest.json"))?;
+    if !text.trim_start().starts_with('{') {
+        return Err(InventoryError::at(
+            "expected a JSON object",
+            "manifest.json",
+        ));
+    }
+    Ok(text)
+}
+
+fn parse_manifest_fields<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+    serde_json::from_str(text).map_err(|_| {
+        InventoryError::at(
+            "invalid package JSON or missing required field",
+            "manifest.json",
+        )
+    })
+}
+
+fn parse_layout(bytes: &[u8]) -> Result<Layout> {
+    serde_json::from_slice::<Object<Layout>>(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes))
+        .map(|layout| layout.0)
+        .map_err(|_| {
+            InventoryError::at(
+                "invalid package JSON or missing required field",
+                "layout.json",
+            )
+        })
 }
 
 #[derive(PartialEq, Eq)]
@@ -140,13 +190,9 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn read(root: &Path, path: &str) -> Result<Self> {
-        #[cfg(windows)]
-        let file = paths::open_resolved_source(root, path)?;
-        #[cfg(windows)]
+    fn read(root: &Root, path: &str) -> Result<Self> {
+        let file = root.source_file(path)?;
         let meta = file.metadata();
-        #[cfg(not(windows))]
-        let meta = fs::metadata(paths::resolve_file(root, path)?);
         let meta = meta.map_err(|_| InventoryError::at("cannot inspect source file", path))?;
         Ok(Self {
             signature: Signature::from_metadata(meta, path)?,
@@ -183,6 +229,63 @@ fn has_file_ancestor<T>(key: &str, files: &BTreeMap<String, T>) -> bool {
 
 const CHUNK: usize = 64 * 1024;
 const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
+const TITLE_LIMIT_CHARS: usize = 256;
+
+fn display_title<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+
+    struct Title;
+    impl<'de> Visitor<'de> for Title {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a package title")
+        }
+
+        fn visit_str<E>(self, text: &str) -> std::result::Result<Self::Value, E> {
+            let mut title: String = text
+                .split_whitespace()
+                .flat_map(|word| word.chars().chain(std::iter::once(' ')))
+                .take(TITLE_LIMIT_CHARS)
+                .collect();
+            if title.ends_with(' ') {
+                title.pop();
+            }
+            Ok((!title.is_empty()).then_some(title))
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            IgnoredAny.visit_map(map).map(|_| None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            IgnoredAny.visit_seq(seq).map(|_| None)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+    de.deserialize_any(Title)
+}
 
 /// Read a display label without authorizing any texture or overlay path.
 pub fn package_title(root: &Path) -> Result<Option<String>> {
@@ -200,20 +303,16 @@ pub fn package_title(root: &Path) -> Result<Option<String>> {
     }
     #[derive(Deserialize)]
     struct Label {
-        #[serde(default)]
-        title: serde_json::Value,
+        #[serde(default, deserialize_with = "display_title")]
+        title: Option<String>,
     }
-    let label: Label = parse_metadata(&bytes, path)?;
-    Ok(label
-        .title
-        .as_str()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty()))
+    let label: Label = parse_manifest_fields(source_manifest_text(&bytes)?)?;
+    Ok(label.title)
 }
 
 /// Hash everything; retain only the metadata bytes that the scan consumes.
 fn read_file(
-    root: &Path,
+    root: &Root,
     path: &str,
     before: &Stamp,
     kind: FileKind,
@@ -223,7 +322,7 @@ fn read_file(
 }
 
 fn read_observed(
-    _root: &Path,
+    _root: &Root,
     path: &str,
     before: &Stamp,
     kind: FileKind,
@@ -242,7 +341,7 @@ fn read_observed(
         _ => 0,
     };
     #[cfg(not(windows))]
-    let opened = paths::open_resolved_source(_root, path)?;
+    let opened = _root.source_file(path)?;
     #[cfg(not(windows))]
     let file = &opened;
     #[cfg(windows)]
@@ -280,7 +379,7 @@ fn read_observed(
     if size != before.signature.size {
         return Err(changed(path));
     }
-    if matches!(kind, FileKind::Ktx2 | FileKind::Sidecar) {
+    if matches!(kind, FileKind::Ktx2 | FileKind::Dds | FileKind::Sidecar) {
         inspect(file)?;
     }
     check()?;
@@ -313,47 +412,42 @@ fn raw_texture(header: &[u8], path: &str) -> Result<Texture> {
     })
 }
 
-struct Package {
-    root: PathBuf,
-    #[cfg(windows)]
-    directory: File,
+struct Package<'a> {
+    root: &'a Root,
     stamps: BTreeMap<String, Stamp>,
     // Preserve exact layout spelling when pairing a sidecar on any host.
     paths: BTreeMap<String, String>,
     inventory: PackageInventory,
 }
 
-impl Package {
+impl<'a> Package<'a> {
     fn prepare(
-        root: PathBuf,
+        root: &'a Root,
         family_member: Option<&str>,
         on_chunk: &mut impl FnMut(&str, usize) -> Result<()>,
     ) -> Result<Self> {
-        #[cfg(windows)]
-        let directory = windows::directory(&root)
-            .map_err(|_| InventoryError::new("cannot open selected package root"))?;
         let mut files = BTreeMap::new();
         let mut stamps = BTreeMap::new();
         let mut metadata = |path: &str, kind| {
-            let stamp = Stamp::read(&root, path)?;
-            let (record, bytes) = read_file(&root, path, &stamp, kind, on_chunk)?;
+            let stamp = Stamp::read(root, path)?;
+            let (record, bytes) = read_file(root, path, &stamp, kind, on_chunk)?;
             files.insert(path.to_owned(), record);
             stamps.insert(path.to_owned(), stamp);
             Ok(bytes)
         };
         let manifest: Manifest = {
             let bytes = metadata("manifest.json", FileKind::Manifest)?;
-            let manifest: Manifest = parse_metadata(&bytes, "manifest.json")?;
+            let text = source_manifest_text(&bytes)?;
+            let manifest: Manifest = parse_manifest_fields(text)?;
             if let Some(id) = family_member {
-                discovery::validate_manifest(id, &bytes, &manifest.package_version)?;
+                discovery::validate_manifest(id, text, &manifest.package_version)?;
             }
             manifest
         };
         if manifest.package_version.trim().is_empty() {
             return Err(InventoryError::at("empty package version", "manifest.json"));
         }
-        let layout: Layout =
-            parse_metadata(&metadata("layout.json", FileKind::Layout)?, "layout.json")?;
+        let layout = parse_layout(&metadata("layout.json", FileKind::Layout)?)?;
         if family_member.is_some() && layout.content.is_empty() {
             return Err(InventoryError::at(
                 "empty Fenix package layout",
@@ -361,7 +455,7 @@ impl Package {
             ));
         }
         let mut paths = BTreeMap::new();
-        for entry in &layout.content {
+        for Object(entry) in &layout.content {
             validate_virtual_path(&entry.path)?;
             let key = paths::folded(&entry.path);
             if paths.contains_key(&key)
@@ -384,8 +478,8 @@ impl Package {
             }
         }
         let mut missing = BTreeSet::new();
-        for entry in layout.content {
-            let stamp = match Stamp::read(&root, &entry.path) {
+        for Object(entry) in layout.content {
+            let stamp = match Stamp::read(root, &entry.path) {
                 Err(error) if error.reason == SOURCE_NOT_FOUND => {
                     if stamps.contains_key(&entry.path) {
                         return Err(changed(&entry.path));
@@ -406,8 +500,6 @@ impl Package {
         }
         Ok(Self {
             root,
-            #[cfg(windows)]
-            directory,
             stamps,
             paths,
             inventory: PackageInventory {
@@ -431,7 +523,7 @@ impl Package {
             }
             let kind = kind(path);
             let (mut record, bytes) =
-                read_observed(&self.root, path, stamp, kind, on_chunk, |file| {
+                read_observed(self.root, path, stamp, kind, on_chunk, |file| {
                     inspect(path, kind, file)
                 })?;
             if matches!(kind, FileKind::Ktx2 | FileKind::Dds) {
@@ -451,27 +543,12 @@ impl Package {
         Ok(())
     }
 
-    fn check_stamps(&self, selected: &Path, cancelled: &impl Fn() -> bool) -> Result<()> {
-        if fs::canonicalize(selected).ok().as_ref() != Some(&self.root) {
-            return Err(InventoryError::new("selected package root changed"));
-        }
-        #[cfg(windows)]
-        {
-            let id = |f: &File| {
-                windows::identity(f)
-                    .map_err(|_| InventoryError::new("cannot identify selected package root"))
-            };
-            let current = windows::directory(selected)
-                .map_err(|_| InventoryError::new("cannot reopen selected package root"))?;
-            if id(&current)? != id(&self.directory)? {
-                return Err(InventoryError::new("selected package root changed"));
-            }
-        }
+    fn check_stamps(&self, cancelled: &impl Fn() -> bool) -> Result<()> {
         for path in &self.inventory.missing {
             if cancelled() {
                 return Err(InventoryError::at("build cancelled", path));
             }
-            match paths::resolve_file(&self.root, path) {
+            match self.root.source_file(path) {
                 Err(error) if error.reason == SOURCE_NOT_FOUND => (),
                 Err(error) => return Err(error),
                 Ok(_) => return Err(changed(path)),
@@ -481,7 +558,7 @@ impl Package {
             if cancelled() {
                 return Err(InventoryError::at("build cancelled", path));
             }
-            let current = Stamp::read(&self.root, path)?;
+            let current = Stamp::read(self.root, path)?;
             if current.signature != stamp.signature {
                 return Err(changed(path));
             }
@@ -503,7 +580,7 @@ impl Package {
 fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Inventory> {
     let mut on_chunk = on_chunk;
     scan_with_inspection(
-        sources,
+        &checked_sources(sources, &[])?,
         |path, n| {
             on_chunk(path, n);
             Ok(())
@@ -512,10 +589,10 @@ fn scan(sources: &[PathBuf], on_chunk: impl FnMut(&str, usize)) -> Result<Invent
     )
 }
 
-/// Inspect hashed KTX2 and sidecar handles before their final signature check. Discard
+/// Inspect hashed texture and sidecar handles before their final signature check. Discard
 /// observations unless the complete inventory passes its final stamp checks.
 pub(crate) fn scan_with_inspection(
-    sources: &[PathBuf],
+    sources: &[Root],
     on_chunk: impl FnMut(&str, usize) -> Result<()>,
     inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
 ) -> Result<Inventory> {
@@ -527,22 +604,40 @@ pub(crate) fn scan_with_inspection(
         packages: scan
             .selected
             .into_iter()
-            .map(|(id, _, p)| (id, p.inventory))
+            .map(|(id, p)| (id, p.inventory))
             .collect(),
     })
 }
 
 /// Keeps package identities, stamps and Windows read handles alive through publication.
-pub(crate) struct GuardedScan {
-    selected: Vec<(String, PathBuf, Package)>,
+pub(crate) struct GuardedScan<'a> {
+    selected: Vec<(String, Package<'a>)>,
     pub(crate) fingerprint: String,
 }
 
-impl GuardedScan {
+impl GuardedScan<'_> {
     pub(crate) fn check_stamps(&self, cancelled: impl Fn() -> bool) -> Result<()> {
-        for (id, source, package) in &self.selected {
+        self.check_roots()?;
+        for (id, package) in &self.selected {
             package
-                .check_stamps(source, &cancelled)
+                .check_stamps(&cancelled)
+                .map_err(|e| e.in_package(id))?;
+        }
+        // A later package's walk can outlast a change to an earlier selection.
+        self.check_roots()
+    }
+
+    pub(crate) fn check_roots(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        let mounts = linux::Mounts::read()?;
+        for (id, package) in &self.selected {
+            package
+                .root
+                .check_location()
+                .map_err(|e| e.in_package(id))?;
+            #[cfg(target_os = "linux")]
+            mounts
+                .check_source_mounts(package.root)
                 .map_err(|e| e.in_package(id))?;
         }
         Ok(())
@@ -550,16 +645,16 @@ impl GuardedScan {
 }
 
 pub(crate) fn scan_guarded(
-    sources: &[PathBuf],
+    roots: &[Root],
     mut on_chunk: impl FnMut(&str, usize) -> Result<()>,
     mut inspect: impl FnMut(&str, &str, FileKind, &File) -> Result<()>,
-) -> Result<GuardedScan> {
-    let roots = paths::checked_sources(sources, &[])?;
-    let family = discovery::is_family(&roots);
+) -> Result<GuardedScan<'_>> {
+    let family = discovery::is_family(roots);
     let mut identifiers = BTreeSet::new();
     let mut selected = Vec::new();
-    for (spelling, root) in roots {
-        let id = spelling
+    for root in roots {
+        let id = root
+            .spelling
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or(InventoryError::new("missing package folder identifier"))?;
@@ -567,21 +662,19 @@ pub(crate) fn scan_guarded(
         if !identifiers.insert(paths::folded(id)) {
             return Err(InventoryError::new("ambiguous package identifier").in_package(id));
         }
-        let package = Package::prepare(root, family.then_some(id), &mut on_chunk)
-            .map_err(|e| e.in_package(id))?;
-        selected.push((id.to_owned(), spelling, package));
+        let id = id.to_owned();
+        let package = Package::prepare(root, family.then_some(&id), &mut on_chunk)
+            .map_err(|e| e.in_package(&id))?;
+        selected.push((id, package));
     }
-    for (id, _, package) in &mut selected {
+    for (id, package) in &mut selected {
         package
             .hash_entries(&mut on_chunk, |path, kind, file| {
                 inspect(id, path, kind, file)
             })
             .map_err(|e| e.in_package(id))?;
     }
-    let packages: BTreeMap<_, _> = selected
-        .iter()
-        .map(|(id, _, p)| (id, &p.inventory))
-        .collect();
+    let packages: BTreeMap<_, _> = selected.iter().map(|(id, p)| (id, &p.inventory)).collect();
     // Ordered keys and JSON framing bind package IDs, paths, sizes and hashes
     // without ambiguous string concatenation or serializing absolute roots.
     let mut sha = Sha256::new();

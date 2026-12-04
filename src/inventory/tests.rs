@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::json;
+use std::fs;
 
 use crate::synthetic_package::{Fixture, layout};
 
@@ -11,6 +12,48 @@ fn header() -> [u8; 80] {
         h[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
     h
+}
+
+#[test]
+fn display_title_bounds_normalized_unicode_and_skips_non_strings() {
+    let f = Fixture::new();
+    let root = f.package("source", &[]);
+    let read = |manifest: &str| {
+        fs::write(root.join("manifest.json"), format!("\u{feff}{manifest}")).unwrap();
+        package_title(&root)
+    };
+    let deep = format!("{}0{}", "[".repeat(256), "]".repeat(256));
+    assert_eq!(
+        read(&format!(
+            r#"{{"other":{deep},"title":"  \tAir\u00a0  été\n "}}"#
+        ))
+        .unwrap(),
+        Some("Air été".into())
+    );
+    let many_words = r"飛 \t ".repeat(10_000);
+    let title = read(&format!(r#"{{"title":"{many_words}"}}"#))
+        .unwrap()
+        .unwrap();
+    assert_eq!(title, "飛 ".repeat(TITLE_LIMIT_CHARS / 2).trim_end());
+    let long_word = "飛".repeat(TITLE_LIMIT_CHARS + 1);
+    assert_eq!(
+        read(&format!(r#"{{"title":"{long_word}"}}"#)).unwrap(),
+        Some("飛".repeat(TITLE_LIMIT_CHARS))
+    );
+    assert_eq!(read("{}").unwrap(), None);
+    for value in [
+        "null",
+        "true",
+        "-1",
+        "1",
+        "2.5",
+        "\" \\n \"",
+        &deep,
+        &format!("{{\"nested\":{deep}}}"),
+    ] {
+        assert_eq!(read(&format!(r#"{{"title":{value}}}"#)).unwrap(), None);
+    }
+    assert!(read(r#"{"title":{"bad":[1,]}}"#).is_err());
 }
 
 #[test]
@@ -373,15 +416,61 @@ fn resolves_links_and_rejects_escape_case_only_siblings_and_dangling_roots() {
 }
 
 #[cfg(windows)]
-fn junction(alias: &Path, target: &Path) {
-    let status = std::process::Command::new("pwsh.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-            "New-Item -ErrorAction Stop -ItemType Junction -Path $env:TEST_ALIAS -Target $env:TEST_TARGET | Out-Null"])
-        .env("TEST_ALIAS", alias)
-        .env("TEST_TARGET", target)
-        .status()
+use windows::junction;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn source_open_uses_the_held_root_and_refuses_a_replaced_component() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let base = f.package("base", &[("subdir/file.cfg", b"inside")]);
+    let outside = f.package("outside", &[("file.cfg", b"outside")]);
+    let root = Root::open(&base, false).unwrap();
+    symlink(base.join("subdir"), base.join("absolute-link")).unwrap();
+    let path = "absolute-link/file.cfg";
+    let mut bytes = vec![];
+    root.source_file(path)
+        .unwrap()
+        .read_to_end(&mut bytes)
         .unwrap();
-    assert!(status.success());
+    assert_eq!(bytes, b"inside");
+    let resolved = paths::resolve_file(&root.existing, path).unwrap();
+    fs::rename(base.join("subdir"), base.join("original")).unwrap();
+    symlink(&outside, base.join("subdir")).unwrap();
+    assert!(linux::source_file(&root, &resolved, path).is_err());
+    fs::rename(&base, f.0.join("old-root")).unwrap();
+    fs::create_dir_all(base.join("subdir")).unwrap();
+    fs::write(base.join("subdir/file.cfg"), b"replacement").unwrap();
+    assert!(root.source_file("subdir/file.cfg").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fifo_source_entry_is_rejected_without_waiting_for_a_writer() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::sync::mpsc;
+    let f = Fixture::new();
+    let base = f.package("base", &[]);
+    mkfifoat(CWD, base.join("pipe"), Mode::RWXU).unwrap();
+    let (result, receive) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = result.send(open_source_file(&base, "pipe").unwrap_err().to_string());
+    });
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "source entry is not a regular file"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn classifies_a_socket_without_opening_it_for_data() {
+    let f = Fixture::new();
+    let root = f.package("base", &[]);
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("socket")).unwrap();
+    // A data open of a socket would fail with ENXIO before its type could be checked.
+    let err = open_source_file(&root, "socket").unwrap_err();
+    assert_eq!(err.to_string(), "source entry is not a regular file");
 }
 
 #[cfg(windows)]
@@ -476,7 +565,7 @@ fn large_payload_is_hashed_in_bounded_chunks_without_retaining_it() {
         .unwrap()
         .set_len(size as u64)
         .unwrap();
-    let root = fs::canonicalize(root).unwrap();
+    let root = Root::open(&root, false).unwrap();
     let stamp = Stamp::read(&root, "large.ktx2").unwrap();
     let mut sizes = Vec::new();
     let (file, captured) = read_file(&root, "large.ktx2", &stamp, FileKind::Ktx2, &mut |_, n| {

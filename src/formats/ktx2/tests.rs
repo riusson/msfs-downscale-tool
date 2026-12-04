@@ -330,6 +330,32 @@ fn truncation_after_index_validation_fails_the_streaming_write() {
 }
 
 #[test]
+fn both_dds_scratch_writers_check_the_limit_before_writing_a_header() {
+    use crate::formats::dds::Dds;
+    let mut ktx = Ktx2::read(Cursor::new(fixture::texture(133, 4, 4, 1, &[]))).unwrap();
+    let mut dds = Dds::read(Cursor::new(crate::synthetic_dds::dx10(71, 1, 4, 4, 1))).unwrap();
+    // Model a BC1 row that fits a 32-bit linear size but leaves only 7 bytes for the header.
+    let width = (1 << 31) - 4;
+    let length = u64::from(width) * 2;
+    dds.surface.size.width = width;
+    dds.lengths[0] = length;
+    ktx.texture.dimensions.width = width;
+    ktx.levels[0].length = length;
+    let mut out = Vec::new();
+    for result in [
+        dds.write_dds_input(0, &mut out),
+        ktx.write_dds_input(0, &mut out),
+    ] {
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains("32-bit texconv input size limit"),
+            "{err}"
+        );
+    }
+    assert!(out.is_empty());
+}
+
+#[test]
 fn header_declarations_distinguish_unsupported_from_malformed() {
     use Ktx2ReadError::{Malformed, Unsupported};
     for (offset, value, unsupported) in [

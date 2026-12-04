@@ -1,21 +1,20 @@
 //! Build an inactive local bundle from an approved Aggressive preview.
 mod platform;
+pub mod replacement;
 
-use crate::converter::{Converter, ConverterInput};
-use crate::formats::ktx2::{Ktx2, mip_payload_bytes};
-use crate::inventory::{self, InventoryError, open_source_file, validate_roots};
-use crate::models::{BuildReport, Inventory, Plan, TextureAction};
-use crate::planning::aggressive_snapshot;
+use crate::converter::{Converter, ConverterInput, ResizeSource};
+use crate::formats::dds::Dds;
+use crate::formats::ktx2::Ktx2;
+use crate::inventory::{self, InventoryError, Root};
+use crate::models::{BuildReport, FileKind, Inventory, Plan, SourceFile, TextureAction};
+use crate::planning::snapshot_from_roots;
 use crate::validation;
-use cap_tempfile::{
-    TempDir, ambient_authority,
-    cap_std::fs::{Dir, OpenOptions},
-};
-use serde::Serialize;
-use serde_json::{Value, json};
+use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -57,8 +56,12 @@ fn write_json(dir: &Dir, path: &str, value: &impl Serialize) -> io::Result<()> {
     file.get_ref().sync_all()
 }
 
-fn private_temp_dir(parent: &Dir) -> io::Result<TempDir> {
-    let dir = TempDir::new_in(parent)?;
+#[cfg(windows)]
+use crate::converter::private_temp_dir;
+
+#[cfg(not(windows))]
+fn private_temp_dir(parent: &Dir) -> io::Result<cap_tempfile::TempDir> {
+    let dir = cap_tempfile::TempDir::new_in(parent)?;
     #[cfg(unix)]
     rustix::fs::chmodat(
         &*dir,
@@ -95,34 +98,124 @@ pub(crate) fn filetime(meta: &cap_tempfile::cap_std::fs::Metadata) -> io::Result
         .map_err(|_| invalid("layout FILETIME out of range"))
 }
 
-// Use the contributing manifests' highest declared minimum, comparing version
-// components numerically. Do not copy vendor metadata into the overlay.
-pub(crate) fn game_version(
-    root: &Path,
+#[derive(Debug)]
+pub(crate) struct PackageRequirements {
+    pub minimum: Option<(Vec<u32>, String)>,
+    pub order_hint: Option<&'static str>,
+}
+
+// An optional manifest field can be absent, but a present value must be a string.
+pub(crate) fn present_string<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(de).map(Some)
+}
+
+fn invalid_manifest(reason: &'static str) -> InventoryError {
+    InventoryError::at(reason, "manifest.json")
+}
+
+pub(crate) fn package_requirements(
+    root: &Root,
     inventory: &crate::models::SourceFile,
-) -> io::Result<Option<(Vec<u32>, String)>> {
+    read_order_hint: bool,
+) -> inventory::Result<PackageRequirements> {
+    let file = root.source_file("manifest.json")?;
     let mut bytes = Vec::new();
-    open_source_file(root, "manifest.json")
-        .map_err(local)?
-        .take(inventory.size.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    file.take(inventory.size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid_manifest("cannot read source manifest"))?;
     if format!("{:x}", Sha256::digest(&bytes)) != inventory.sha256 {
-        return Err(invalid("manifest.json changed since preview"));
+        return Err(invalid_manifest("manifest.json changed since preview"));
     }
-    let manifest: Value =
-        serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
-    let Some(value) = manifest.get("minimum_game_version") else {
-        return Ok(None);
+    #[derive(Deserialize)]
+    struct Manifest {
+        #[serde(default, deserialize_with = "present_string")]
+        minimum_game_version: Option<String>,
+    }
+    let text = inventory::source_manifest_text(&bytes)?;
+    let manifest: Manifest = serde_json::from_str(text)
+        .map_err(|_| invalid_manifest("invalid JSON or invalid minimum_game_version"))?;
+    let minimum = manifest
+        .minimum_game_version
+        .map(|text| {
+            text.split('.')
+                .map(str::parse)
+                .collect::<Result<Vec<u32>, _>>()
+                .map(|numbers| (numbers, text))
+                .map_err(|_| invalid_manifest("invalid minimum_game_version"))
+        })
+        .transpose()?;
+    let order_hint = if read_order_hint {
+        source_order_hint(text)?
+    } else {
+        None
     };
-    let text = value
-        .as_str()
-        .ok_or_else(|| invalid("invalid minimum_game_version"))?;
-    let numbers = text
-        .split('.')
-        .map(str::parse)
-        .collect::<Result<Vec<u32>, _>>()
-        .map_err(|_| invalid("invalid minimum_game_version"))?;
-    Ok(Some((numbers, text.into())))
+    Ok(PackageRequirements {
+        minimum,
+        order_hint,
+    })
+}
+
+fn source_order_hint(text: &str) -> inventory::Result<Option<&'static str>> {
+    #[derive(Deserialize)]
+    struct ContentType {
+        #[serde(default, deserialize_with = "present_string")]
+        content_type: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct OrderHint {
+        #[serde(default, deserialize_with = "present_string")]
+        package_order_hint: Option<String>,
+    }
+    let content: ContentType =
+        serde_json::from_str(text).map_err(|_| invalid_manifest("invalid content_type"))?;
+    let hint: OrderHint =
+        serde_json::from_str(text).map_err(|_| invalid_manifest("invalid package_order_hint"))?;
+    // SDK Package Tool XML Properties: use only patch hints flagged for third parties.
+    Ok(match hint.package_order_hint.as_deref() {
+        Some("BESPOKE_AIRPORT") => Some("BESPOKE_AIRPORT_PATCH"),
+        Some("CUSTOM_AIRPORT") => Some("CUSTOM_AIRPORT_PATCH"),
+        Some("CUSTOM_INSTRUMENT") => Some("CUSTOM_INSTRUMENT_PATCH"),
+        Some("CUSTOM_MATERIAL_LIB") => Some("CUSTOM_MATERIAL_LIB_PATCH"),
+        Some("CUSTOM_MODELLIB") => Some("CUSTOM_MODELLIB_PATCH"),
+        Some("CUSTOM_NAVDATA") => Some("CUSTOM_NAVDATA_PATCH"),
+        Some("CUSTOM_POI") => Some("CUSTOM_POI_PATCH"),
+        Some("CUSTOM_WORLD_SCENERY" | "CUSTOM_LOCAL_SCENERY") => Some("CUSTOM_SCENERY_PATCH"),
+        Some("CUSTOM_SIMATTACHMENT_LIB") => Some("CUSTOM_SIMATTACHMENT_LIB_PATCH"),
+        Some("CUSTOM_SIMOBJECTS") => Some("CUSTOM_SIMOBJECTS_PATCH"),
+        Some("CUSTOM_SIMPROPCONTAINER_LIB") => Some("CUSTOM_SIMPROPCONTAINER_LIB_PATCH"),
+        Some("CUSTOM_TEXTURELIB") => Some("CUSTOM_TEXTURELIB_PATCH"),
+        Some("GENERIC_AIRPORT") => Some("GENERIC_AIRPORT_PATCH"),
+        Some("GENERIC_MODELLIB") => Some("GENERIC_MODELLIB_PATCH"),
+        Some("GENERIC_NAVDATA") => Some("GENERIC_NAVDATA_PATCH"),
+        Some("GENERIC_SCENERY") => Some("GENERIC_SCENERY_PATCH"),
+        Some("MATERIAL_LIB") => Some("MATERIAL_LIB_PATCH"),
+        Some("PANEL") => Some("PANEL_PATCH"),
+        Some("POI") => Some("POI_PATCH"),
+        Some("SIMATTACHMENT_LIB") => Some("SIMATTACHMENT_LIB_PATCH"),
+        Some("SIMOBJECTS") => Some("SIMOBJECTS_PATCH"),
+        Some("SIMPROPCONTAINER_LIB") => Some("SIMPROPCONTAINER_LIB_PATCH"),
+        Some("UI") => Some("UI PATCH"),
+        None if content
+            .content_type
+            .as_deref()
+            .is_none_or(|t| t.trim().eq_ignore_ascii_case("AIRCRAFT")) =>
+        {
+            Some("CUSTOM_SIMOBJECTS_PATCH")
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn common_order_hint(
+    hints: &std::collections::BTreeSet<Option<&'static str>>,
+) -> Option<&'static str> {
+    if hints.len() == 1 {
+        hints.first().copied().flatten()
+    } else {
+        None
+    }
 }
 
 fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<(u64, u64)> {
@@ -148,16 +241,14 @@ fn required_space(plan: &Plan, inventory: &Inventory) -> io::Result<(u64, u64)> 
                 .payload_estimate
                 .as_ref()
                 .ok_or_else(|| invalid("missing mip estimate"))?;
-            if let TextureAction::Resize {
-                mip_count,
-                source_level,
-                ..
-            } = row.action
-            {
+            if let TextureAction::Resize { mip_count, .. } = row.action {
                 bytes = bytes.saturating_add(u64::from(mip_count) * 24 + 16);
                 // One source level and all result levels coexist in two DX10 DDS files.
+                let input_bytes = payload
+                    .resize_input_bytes
+                    .ok_or_else(|| invalid("missing resize source mip estimate"))?;
                 scratch = scratch.max(
-                    mip_payload_bytes(&package.textures[path], source_level)?
+                    input_bytes
                         .saturating_add(payload.result_payload_bytes)
                         .saturating_add(2 * crate::formats::dds::HEADER_BYTES as u64 + 8192),
                 );
@@ -219,16 +310,13 @@ fn check_resize_space(
     }
 }
 
-// Anchor creation to the existing, resolved prefix. If a missing component
-// appears concurrently, fail instead of following a newly installed link.
-fn materialize(path: &Path) -> io::Result<Dir> {
-    let (existing, missing) = inventory::resolved_root(path, true).map_err(local)?;
-    let mut dir = Dir::open_ambient_dir(existing, ambient_authority())?;
-    for name in missing.iter() {
-        dir.create_dir(name)?;
-        dir = dir.open_dir(name)?;
+fn materialize(root: &Root) -> io::Result<Dir> {
+    root.check_location().map_err(local)?;
+    let mut dir = root.dir.try_clone()?;
+    for name in root.missing.iter() {
+        dir = platform::create_or_open_child(&dir, name)?;
     }
-    platform::check_directory(&dir, path)?;
+    platform::check_directory(&dir, root)?;
     Ok(dir)
 }
 
@@ -260,12 +348,23 @@ pub fn log_directory() -> io::Result<PathBuf> {
 
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
-    validate_roots(
-        sources,
-        &[destination.to_owned(), work.to_owned(), log_directory()?],
-    )
-    .map_err(|e| invalid_input(e.local_detail()))?;
-    let absolute = std::path::absolute(destination)?;
+    let logs = log_directory()?;
+    prepare_roots(sources, destination, work, &logs)?;
+    replacement::guard_overlay(sources, &[destination.into(), work.into(), logs], false).map(|_| ())
+}
+
+fn prepare_roots(
+    sources: &[PathBuf],
+    destination: &Path,
+    work: &Path,
+    logs: &Path,
+) -> io::Result<(Vec<Root>, [Root; 3])> {
+    let open = |p| Root::open(p, true).map_err(|e| invalid_input(e.local_detail()));
+    let writable = [open(destination)?, open(work)?, open(logs)?];
+    let held_sources = inventory::checked_sources(sources, &writable)
+        .map_err(|e| invalid_input(e.local_detail()))?;
+    let [output, work, _] = &writable;
+    let absolute = &output.spelling;
     if sources.iter().filter_map(|s| s.file_name()).any(|source| {
         absolute
             .file_name()
@@ -275,8 +374,7 @@ pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> 
             "choose an output package name different from the source packages",
         ));
     }
-    let (existing, suffix) = inventory::resolved_root(&absolute, true).map_err(local)?;
-    for path in [&absolute, &existing.join(suffix)] {
+    for path in [absolute, &output.existing.join(&output.missing)] {
         if path
             .ancestors()
             .skip(1)
@@ -298,25 +396,30 @@ pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> 
             ));
         }
     }
-    match fs::symlink_metadata(destination) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "output already exists: {}; choose a new bundle directory",
-                    destination.display()
-                ),
-            ));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
+    if output.missing.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "output already exists: {}; choose a new bundle directory",
+                destination.display()
+            ),
+        ));
     }
-    let ancestor = |path: &Path| {
-        let absolute = std::path::absolute(path)?;
-        let (existing, _) = inventory::resolved_root(&absolute, true).map_err(local)?;
-        Dir::open_ambient_dir(existing, ambient_authority())
-    };
-    check_publish_volume(&ancestor(work)?, &ancestor(destination)?)
+    check_publish_volume(&work.dir, &output.dir)?;
+    // Publication creates the last output component with a no-replace rename.
+    let [mut parent, work, logs] = writable;
+    parent.spelling.pop();
+    parent.missing.pop();
+    #[cfg(target_os = "linux")]
+    for root in [&parent, &work, &logs] {
+        platform::check_writable_ancestry(root).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("check writable path {}: {e}", root.spelling.display()),
+            )
+        })?;
+    }
+    Ok((held_sources, [parent, work, logs]))
 }
 
 /// SHA-256 of the compact, deterministically ordered plan JSON used by preview.
@@ -442,16 +545,15 @@ fn build(
     cancelled: impl Fn(BuildPhase) -> bool,
     available: impl Fn(&Dir) -> io::Result<u64>,
 ) -> io::Result<BuildReport> {
-    preflight_build(sources, destination, work)?;
     let log_path = log_directory()?;
+    let (held_sources, [parent_root, work_root, logs_root]) =
+        prepare_roots(sources, destination, work, &log_path)?;
     let writable = [destination.to_owned(), work.to_owned(), log_path.clone()];
-    let destination = std::path::absolute(destination)?;
     let name = destination
         .file_name()
         .ok_or_else(|| invalid("missing destination name"))?;
-    let parent_path = destination
-        .parent()
-        .ok_or_else(|| invalid("missing destination parent"))?;
+    let recheck_roots =
+        || inventory::check_disjoint(&held_sources, &inventory::writable_roots(&writable)?);
     let check = |checkpoint| {
         if cancelled(checkpoint) {
             Err(io::Error::other("build cancelled"))
@@ -468,17 +570,17 @@ fn build(
     };
 
     check(BuildPhase::CheckingPlan)?;
-    let (fresh, inventory) =
-        aggressive_snapshot(sources, max_dimension, on_chunk).map_err(|e| match e {
-            crate::planning::PlanError::Scan(e) => invalid_input(e.local_detail()),
-            _ => invalid_input(e.to_string()),
-        })?;
+    let (fresh, inventory) = snapshot_from_roots(&held_sources, max_dimension, on_chunk)
+        .map_err(|e| invalid_input(e.local_detail()))?;
     let (required, scratch) = required_space(&fresh, &inventory)?;
     if plan_id(&fresh)? != expected_id {
         return Err(invalid_input(
             "plan ID differs; run preview again and review its changes",
         ));
     }
+    let mut manifest = planned_manifest(&held_sources, &fresh, &inventory)
+        .map_err(|e| invalid_input(e.local_detail()))?;
+    manifest["description"] = manifest_description(&fresh)?.into();
     let mut converter = None;
     if let Some((path, _)) = fresh
         .packages
@@ -490,10 +592,11 @@ fn build(
             Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
     check(BuildPhase::Staging)?;
-    validate_roots(sources, &writable).map_err(local)?;
-    let work = materialize(&std::path::absolute(work)?)?;
-    let parent = materialize(parent_path)?;
-    validate_roots(sources, &writable).map_err(local)?;
+    recheck_roots().map_err(local)?;
+    let _backup_guard = replacement::guard_overlay(sources, &writable, true)?;
+    let work = materialize(&work_root)?;
+    let parent = materialize(&parent_root)?;
+    recheck_roots().map_err(local)?;
     check_publish_volume(&work, &parent)?;
     let output_space = Space {
         path: &writable[1],
@@ -501,7 +604,7 @@ fn build(
         available: available(&work)?,
     };
     let converter = if let Some(input) = converter {
-        Some(input.prepare(sources, &work, |dir, exe| {
+        Some(input.prepare(&held_sources, &work, |dir, exe| {
             #[cfg(windows)]
             let path = crate::inventory::windows::final_path(
                 &dir.try_clone()?.into_std_file(),
@@ -533,8 +636,8 @@ fn build(
         write_bytes(&stage, "INCOMPLETE", b"Staging only. Do not install.\n")?;
         stage.create_dir("package")?;
         let output = stage.open_dir("package")?;
-        let resized = write_package(
-            sources,
+        let (total, resized) = write_textures(
+            &held_sources,
             &fresh,
             &inventory,
             &output,
@@ -542,6 +645,11 @@ fn build(
             converter.as_ref(),
             || check(BuildPhase::Staging),
         )?;
+        manifest["total_package_size"] = total.to_string().into();
+        if !resized.is_empty() {
+            manifest["msfs_downscale_resized_sha256"] = resized_digest(&resized)?.into();
+        }
+        write_json(&output, "manifest.json", &manifest)?;
         Ok((stage, output, resized))
     })();
     let cleanup = converter.map_or(Ok(()), Converter::close);
@@ -551,7 +659,7 @@ fn build(
     })?;
     cleanup?;
     let (mut report, verified_sources) =
-        validation::verify_stage(sources, &fresh, &inventory, &output, || {
+        validation::verify_stage(&held_sources, &fresh, &inventory, &output, || {
             check(BuildPhase::Verifying)
         })?;
     if report.resized_sha256 != resized {
@@ -562,39 +670,30 @@ fn build(
         report.validation.native_converter = crate::models::ValidationStatus::Passed;
     }
     let save_records = || -> io::Result<_> {
-        validate_roots(sources, &writable).map_err(local)?;
-        let logs = materialize(&log_path)?;
-        validate_roots(sources, &writable).map_err(local)?;
+        recheck_roots().map_err(local)?;
+        let logs = materialize(&logs_root)?;
+        recheck_roots().map_err(local)?;
         let records = private_temp_dir(&logs)?;
         write_json(&records, "plan.json", &fresh)?;
         write_json(&records, "build-report.json", &report)?;
         Ok((logs, records))
     };
-    let (logs, records) = save_records()
-        .or_else(|error| {
-            // Another build may have just created the shared log root.
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                save_records()
-            } else {
-                Err(error)
-            }
-        })
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("save build records in {}: {e}", log_path.display()),
-            )
-        })?;
+    let (logs, records) = save_records().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("save build records in {}: {e}", log_path.display()),
+        )
+    })?;
     check(BuildPhase::Verifying)?;
     verified_sources
         .check_stamps(|| cancelled(BuildPhase::CheckingSourceStamp))
         .map_err(local)?;
     platform::publish(&stage, output, &parent, name, || {
         check(BuildPhase::BeforePublish)?;
-        validate_roots(sources, &writable).map_err(local)?;
-        platform::check_directory(&work, &writable[1])?;
-        platform::check_directory(&logs, &log_path)?;
-        platform::check_directory(&parent, parent_path)
+        platform::check_directory(&work, &work_root)?;
+        platform::check_directory(&logs, &logs_root)?;
+        platform::check_directory(&parent, &parent_root)?;
+        recheck_roots().map_err(local)
     })
     .map_err(|e| {
         io::Error::new(
@@ -603,17 +702,20 @@ fn build(
         )
     })?;
     drop(verified_sources);
+    #[cfg(not(windows))]
     records.into_dir()?;
+    #[cfg(windows)]
+    records.persist();
     Ok(report)
 }
 
 fn stage_file<'a>(
-    source: &Path,
+    source: &Root,
     output: &Dir,
     path: &'a str,
     write: impl FnOnce(File, &mut File) -> io::Result<()>,
 ) -> io::Result<LayoutEntry<'a>> {
-    let input = open_source_file(source, path).map_err(local)?;
+    let input = source.source_file(path).map_err(local)?;
     let stage = || {
         let mut file = new_file(output, path)?;
         write(input, &mut file)?;
@@ -624,55 +726,88 @@ fn stage_file<'a>(
     stage().map_err(|e| io::Error::new(e.kind(), format!("stage {path}: {e}")))
 }
 
-fn write_package(
-    sources: &[PathBuf],
+fn read_resize_source(
+    mut input: File,
+    expected: &SourceFile,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<ResizeSource> {
+    validation::check_source_content(&mut input, expected, check)?;
+    // Both readers retain the verified handle through conversion.
+    match expected.kind {
+        FileKind::Dds => Dds::read(input).map(ResizeSource::Dds),
+        FileKind::Ktx2 => Ktx2::read(input).map(ResizeSource::Ktx2),
+        _ => Err(invalid("unexpected resize source kind")),
+    }
+}
+
+fn source_id(source: &Root) -> inventory::Result<&str> {
+    source
+        .spelling
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| InventoryError::new("missing package identifier"))
+}
+
+fn write_textures(
+    sources: &[Root],
     fresh: &Plan,
     inventory: &Inventory,
     output: &Dir,
     stage: &Dir,
     converter: Option<&Converter>,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<BTreeMap<String, String>> {
+) -> io::Result<(u64, BTreeMap<String, String>)> {
+    let (layout, resized) =
+        stage_textures(sources, fresh, inventory, output, stage, converter, check)?;
+    let total = layout.iter().map(|e| e.size).sum();
+    write_json(output, "layout.json", &json!({ "content": layout }))?;
+    Ok((total, resized))
+}
+
+fn stage_textures<'a>(
+    sources: &[Root],
+    fresh: &'a Plan,
+    inventory: &'a Inventory,
+    output: &Dir,
+    stage: &Dir,
+    converter: Option<&Converter>,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<(Vec<LayoutEntry<'a>>, BTreeMap<String, String>)> {
     let mut resized = BTreeMap::new();
     let mut layout = Vec::new();
-    let mut dependencies = BTreeMap::new();
-    let mut minimum = None;
     for source in sources {
-        let absolute = std::path::absolute(source)?;
-        let id = absolute
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| invalid("missing package identifier"))?;
+        let id = source_id(source).map_err(local)?;
         let package = inventory
             .packages
             .get(id)
             .ok_or_else(|| invalid("selected package changed"))?;
-        let previous_count = layout.len();
         for (path, row) in &fresh.packages[id] {
             if !row.action.writes_texture() {
                 continue;
             }
             check()?;
-            let item = stage_file(source, output, path, |input, file| {
-                let mut src = Ktx2::read(input)?;
-                match row.action {
-                    TextureAction::RetainMipTail { first_level, .. } => {
-                        src.write_mip_tail(first_level, file)
+            let item = stage_file(source, output, path, |input, file| match row.action {
+                TextureAction::RetainMipTail { first_level, .. } => {
+                    if package.files[path].kind == FileKind::Dds {
+                        Dds::read(input)?.write_mip_tail(first_level, file)
+                    } else {
+                        Ktx2::read(input)?.write_mip_tail(first_level, file)
                     }
-                    TextureAction::Resize {
-                        source_level,
-                        target,
-                        mip_count,
-                    } => {
-                        let surface = src.surface(target, mip_count)?;
-                        let hash = converter
-                            .ok_or_else(|| invalid("missing resize backend"))?
-                            .resize(src, source_level, surface, stage, file, &check)?;
-                        resized.insert(path.clone(), hash);
-                        Ok(())
-                    }
-                    _ => Err(invalid("unexpected replacement method")),
                 }
+                TextureAction::Resize {
+                    source_level,
+                    target,
+                    mip_count,
+                } => {
+                    let src = read_resize_source(input, &package.files[path], &check)?;
+                    let surface = src.surface(target, mip_count)?;
+                    let hash = converter
+                        .ok_or_else(|| invalid("missing resize backend"))?
+                        .resize(src, source_level, surface, stage, file, &check)?;
+                    resized.insert(path.clone(), hash);
+                    Ok(())
+                }
+                _ => Err(invalid("unexpected replacement method")),
             })?;
             layout.push(item);
             if let Some(sidecar) = &package.files[path].sidecar {
@@ -685,33 +820,52 @@ fn write_package(
                 })?);
             }
         }
-        if package.required_dependency || layout.len() != previous_count {
-            dependencies.insert(id.to_owned(), &package.package_version);
-            minimum = minimum.max(game_version(source, &package.files["manifest.json"])?);
-        }
     }
     layout.sort_unstable_by_key(|e| e.path);
-    let total: u64 = layout.iter().map(|e| e.size).sum();
-    write_json(output, "layout.json", &json!({ "content": layout }))?;
+    Ok((layout, resized))
+}
+
+pub(crate) fn planned_manifest(
+    sources: &[Root],
+    plan: &Plan,
+    inventory: &Inventory,
+) -> inventory::Result<serde_json::Value> {
+    let mut dependencies = BTreeMap::new();
+    let mut minimum = None;
+    let mut hints = std::collections::BTreeSet::new();
+    for source in sources {
+        let id = source_id(source)?;
+        let package = &inventory.packages[id];
+        let contributes = plan.packages[id]
+            .values()
+            .any(|row| row.action.writes_texture());
+        if package.required_dependency || contributes {
+            dependencies.insert(id.to_owned(), &package.package_version);
+            let requirements =
+                package_requirements(source, &package.files["manifest.json"], contributes)
+                    .map_err(|e| e.in_package(id))?;
+            minimum = minimum.max(requirements.minimum);
+            if contributes {
+                hints.insert(requirements.order_hint);
+            }
+        }
+    }
     let deps: Vec<_> = dependencies
         .into_iter()
         .map(|(name, version)| json!({"name": name, "package_version": version}))
         .collect();
     let mut manifest = json!({
         "dependencies": deps, "content_type": "MISC", "package_version": validation::OVERLAY_PACKAGE_VERSION,
-        "title": format!("Local texture overlay ({} px resolution cap)", fresh.max_dimension),
-        "description": manifest_description(fresh)?,
-        "creator": "MSFS Downscale Tool", "package_order_hint": "CUSTOM_SIMOBJECTS_PATCH",
-        "total_package_size": total.to_string()
+        "title": format!("Local texture overlay ({} px resolution cap)", plan.max_dimension),
+        "creator": "MSFS Downscale Tool",
     });
+    if let Some(hint) = common_order_hint(&hints) {
+        manifest["package_order_hint"] = hint.into();
+    }
     if let Some((_, version)) = minimum {
         manifest["minimum_game_version"] = version.into();
     }
-    if !resized.is_empty() {
-        manifest["msfs_downscale_resized_sha256"] = resized_digest(&resized)?.into();
-    }
-    write_json(output, "manifest.json", &manifest)?;
-    Ok(resized)
+    Ok(manifest)
 }
 
 #[cfg(test)]
