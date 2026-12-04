@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    build::build_aggressive, planning::aggressive_snapshot, synthetic_ktx2,
+    build::build_aggressive, planning::verification_snapshot, synthetic_ktx2,
     synthetic_package::Fixture,
 };
 use serde_json::{Value, json};
@@ -28,9 +28,10 @@ impl Overlay {
                 (TEX, &synthetic_ktx2::texture(142, 32, 16, 5, KVD)),
                 (SIDE, b"{}"),
                 ("anchor.cfg", b"before"),
+                ("kept.dds", &crate::synthetic_dds::texture(b"DXT1", 8, 4, 1)),
             ],
         )];
-        let (plan, inventory) = aggressive_snapshot(&roots, 8, |_, _| Ok(())).unwrap();
+        let (plan, inventory) = crate::planning::preview_aggressive(&roots, 8, || false).unwrap();
         let bundle = temp.0.join("out");
         build_aggressive(&roots, &plan, &bundle, &temp.0.join("work"), || false).unwrap();
         let package = bundle.clone();
@@ -46,6 +47,20 @@ impl Overlay {
 
     fn verify(&self, full: bool) -> io::Result<BuildReport> {
         verify_completed(&self.roots, &self.plan, &self.inventory, &self.bundle, full)
+    }
+
+    fn record_plan(&self, plan: &Plan) {
+        if self.bundle == self.package {
+            edit(self.package.join("manifest.json"), |doc| {
+                doc["description"] = crate::build::manifest_description(plan).unwrap().into();
+            });
+        } else {
+            fs::write(
+                self.bundle.join("plan.json"),
+                serde_json::to_vec(plan).unwrap(),
+            )
+            .unwrap();
+        }
     }
 
     fn legacy() -> Self {
@@ -80,26 +95,174 @@ fn edit(path: PathBuf, change: impl FnOnce(&mut Value)) {
     fs::write(path, serde_json::to_vec(&doc).unwrap()).unwrap();
 }
 
-#[test]
-fn v2_mip_only_bundle_still_verifies_against_current_preview() {
-    let overlay = Overlay::legacy();
-    edit(overlay.bundle.join("plan.json"), |doc| {
-        doc["rule_revision"] = "aggressive-v2".into()
-    });
-    overlay.verify(true).unwrap();
+fn historical_plan(plan: &Plan, revision: &str) -> Plan {
+    let mut previous = plan.clone();
+    previous.rule_revision = revision.into();
+    let dds = previous
+        .packages
+        .get_mut("base")
+        .unwrap()
+        .get_mut("kept.dds")
+        .unwrap();
+    dds.reason = "DDS source textures are unsupported".into();
+    dds.action = TextureAction::Unsupported;
+    dds.payload_estimate = None;
+    previous
 }
 
 #[test]
-fn earlier_flat_mip_only_pack_verifies_with_its_original_plan_id() {
-    let overlay = Overlay::new();
-    let mut previous = overlay.plan.clone();
-    previous.rule_revision = "aggressive-v2".into();
-    edit(overlay.package.join("manifest.json"), |doc| {
-        doc["description"] = crate::build::manifest_description(&previous)
+fn v2_packs_match_current_and_saved_v3_mip_decisions() {
+    for mut overlay in [Overlay::new(), Overlay::legacy()] {
+        let kept = overlay.plan.packages["base"]["kept.dds"].action.clone();
+        let mut v2 = historical_plan(&overlay.plan, "aggressive-v2");
+        overlay.record_plan(&v2);
+        overlay.verify(true).unwrap();
+        overlay.plan = historical_plan(&overlay.plan, "aggressive-v3");
+        overlay.verify(true).unwrap();
+
+        // A kept DDS and an unsupported DDS produce the same files, but differ in the plan.
+        overlay
+            .plan
+            .packages
+            .get_mut("base")
             .unwrap()
-            .into();
-    });
-    overlay.verify(true).unwrap();
+            .get_mut("kept.dds")
+            .unwrap()
+            .action = kept;
+        assert!(overlay.verify(false).is_err());
+        overlay.plan = historical_plan(&v2, "aggressive-v3");
+        v2.source_fingerprint = "0".repeat(64);
+        overlay.record_plan(&v2);
+        assert!(overlay.verify(false).is_err());
+    }
+}
+
+#[test]
+fn v2_identity_cannot_authorize_a_v3_resize() {
+    for mut overlay in [Overlay::new(), Overlay::legacy()] {
+        overlay.plan = historical_plan(&overlay.plan, "aggressive-v3");
+        let row = overlay
+            .plan
+            .packages
+            .get_mut("base")
+            .unwrap()
+            .get_mut(TEX)
+            .unwrap();
+        let TextureAction::RetainMipTail {
+            first_level,
+            target,
+        } = row.action
+        else {
+            panic!("expected mip-only fixture")
+        };
+        row.action = TextureAction::Resize {
+            source_level: first_level,
+            target,
+            mip_count: 3,
+        };
+        let mut v2 = overlay.plan.clone();
+        v2.rule_revision = "aggressive-v2".into();
+        overlay.record_plan(&v2);
+        // Supply matching resize checksums so only the ineligible plan identity rejects it.
+        let hashes = BTreeMap::from([(
+            TEX.into(),
+            crate::converter::digest(File::open(overlay.package.join(TEX)).unwrap()).unwrap(),
+        )]);
+        edit(overlay.package.join("manifest.json"), |doc| {
+            doc["msfs_downscale_resized_sha256"] =
+                crate::build::resized_digest(&hashes).unwrap().into();
+        });
+        let err = overlay.verify(false).unwrap_err().to_string();
+        assert!(
+            err.contains("plan.json differs") || err.contains("plan or source fingerprint differs"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn historical_priority_ignores_source_hint_and_content_type_but_checks_minimum_and_hash() {
+    let mut overlay = Overlay::new();
+    let source = overlay.roots[0].join("manifest.json");
+    let manifest = json!({"package_version": "9.1", "minimum_game_version": "2.0",
+                          "content_type": [], "package_order_hint": null});
+    fs::write(&source, manifest.to_string()).unwrap();
+    (overlay.plan, overlay.inventory) = verification_snapshot(&overlay.roots, 8, || false).unwrap();
+    let output = overlay.package.join("manifest.json");
+    for revision in ["aggressive-v2", "aggressive-v3"] {
+        let previous = historical_plan(&overlay.plan, revision);
+        edit(output.clone(), |doc| {
+            doc["description"] = crate::build::manifest_description(&previous)
+                .unwrap()
+                .into();
+            doc["minimum_game_version"] = "2.0".into();
+            doc["package_order_hint"] = "CUSTOM_SIMOBJECTS_PATCH".into();
+        });
+        overlay.verify(true).unwrap();
+        edit(output.clone(), |doc| {
+            doc.as_object_mut().unwrap().remove("package_order_hint");
+        });
+        let err = overlay.verify(false).unwrap_err();
+        assert!(err.to_string().contains("package_order_hint"), "{err}");
+        edit(output.clone(), |doc| {
+            doc["package_order_hint"] = "CUSTOM_SIMOBJECTS_PATCH".into();
+            doc["minimum_game_version"] = "1.0".into();
+        });
+        let err = overlay.verify(false).unwrap_err();
+        assert!(err.to_string().contains("minimum_game_version"), "{err}");
+    }
+    edit(source, |doc| doc["content_type"] = json!({}));
+    let err = overlay.verify(false).unwrap_err();
+    assert!(err.to_string().contains("manifest.json changed"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn completed_verification_rejects_replaced_bundle_directory() {
+    for full in [false, true] {
+        let overlay = Overlay::new();
+        let entered = std::cell::Cell::new(false);
+        let moved = overlay.bundle.with_file_name("original");
+        let err = verify_completed_with_cancel(
+            &overlay.roots,
+            &overlay.plan,
+            &overlay.inventory,
+            &overlay.bundle,
+            full,
+            || {
+                // The first checkpoint precedes opening the bundle.
+                if entered.replace(true) && !moved.exists() {
+                    fs::rename(&overlay.bundle, &moved).unwrap();
+                    fs::create_dir(&overlay.bundle).unwrap();
+                }
+                false
+            },
+        )
+        .unwrap_err();
+        assert!(moved.join("manifest.json").is_file());
+        assert!(err.to_string().contains("directory changed"), "{err}");
+    }
+}
+
+#[test]
+fn flat_and_legacy_manifests_reject_positional_fields() {
+    for overlay in [Overlay::new(), Overlay::legacy()] {
+        edit(overlay.package.join("manifest.json"), |doc| {
+            *doc = json!([
+                doc["content_type"],
+                doc["description"],
+                doc["msfs_downscale_resized_sha256"],
+                doc["package_version"],
+                doc["dependencies"],
+                doc["package_order_hint"],
+                doc["minimum_game_version"],
+                doc["total_package_size"],
+            ]);
+        });
+        let err = overlay.verify(false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("manifest.json"), "{err}");
+    }
 }
 
 #[test]
@@ -207,6 +370,29 @@ fn quick_verification_checks_the_source_header_against_the_approved_inventory() 
             "{field}: {err}"
         );
     }
+}
+
+#[test]
+fn quick_and_full_verification_reject_a_dds_width_change_with_an_identical_tail() {
+    let temp = Fixture::new();
+    let path = "Textures/paint.dds";
+    let mut source = crate::synthetic_dds::texture(b"DXT1", 8194, 16, 3);
+    let roots = [temp.package("base", &[(path, &source)])];
+    let (plan, inventory) = crate::planning::preview_aggressive(&roots, 2048, || false).unwrap();
+    let bundle = temp.0.join("out");
+    build_aggressive(&roots, &plan, &bundle, &temp.0.join("work"), || false).unwrap();
+    let verify = |full| verify_completed(&roots, &plan, &inventory, &bundle, full);
+    for full in [false, true] {
+        verify(full).unwrap();
+    }
+
+    // Both widths use the same BC1 block count and produce the same 2048x4 mip at level 2.
+    source[16..20].copy_from_slice(&8195u32.to_le_bytes());
+    fs::write(roots[0].join(path), source).unwrap();
+    let quick = verify(false).unwrap_err().to_string();
+    assert!(quick.contains(path) && quick.contains("SHA-256"), "{quick}");
+    let full = verify(true).unwrap_err().to_string();
+    assert!(full.contains("fingerprint"), "{full}");
 }
 
 #[test]

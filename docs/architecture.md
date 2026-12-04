@@ -11,7 +11,7 @@ The plan is immutable, serializable and deterministic for a source fingerprint, 
 - `msfs_downscale::models` (`src/models.rs`): shared inventory, plan, progress and build report. The CLI is a binary in the same Cargo package. Capability queries will arrive with the converter.
 - `core::paths`: safe roots, virtual paths and collision detection.
 - `formats::ktx2`: strict bounded KTX2 parsing/writing and exact mip retention.
-- `formats::dds`: narrowly scoped DDS bridge for supported BC payloads. Converter use of DDS does not imply support for building overlays from DDS sources.
+- `formats::dds`: bounded 2D BC DDS source reader, mip-tail writer and verifier; a separate canonical DX10 header is used for converter scratch files.
 - adapters/: discovery/version policy/material classification/package mapping per aircraft.
 - planning/: conservative/aggressive decisions, cap math and estimates.
 - converters/: backend protocol, fake backend, Windows DirectXTex implementation.
@@ -54,6 +54,14 @@ Version and rule updates require review and new Windows checks. Runtime fingerpr
 Use separate output and staging roots, validate disk space, write a clear incomplete marker, then verify and atomically publish the package directory. The output contains only changed textures, their sidecars, `layout.json` and `manifest.json`. Store the reviewed plan and build report in the tool’s per-user log directory. Preserve originals and do not automatically activate output.
 
 Manifests must reflect real base-package requirements and validated patch priority. Disable competing profiles. An overlay surviving an aircraft update on disk does not prove compatibility.
+
+The desktop also offers confirmed replacement of installed textures. Plan writes by installed package and relative path; an overlay destination is not an installed-file destination. The replacement preview binds the cap, package roots and identities, backup location, texture plan and full affected directory trees to the confirmation. Back up ordinary files and directories independently of `layout.json`; refuse nested links and special files. Stage one package at a time outside the installation. Keep unchanged sidecars in place and preserve original layout and manifest fields.
+
+Before any installed write, verify and publish the complete backup and persist the transaction in the user's `msfs-downscale/replacements` state directory. A per-user operating-system lock serializes apply/restore. Install each file by atomic replacement, textures before metadata. Restore uses the recorded package identities and hashes, validates the entire backup and preflights every target before the first write. Files already original are skipped; a third hash is a conflict. The same restore operation recovers an interrupted apply or restore. Keep the backup after restoration.
+
+Overlay builders hold the shared operation lock while writing; replacement and restore hold it exclusively. Compare proposed writable paths against all active backups. Each installed swap has a separate `.swap` intent naming the operation, target and private same-volume recovery directory. Linux exchanges names; Windows uses `ReplaceFileW` with a backup name. Check the displaced file’s identity and contents before cleanup. Restore reconciles an unfinished intent first; older transactions without an intent remain readable.
+
+Persist the workspace and empty file identities before copying the payload. A preparing intent permits removal only of that partial copy; a ready intent permits the exchange. Linux retains displaced inodes outside the installation even after a successful operation because an open writer can outlive an exchange. Retirement after reinstall archives the old transaction and pending intent before removing reinstalled members from the active record. Confirmation binds the review to the current folder identities.
 
 ## Scope of claims
 

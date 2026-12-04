@@ -19,7 +19,7 @@ const LICENCES: &str = include_str!("../LICENSE");
 #[command(
     version,
     after_long_help = LICENCES,
-    about = "Build inactive aircraft texture overlays with a resolution cap"
+    about = "Build inactive MSFS package texture overlays with a resolution cap"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -47,7 +47,7 @@ enum Command {
 
 #[derive(Args)]
 struct PackagePaths {
-    /// Aircraft package folder. Selecting the Fenix A320 also selects its installed family.
+    /// Add-on package folder. Selecting the Fenix A320 also selects its installed family.
     #[arg(long)]
     source: PathBuf,
     /// Output package directory outside the source (must be new for preview/build).
@@ -185,6 +185,9 @@ fn show_report(report: &BuildReport, paths: &PackagePaths) -> io::Result<()> {
         report.validation.native_converter,
         report.validation.simulator
     )?;
+    if let Some(summary) = report.resize_summary() {
+        writeln!(out, "{summary}")?;
+    }
     writeln!(
         out,
         "With MSFS closed, enable only the overlay folder containing manifest.json. Disable the overlay to roll back."

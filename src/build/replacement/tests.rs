@@ -1,0 +1,1434 @@
+use super::*;
+use crate::synthetic_ktx2::texture;
+use crate::synthetic_package::Fixture;
+use std::{cell::Cell, fs};
+
+fn selection(f: &Fixture) -> Selection {
+    let bytes = texture(133, 4096, 8, 2, &[]);
+    let source = f.package(
+        "aircraft",
+        &[
+            ("panel.ktx2", &bytes),
+            ("panel.ktx2.json", b"{}"),
+            ("other.ktx2", &bytes),
+        ],
+    );
+    fs::create_dir_all(source.join("unlisted/empty")).unwrap();
+    fs::write(source.join("unlisted/note"), b"keep this").unwrap();
+    Selection {
+        source,
+        output: f.0.join("backup"),
+        cap: 2048,
+    }
+}
+
+#[test]
+fn backup_and_recovery_follow_the_reviewed_folders_and_file_hashes() {
+    let f = Fixture::new();
+    let mut s = selection(&f);
+    let state = f.0.join("state");
+    let panel = s.source.join("panel.ktx2");
+    let other = s.source.join("other.ktx2");
+    let read = |p: &Path| fs::read(p).unwrap();
+    let original = read(&panel);
+    let manifest = s.source.join("manifest.json");
+    let layout = s.source.join("layout.json");
+    fs::write(
+        &manifest,
+        format!(
+            r#"{{"package_version":"1","custom":[42],"total_package_size":"{}"}}"#,
+            original.len() * 2 + 2
+        ),
+    )
+    .unwrap();
+    let before_manifest = read(&manifest);
+    let mut value: serde_json::Value = serde_json::from_slice(&read(&layout)).unwrap();
+    value["content"][0]["custom"] = json!(17);
+    fs::write(&layout, value.to_string()).unwrap();
+    let before_layout = read(&layout);
+
+    let reviewed = preview(&s, || false).unwrap();
+    assert!(reviewed.blockers.is_empty());
+    assert!(reviewed.rows.iter().any(|r| r.contains("panel.ktx2.json")));
+    assert_eq!(
+        reviewed.backup_bytes,
+        (2 * original.len() + before_manifest.len() + before_layout.len() + 2 + 9) as u64
+    );
+    assert!(!s.output.exists());
+    let low = apply_with_state(&s, &reviewed.id, || false, |_| {}, &state, |_| Ok(1)).unwrap_err();
+    assert_eq!(low.kind(), io::ErrorKind::StorageFull);
+    assert!(!s.output.exists());
+    fs::write(s.source.join("unlisted/note"), b"edited").unwrap();
+    assert!(
+        apply_with_state(
+            &s,
+            &reviewed.id,
+            || false,
+            |_| {},
+            &state,
+            platform::available
+        )
+        .is_err()
+    );
+    assert!(!s.output.exists());
+    fs::write(s.source.join("unlisted/note"), b"keep this").unwrap();
+
+    let apply = |s: &Selection, cancel: &dyn Fn() -> bool| {
+        let review = preview(s, || false).unwrap();
+        apply_with_state(s, &review.id, cancel, |_| {}, &state, platform::available)
+    };
+    // Cancel after the first atomic swap. Recovery has no dependency on a valid new preview.
+    let interrupted = apply(&s, &|| read(&other) != original);
+    let error = interrupted.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+    assert_ne!(read(&other), original);
+    assert_eq!(read(&panel), original);
+    assert!(s.output.join("BACKUP-COMPLETE").is_file());
+    assert!(s.output.join("originals/aircraft/unlisted/empty").is_dir());
+    assert_eq!(
+        read(&s.output.join("originals/aircraft/unlisted/note")),
+        b"keep this"
+    );
+    let backup = s.output.clone();
+    s.output = f.0.join("second");
+    assert!(
+        apply_with_state(
+            &s,
+            "different",
+            || false,
+            |_| {},
+            &state,
+            platform::available
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("restore the existing")
+    );
+    let layout_alias = f.0.join("original-layout-alias");
+    fs::hard_link(&layout, &layout_alias).unwrap();
+    restore_with_state(&s.source, || false, &state).unwrap();
+    assert_eq!(read(&other), original);
+    assert_eq!(read(&layout), before_layout);
+    assert_eq!(
+        files::file_identity(&File::open(&layout).unwrap()).unwrap(),
+        files::file_identity(&File::open(&layout_alias).unwrap()).unwrap()
+    );
+    fs::remove_file(layout_alias).unwrap();
+    assert!(backup.exists());
+
+    apply(&s, &|| false).unwrap();
+    let applied = read(&panel);
+    assert!(applied.len() < original.len());
+    let current: serde_json::Value = serde_json::from_slice(&read(&layout)).unwrap();
+    assert_eq!(current["content"][0]["custom"], 17);
+    assert_eq!(current["content"][0]["size"], applied.len());
+    let current: serde_json::Value = serde_json::from_slice(&read(&manifest)).unwrap();
+    assert_eq!(current["custom"], json!([42]));
+    assert_eq!(
+        current["total_package_size"]
+            .as_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap(),
+        2 * applied.len() + 2
+    );
+    fs::write(&panel, b"updated by vendor").unwrap();
+    assert!(
+        restore_with_state(&s.source, || false, &state)
+            .unwrap_err()
+            .to_string()
+            .contains("panel.ktx2")
+    );
+    assert_eq!(read(&other), applied);
+    fs::write(&panel, &applied).unwrap();
+    let note = s.output.join("originals/aircraft/unlisted/note");
+    fs::write(&note, b"bad backup").unwrap();
+    assert!(restore_with_state(&s.source, || false, &state).is_err());
+    assert_eq!(read(&other), applied);
+    fs::write(note, b"keep this").unwrap();
+    fs::write(s.source.join("unlisted/note"), b"new user notes").unwrap();
+    assert!(restore_with_state(&s.source, || read(&other) == original, &state).is_err());
+    assert_eq!(read(&other), original);
+    assert_eq!(read(&panel), applied);
+    restore_with_state(&s.source, || false, &state).unwrap();
+    assert_eq!(read(&layout), before_layout);
+    assert_eq!(read(&manifest), before_manifest);
+    assert_eq!(read(&panel), original);
+    assert_eq!(read(&s.source.join("unlisted/note")), b"new user notes");
+}
+
+#[test]
+fn second_package_backup_failure_leaves_first_original_intact() {
+    let f = Fixture::new();
+    let bytes = texture(133, 4096, 8, 2, &[]);
+    let packages = [("fnx-aircraft-320","Fenix A320"), ("fnx-aircraft-a32x-common","Fenix A32X Common")].map(|(id,title)| {
+        let path = f.package(id, &[("same.ktx2", &bytes)]);
+        fs::write(path.join("manifest.json"), json!({"title":title,"creator":"Fenix Simulations","content_type":"AIRCRAFT","package_version":"1.0"}).to_string()).unwrap();
+        path
+    });
+    let s = Selection {
+        source: packages[0].clone(),
+        output: f.0.join("backup"),
+        cap: 2048,
+    };
+    let note = packages[1].join("unlisted.txt");
+    fs::write(&note, "original note").unwrap();
+    let p = preview(&s, || false).unwrap();
+    assert_eq!(p.packages.len(), 2);
+    assert!(p.blockers.is_empty());
+    let state = f.0.join("state");
+    let triggered = Cell::new(false);
+    let result = apply_with_state(
+        &s,
+        &p.id,
+        || false,
+        |phase| {
+            if phase.starts_with("Backing up") {
+                let concurrent =
+                    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available)
+                        .unwrap_err();
+                assert!(concurrent.to_string().contains("another replacement"));
+                fs::remove_file(&note).unwrap();
+                triggered.set(true);
+            }
+        },
+        &state,
+        platform::available,
+    );
+    assert!(triggered.get() && result.is_err());
+    for package in &packages {
+        assert_eq!(fs::read(package.join("same.ktx2")).unwrap(), bytes);
+    }
+    assert!(!s.output.join("BACKUP-COMPLETE").exists());
+    assert!(restore_with_state(&s.source, || false, &state).is_err());
+    fs::write(&note, "original note").unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    for package in &packages {
+        assert!(fs::metadata(package.join("same.ktx2")).unwrap().len() < bytes.len() as u64);
+    }
+    restore_with_state(&s.source, || false, &state).unwrap();
+    for package in &packages {
+        assert_eq!(fs::read(package.join("same.ktx2")).unwrap(), bytes);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn locked_windows_target_is_recoverable_and_nested_junctions_block_backup() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::process::Command;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let f = Fixture::new();
+    let s = selection(&f);
+    let junction = s.source.join("unlisted/junction");
+    let target = f.0.join("elsewhere");
+    fs::create_dir(&target).unwrap();
+    let made = Command::new("pwsh")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+            "New-Item -ItemType Junction -Path $env:MSFS_TEST_JUNCTION -Target $env:MSFS_TEST_TARGET -ErrorAction Stop | Out-Null"])
+        .env("MSFS_TEST_JUNCTION", &junction)
+        .env("MSFS_TEST_TARGET", target)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    assert!(preview(&s, || false).is_err());
+    fs::remove_dir(junction).unwrap();
+    let p = preview(&s, || false).unwrap();
+    let panel = s.source.join("panel.ktx2");
+    let original = fs::read(&panel).unwrap();
+    let locked = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(&panel)
+        .unwrap();
+    let state = f.0.join("state");
+    assert!(apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).is_err());
+    assert_eq!(fs::read(&panel).unwrap(), original);
+    drop(locked);
+    restore_with_state(&s.source, || false, &state).unwrap();
+    assert_eq!(fs::read(s.source.join("other.ktx2")).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn unlisted_links_and_aliased_backup_roots_block_preview() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let mut s = selection(&f);
+    symlink(&s.source, f.0.join("alias")).unwrap();
+    s.output = f.0.join("alias/backup");
+    assert!(preview(&s, || false).is_err());
+    s.output = f.0.join("backup");
+    symlink(&f.0, s.source.join("unlisted/loop")).unwrap();
+    assert!(preview(&s, || false).is_err());
+}
+
+#[test]
+fn active_backup_is_not_an_installation_or_output_workspace() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let copy = s.output.join("originals/aircraft");
+    let bad = Selection {
+        source: copy.clone(),
+        output: f.0.join("another-backup"),
+        cap: 2048,
+    };
+    assert!(
+        matches!(paths(&bad, &state), Err(e) if e.to_string().contains("protect active backup"))
+    );
+    let dir = Root::open(&state, false).unwrap();
+    #[cfg(unix)]
+    let alias = {
+        let alias = f.0.join("alias");
+        std::os::unix::fs::symlink(&copy, &alias).unwrap();
+        alias
+    };
+    #[cfg(not(unix))]
+    let alias = copy;
+    for leaf in ["output", ".msfs-downscale-staging"] {
+        assert!(protect_backups(&dir.dir, &[alias.join(leaf)]).is_err());
+        assert!(!alias.join(leaf).exists());
+    }
+    restore_with_state(&s.source, || false, &state).unwrap();
+}
+
+#[test]
+fn published_backup_must_still_be_the_verified_tree() {
+    for (phase, substitute, path) in [
+        ("Checking the published backup", true, ""),
+        ("Checking the published backup", false, "unlisted/note"),
+        ("Preflight passed", false, "panel.ktx2"),
+    ] {
+        let f = Fixture::new();
+        let mut s = selection(&f);
+        let state = f.0.join("state");
+        let original = fs::read(s.source.join("panel.ktx2")).unwrap();
+        let p = preview(&s, || false).unwrap();
+        let changed = Cell::new(false);
+        let result = apply_with_state(
+            &s,
+            &p.id,
+            || false,
+            |msg| {
+                if !msg.starts_with(phase) {
+                    return;
+                }
+                if substitute {
+                    if let Err(e) = fs::rename(&s.output, f.0.join("moved")) {
+                        #[cfg(windows)]
+                        if matches!(e.raw_os_error(), Some(5 | 32)) {
+                            return;
+                        }
+                        panic!("{e}");
+                    }
+                    fs::create_dir(&s.output).unwrap();
+                } else {
+                    fs::write(
+                        s.output.join("originals/aircraft").join(path),
+                        b"altered backup",
+                    )
+                    .unwrap();
+                }
+                changed.set(true);
+            },
+            &state,
+            platform::available,
+        );
+        if changed.get() {
+            assert!(result.is_err());
+            for path in ["panel.ktx2", "other.ktx2"] {
+                assert_eq!(fs::read(s.source.join(path)).unwrap(), original);
+            }
+            assert!(!state.join(format!("{}.json", p.id)).exists());
+            assert!(pending_swap(&state).is_none());
+            assert!(s.output.exists());
+            s.output = f.0.join("fresh-backup");
+            let fresh = preview(&s, || false).unwrap();
+            apply_with_state(&s, &fresh.id, || false, |_| {}, &state, platform::available).unwrap();
+        } else {
+            result.unwrap();
+        }
+    }
+}
+
+#[test]
+fn backup_edits_after_the_first_swap_are_not_reported_as_success() {
+    for path in ["panel.ktx2", "unlisted/note"] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let panel = s.source.join("panel.ktx2");
+        let first = s.source.join("other.ktx2");
+        let original = fs::read(&panel).unwrap();
+        let edited = s.output.join("originals/aircraft").join(path);
+        let saved = fs::read(s.source.join(path)).unwrap();
+        let changed = Cell::new(false);
+        let inject = || {
+            if !changed.get() && fs::metadata(&first).unwrap().len() != original.len() as u64 {
+                fs::write(&edited, b"corrupt").unwrap();
+                changed.set(true);
+            }
+            false
+        };
+        let p = preview(&s, || false).unwrap();
+        let error =
+            apply_with_state(&s, &p.id, inject, |_| {}, &state, platform::available).unwrap_err();
+        assert!(changed.get() && error.to_string().contains(path), "{error}");
+        assert!(state.join(format!("{}.json", p.id)).is_file());
+        assert_eq!(fs::read(&panel).unwrap() == original, path == "panel.ktx2");
+        fs::write(edited, saved).unwrap();
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(fs::read(&first).unwrap(), original);
+        assert_eq!(fs::read(&panel).unwrap(), original);
+    }
+}
+
+#[test]
+fn hard_links_block_preview_and_all_target_preflight_in_both_directions() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    let alias = s.source.join("unlisted/alias");
+    let panel = s.source.join("panel.ktx2");
+    let earlier = s.source.join("other.ktx2");
+    let original = fs::read(&earlier).unwrap();
+    for path in [&panel, &s.source.join("layout.json")] {
+        fs::hard_link(path, &alias).unwrap();
+        let e = preview(&s, || false).err().unwrap().to_string();
+        assert!(
+            e.contains(path.file_name().unwrap().to_str().unwrap()) && e.contains("hard link"),
+            "{e}"
+        );
+        fs::remove_file(&alias).unwrap();
+    }
+    let apply = || {
+        apply_with_state(
+            &s,
+            &p.id,
+            || false,
+            |phase| {
+                if phase.starts_with("Checking the published backup") {
+                    fs::hard_link(&panel, &alias).unwrap();
+                }
+            },
+            &state,
+            platform::available,
+        )
+    };
+    assert!(apply().unwrap_err().to_string().contains("hard link"));
+    let same_inode = || {
+        assert_eq!(
+            files::file_identity(&File::open(&panel).unwrap()).unwrap(),
+            files::file_identity(&File::open(&alias).unwrap()).unwrap()
+        )
+    };
+    same_inode();
+    assert_eq!(fs::read(&earlier).unwrap(), original);
+    assert_eq!(fs::read(&alias).unwrap(), original);
+    fs::remove_file(&alias).unwrap();
+    let fresh = Selection {
+        source: s.source.clone(),
+        output: f.0.join("new"),
+        cap: s.cap,
+    };
+    let p = preview(&fresh, || false).unwrap();
+    apply_with_state(&fresh, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let reduced = fs::read(&earlier).unwrap();
+    fs::hard_link(&panel, &alias).unwrap();
+    assert!(
+        restore_with_state(&s.source, || false, &state)
+            .unwrap_err()
+            .to_string()
+            .contains("hard link")
+    );
+    same_inode();
+    assert_eq!(fs::read(&alias).unwrap(), reduced);
+    assert_eq!(fs::read(earlier).unwrap(), reduced);
+}
+
+#[test]
+fn listed_manifest_total_uses_exact_serialized_size() {
+    for field in [json!("0000000000"), json!(0)] {
+        let f = Fixture::new();
+        let bytes = texture(133, 4096, 8, 2, &[]);
+        let source = f.package("aircraft", &[("p.ktx2", &bytes)]);
+        let s = Selection {
+            source,
+            output: f.0.join("backup"),
+            cap: 2048,
+        };
+        let manifest = s.source.join("manifest.json");
+        let mut value = json!({"package_version":"1","total_package_size":field});
+        loop {
+            let size = value.to_string().len() + bytes.len();
+            let total = if field.is_string() {
+                json!(format!("{size:010}"))
+            } else {
+                json!(size)
+            };
+            if value["total_package_size"] == total {
+                break;
+            }
+            value["total_package_size"] = total;
+        }
+        let original = value.to_string();
+        fs::write(&manifest, &original).unwrap();
+        crate::synthetic_package::layout(
+            &s.source,
+            &[
+                ("manifest.json", original.len() as u64),
+                ("p.ktx2", bytes.len() as u64),
+            ],
+        );
+        let layout = s.source.join("layout.json");
+        let old_layout = fs::read(&layout).unwrap();
+        let p = preview(&s, || false).unwrap();
+        let state = f.0.join("state");
+        apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+        let new_manifest = fs::read(&manifest).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&new_manifest).unwrap();
+        let layout_doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&layout).unwrap()).unwrap();
+        let rows = layout_doc["content"].as_array().unwrap();
+        assert_eq!(rows[0]["size"], new_manifest.len());
+        let total: u64 = rows.iter().map(|r| r["size"].as_u64().unwrap()).sum();
+        if field.is_string() {
+            assert_eq!(total, 4314);
+            assert_eq!(doc["total_package_size"], format!("{total:010}"));
+        } else {
+            assert!(total < 10000 && value["total_package_size"].as_u64().unwrap() >= 10000);
+            assert_eq!(doc["total_package_size"], total);
+        }
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(fs::read(manifest).unwrap(), original.as_bytes());
+        assert_eq!(fs::read(layout).unwrap(), old_layout);
+    }
+}
+
+#[test]
+fn retire_only_a_confirmed_uninstalled_optional_member() {
+    let f = Fixture::new();
+    let bytes = texture(133, 4096, 8, 2, &[]);
+    let [base,common,expansion]=[("fnx-aircraft-320","Fenix A320"),("fnx-aircraft-a32x-common","Fenix A32X Common"),("fnx-aircraft-319-321","Fenix A319 A321")].map(|(id,title)|{
+        let path=f.package(id,&[("panel.ktx2",&bytes)]);
+        fs::write(path.join("manifest.json"),json!({"title":title,"creator":"Fenix Simulations","content_type":"AIRCRAFT","package_version":"1"}).to_string()).unwrap();
+        path
+    });
+    let s = Selection {
+        source: base.clone(),
+        output: f.0.join("backup"),
+        cap: 2048,
+    };
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let removed = f.0.join("removed");
+    fs::rename(&expansion, &removed).unwrap();
+    let review = |source: &Path, confirm: Option<&str>| {
+        retire::retirement(source, &state, confirm, &|| Ok(()))
+    };
+    assert!(review(&common, None).is_err());
+    let r = review(&base, None).unwrap();
+    fs::rename(&removed, &expansion).unwrap();
+    assert!(review(&base, Some(&r.id)).is_err());
+    fs::rename(&expansion, &removed).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(f.0.join("offline"), &expansion).unwrap();
+        assert!(review(&base, None).is_err());
+        fs::remove_file(&expansion).unwrap();
+    }
+    let r = review(&base, None).unwrap();
+    review(&base, Some(&r.id)).unwrap();
+    restore_with_state(&base, || false, &state).unwrap();
+    for dir in [base, common] {
+        assert_eq!(fs::read(dir.join("panel.ktx2")).unwrap(), bytes);
+    }
+    assert_eq!(
+        fs::read(s.output.join("originals/fnx-aircraft-319-321/panel.ktx2")).unwrap(),
+        bytes
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn published_backup_is_private_under_normal_umask() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    const CHILD: &str = "MSFS_TEST_BACKUP_UMASK";
+    if std::env::var_os(CHILD).is_none() {
+        let result = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "build::replacement::tests::published_backup_is_private_under_normal_umask",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return;
+    }
+    rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    let f = Fixture::new();
+    let s = selection(&f);
+    fs::set_permissions(&f.0, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(
+        s.source.join("unlisted/note"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(
+        &s,
+        &p.id,
+        || false,
+        |_| {},
+        &f.0.join("state"),
+        platform::available,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(&s.output).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn named_data_streams_block_backup_and_restore() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    for name in ["panel.ktx2", "unlisted/note", "unlisted/empty"] {
+        let stream = s.source.join(format!("{name}:private"));
+        fs::write(&stream, b"preserve").unwrap();
+        assert!(matches!(preview(&s, ||false), Err(e) if e.to_string().contains(name)));
+        assert!(
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).is_err()
+        );
+        assert!(!s.output.exists());
+        fs::remove_file(stream).unwrap();
+    }
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let stream = s.source.join("panel.ktx2:private");
+    fs::write(&stream, b"later").unwrap();
+    let earlier = fs::read(s.source.join("other.ktx2")).unwrap();
+    assert!(restore_with_state(&s.source, || false, &state).is_err());
+    assert_eq!(fs::read(stream).unwrap(), b"later");
+    assert_eq!(fs::read(s.source.join("other.ktx2")).unwrap(), earlier);
+}
+
+fn pending_swap(state: &Path) -> Option<serde_json::Value> {
+    let mut entries = fs::read_dir(state).ok()?;
+    let entry = entries.find_map(|e| {
+        e.ok()
+            .filter(|e| e.path().extension().is_some_and(|ext| ext == "swap"))
+    })?;
+    Some(serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap())
+}
+
+#[test]
+fn updater_winning_the_final_lookup_is_retained_in_both_directions() {
+    for restoring in [false, true] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let p = preview(&s, || false).unwrap();
+        if restoring {
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+        }
+        let panel = s.source.join("panel.ktx2");
+        let untouched = fs::read(&panel).unwrap();
+        let fired = Cell::new(false);
+        let race = || {
+            if !fired.get()
+                && let Some(intent) = pending_swap(&state)
+                && intent["preparing"] == false
+            {
+                let update = s.source.join("vendor-update");
+                fs::write(&update, b"updater contents").unwrap();
+                fs::rename(
+                    update,
+                    s.source.join(intent["installed_path"].as_str().unwrap()),
+                )
+                .unwrap();
+                fired.set(true);
+            }
+            false
+        };
+        let err = if restoring {
+            restore_with_state(&s.source, race, &state).unwrap_err()
+        } else {
+            apply_with_state(&s, &p.id, race, |_| {}, &state, platform::available).unwrap_err()
+        };
+        assert!(fired.get() && err.to_string().contains("conflict"), "{err}");
+        let intent = pending_swap(&state).unwrap();
+        let retained = scratch_path(&s.source, &intent);
+        let saved = fs::read_dir(&retained)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(&saved).unwrap(), b"updater contents");
+        assert!(restore_with_state(&s.source, || false, &state).is_err());
+        assert_eq!(fs::read(saved).unwrap(), b"updater contents");
+        assert_eq!(fs::read(panel).unwrap(), untouched);
+    }
+}
+
+fn scratch_path(source: &Path, intent: &serde_json::Value) -> PathBuf {
+    let target = source.join(intent["installed_path"].as_str().unwrap());
+    let parent = target.parent().unwrap().to_owned();
+    #[cfg(target_os = "linux")]
+    let parent = if intent["external"] == true {
+        swap::retention_path(source)
+    } else {
+        parent
+    };
+    parent.join(intent["scratch"].as_str().unwrap())
+}
+
+#[test]
+fn hard_link_at_the_swap_boundary_stops_later_targets() {
+    for after_exchange in [false, true] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let p = preview(&s, || false).unwrap();
+        let target = s.source.join("other.ktx2");
+        let original = fs::read(&target).unwrap();
+        let alias = f.0.join("late-link");
+        let inject = || {
+            if !alias.exists()
+                && let Some(intent) = pending_swap(&state)
+                && intent["preparing"] == false
+                && (fs::read(&target).unwrap() != original) == after_exchange
+            {
+                let path = if after_exchange {
+                    scratch_path(&s.source, &intent).join(if cfg!(windows) {
+                        "displaced"
+                    } else {
+                        "replacement"
+                    })
+                } else {
+                    target.clone()
+                };
+                fs::hard_link(path, &alias).unwrap();
+            }
+            false
+        };
+        let err =
+            apply_with_state(&s, &p.id, inject, |_| {}, &state, platform::available).unwrap_err();
+        assert!(err.to_string().contains("hard link"), "{err}");
+        assert_eq!(fs::read(&alias).unwrap(), original);
+        assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), original);
+        assert_eq!(fs::read(&target).unwrap() != original, after_exchange);
+        if after_exchange {
+            assert!(err.to_string().contains("retained files"));
+            assert!(restore_with_state(&s.source, || false, &state).is_err());
+        }
+        fs::remove_file(alias).unwrap();
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(fs::read(target).unwrap(), original);
+    }
+}
+
+#[test]
+fn positional_layout_fails_read_only_preview() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    for bad in [
+        json!([[{"path":"panel.ktx2","size":1}]]),
+        json!({"content":[["panel.ktx2",1]]}),
+    ] {
+        fs::write(s.source.join("layout.json"), bad.to_string()).unwrap();
+        let err = preview(&s, || false).err().unwrap();
+        assert!(err.to_string().contains("layout.json"), "{err}");
+        assert!(!s.output.exists());
+        assert!(!s.output.with_file_name(".msfs-downscale-staging").exists());
+    }
+}
+
+#[test]
+fn retirement_is_bound_to_the_reviewed_reinstall_and_preserves_backup() {
+    let f = Fixture::new();
+    let mut s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+    let snapshot =
+        |path: &Path| tree(&Root::open(path, false).unwrap().dir, None, &|| Ok(())).unwrap();
+    let backup = snapshot(&s.output);
+    fs::write(s.source.join("panel.ktx2"), b"ordinary update").unwrap();
+    let review = |confirmation: Option<&str>| {
+        retire::retirement(&s.source, &state, confirmation, &|| Ok(()))
+    };
+    assert!(review(None).is_err());
+    fs::rename(&s.source, f.0.join("old")).unwrap();
+    selection(&f);
+    assert!(restore_with_state(&s.source, || false, &state).is_err());
+    let first = review(None).unwrap();
+    fs::rename(&s.source, f.0.join("second-old")).unwrap();
+    selection(&f);
+    assert!(review(Some(&first.id)).is_err());
+    let current = snapshot(&s.source);
+    let r = review(None).unwrap();
+    assert!(
+        r.summary.contains("aircraft")
+            && r.summary
+                .contains(fs::canonicalize(&s.output).unwrap().to_str().unwrap()),
+        "{}",
+        r.summary
+    );
+    assert!(retire::retirement(&s.source, &state, Some(&r.id), &checked(&|| true)).is_err());
+    review(Some(&r.id)).unwrap();
+    assert!(state.join(format!("{}.retired", r.id)).is_file());
+    assert_eq!(snapshot(&s.source), current);
+    assert_eq!(snapshot(&s.output), backup);
+    s.output = f.0.join("fresh-backup");
+    let p = preview(&s, || false).unwrap();
+    apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+}
+
+#[test]
+fn partial_reinstall_keeps_the_other_members_interrupted_swap_restorable() {
+    let f = Fixture::new();
+    let bytes = texture(133, 4096, 8, 2, &[]);
+    let make = |id: &str| {
+        let path = f.package(id, &[("panel.ktx2", &bytes)]);
+        let title = if id == "fnx-aircraft-320" {
+            "Fenix A320"
+        } else {
+            "Fenix A32X Common"
+        };
+        fs::write(path.join("manifest.json"),json!({"title":title,"creator":"Fenix Simulations","content_type":"AIRCRAFT","package_version":"1"}).to_string()).unwrap();
+        path
+    };
+    let a320 = make("fnx-aircraft-320");
+    let common = make("fnx-aircraft-a32x-common");
+    let s = Selection {
+        source: a320.clone(),
+        output: f.0.join("backup"),
+        cap: 2048,
+    };
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    let panel = a320.join("panel.ktx2");
+    assert!(
+        apply_with_state(
+            &s,
+            &p.id,
+            || fs::read(&panel).unwrap() != bytes,
+            |_| {},
+            &state,
+            platform::available
+        )
+        .is_err()
+    );
+    let pending = pending_swap(&state).unwrap();
+    fs::rename(common, f.0.join("old-common")).unwrap();
+    make("fnx-aircraft-a32x-common");
+    let r = retire::retirement(&a320, &state, None, &|| Ok(())).unwrap();
+    assert!(r.summary.contains("fnx-aircraft-320: keep active"));
+    retire::retirement(&a320, &state, Some(&r.id), &|| Ok(())).unwrap();
+    assert_eq!(pending_swap(&state).unwrap(), pending);
+    restore_with_state(&a320, || false, &state).unwrap();
+    assert_eq!(fs::read(panel).unwrap(), bytes);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn late_writes_to_displaced_inodes_remain_named_after_apply_and_restore() {
+    let f = Fixture::new();
+    let s = selection(&f);
+    let state = f.0.join("state");
+    let p = preview(&s, || false).unwrap();
+    let retained = swap::retention_path(&s.source);
+    assert!(
+        p.retention
+            .iter()
+            .any(|r| r.contains(retained.to_str().unwrap()))
+    );
+    let path = s.source.join("panel.ktx2");
+    let original = fs::read(&path).unwrap();
+    for restoring in [false, true] {
+        let mut writer = File::options().append(true).open(&path).unwrap();
+        if restoring {
+            restore_with_state(&s.source, || false, &state).unwrap();
+        } else {
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+        }
+        writer.write_all(b"late update").unwrap();
+        writer.sync_all().unwrap();
+        drop(writer);
+        let intent = fs::read_dir(&retained)
+            .unwrap()
+            .filter_map(|e| {
+                let p = e.unwrap().path();
+                if p.extension()? != "json" {
+                    return None;
+                }
+                let v: serde_json::Value = serde_json::from_slice(&fs::read(p).unwrap()).unwrap();
+                (v["installed_path"] == "panel.ktx2" && v["restoring"] == restoring).then_some(v)
+            })
+            .next()
+            .unwrap();
+        assert!(
+            fs::read(scratch_path(&s.source, &intent).join("replacement"))
+                .unwrap()
+                .ends_with(b"late update")
+        );
+        assert_eq!(
+            fs::read(s.output.join("originals/aircraft/panel.ktx2")).unwrap(),
+            original
+        );
+    }
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn killed_during_payload_copy_recovers_in_both_directions() {
+    use std::{
+        io::BufRead,
+        process::{Command, Stdio},
+    };
+    const CHILD: &str = "MSFS_TEST_CRASH_ROOT";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(path);
+        let s = Selection {
+            source: root.join("aircraft"),
+            output: root.join("backup"),
+            cap: 2048,
+        };
+        let state = root.join("state");
+        let mode = std::env::var("MSFS_TEST_CRASH_PHASE").unwrap();
+        let stop = || {
+            println!("\nCRASH-CHECKPOINT");
+            io::stdout().flush().unwrap();
+            let mut line = String::new();
+            io::stdin().read_line(&mut line).unwrap();
+            panic!("expected parent to kill child");
+        };
+        let original_len = fs::metadata(s.source.join("panel.ktx2")).unwrap().len();
+        let interrupt = || {
+            let staging = s.output.with_file_name(".msfs-downscale-staging");
+            if matches!(
+                mode.as_str(),
+                "before-rename" | "after-rename" | "legacy-before" | "damaged-before"
+            ) && state.read_dir().is_ok_and(|mut entries| {
+                entries.any(|e| {
+                    e.unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "publishing")
+                })
+            }) && s.output.exists() == (mode == "after-rename")
+            {
+                stop();
+            }
+            let staged_before_publication = mode == "stage"
+                && !s.output.exists()
+                && fs::read_dir(staging).is_ok_and(|mut dirs| {
+                    dirs.any(|d| {
+                        d.unwrap()
+                            .path()
+                            .join("textures/aircraft/panel.ktx2")
+                            .is_file()
+                    })
+                });
+            let copying = pending_swap(&state).is_some_and(|intent| {
+                intent["preparing"] == true
+                    && File::open(scratch_path(&s.source, &intent).join("replacement"))
+                        .is_ok_and(|f| f.metadata().unwrap().len() > 0)
+            });
+            if (copying && matches!(mode.as_str(), "apply" | "restore"))
+                || staged_before_publication
+                || (mode == "swapped"
+                    && fs::metadata(s.source.join("panel.ktx2")).unwrap().len() != original_len)
+            {
+                stop();
+            }
+            false
+        };
+        if mode == "restore" {
+            let p = preview(&s, || false).unwrap();
+            apply_with_state(&s, &p.id, || false, |_| {}, &state, platform::available).unwrap();
+            restore_with_state(&s.source, interrupt, &state).unwrap();
+        } else {
+            let p = preview(&s, || false).unwrap();
+            apply_with_state(
+                &s,
+                &p.id,
+                interrupt,
+                |phase| {
+                    if (matches!(mode.as_str(), "published" | "legacy" | "damaged")
+                        && phase.starts_with("Checking the published backup"))
+                        || (mode == "before-active" && phase.starts_with("Preflight passed"))
+                        || (mode == "active" && phase.starts_with("Applying verified"))
+                    {
+                        stop();
+                    }
+                },
+                &state,
+                platform::available,
+            )
+            .unwrap();
+        }
+        panic!("no partial copy observed");
+    }
+    for mode in [
+        "stage",
+        "before-rename",
+        "after-rename",
+        "published",
+        "legacy",
+        "legacy-before",
+        "damaged",
+        "damaged-before",
+        "before-active",
+        "active",
+        "swapped",
+        "apply",
+        "restore",
+    ] {
+        let f = Fixture::new();
+        let bytes = texture(133, 4096, 512, 2, &[]);
+        let s = Selection {
+            source: f.package("aircraft", &[("panel.ktx2", &bytes)]),
+            output: f.0.join("backup"),
+            cap: 2048,
+        };
+        let state = f.0.join("state");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env("MSFS_TEST_CRASH_PHASE", mode);
+        let original_layout = fs::read(s.source.join("layout.json")).unwrap();
+        let work = s.output.with_file_name(".msfs-downscale-staging");
+        fs::create_dir_all(work.join("other-operation")).unwrap();
+        fs::write(work.join("other-operation/note"), b"keep").unwrap();
+        let mut child = command
+            .args([
+                "--exact",
+                "build::replacement::tests::killed_during_payload_copy_recovers_in_both_directions",
+                "--nocapture",
+            ])
+            .env(CHILD, &f.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(
+            io::BufReader::new(child.stdout.take().unwrap())
+                .lines()
+                .any(|l| l.unwrap().contains("CRASH-CHECKPOINT"))
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if mode == "stage" {
+            let owned = fs::read_dir(&work)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.join("textures").exists())
+                .unwrap();
+            let moved = f.0.join("moved-stage");
+            fs::rename(&owned, &moved).unwrap();
+            fs::create_dir(&owned).unwrap();
+            fs::write(owned.join("sentinel"), b"unrelated").unwrap();
+            assert!(
+                restore_with_state(&s.source, || false, &state)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("replaced")
+            );
+            assert_eq!(fs::read(owned.join("sentinel")).unwrap(), b"unrelated");
+            fs::rename(&owned, f.0.join("substitute")).unwrap();
+            fs::rename(moved, &owned).unwrap();
+            assert!(matches!(
+                restore_with_state(&s.source, || false, &state).unwrap(),
+                RestoreOutcome::CleanedPreparation
+            ));
+            assert!(!s.output.exists());
+        } else if matches!(mode, "before-rename" | "after-rename") {
+            let intent = fs::read_dir(&state)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|ext| ext == "publishing"))
+                .unwrap();
+            let record = fs::read(&intent).unwrap();
+            let mut legacy: serde_json::Value = serde_json::from_slice(&record).unwrap();
+            let workspace = work.join(legacy["child"].as_str().unwrap());
+            legacy["destination"]
+                .as_object_mut()
+                .unwrap()
+                .remove("tree_sha256");
+            fs::write(&intent, legacy.to_string()).unwrap();
+            let recover = || restore_with_state(&s.source, || false, &state);
+            assert!(
+                recover()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no backup digest")
+            );
+            assert!(intent.is_file());
+            fs::write(&intent, &record).unwrap();
+            let verified = if mode == "before-rename" {
+                fs::create_dir(&s.output).unwrap();
+                fs::write(s.output.join("sentinel"), b"keep").unwrap();
+                let error = restore_with_state(&s.source, || false, &state)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("preserving")
+                        && error
+                            .contains(&fs::canonicalize(&s.output).unwrap().display().to_string()),
+                    "{error}"
+                );
+                assert_eq!(fs::read(s.output.join("sentinel")).unwrap(), b"keep");
+                fs::rename(&s.output, f.0.join("unrelated-destination")).unwrap();
+                workspace.join("package")
+            } else {
+                s.output.clone()
+            };
+            let id = identity(&Root::open(&verified, false).unwrap().dir).unwrap();
+            let texture = verified.join("originals/aircraft/panel.ktx2");
+            let expect_mismatch = || {
+                let error = recover().unwrap_err();
+                assert!(
+                    error.to_string().contains("backup contents changed"),
+                    "{error}"
+                );
+                assert_eq!(fs::read(&intent).unwrap(), record);
+                assert_eq!(s.output.exists(), mode == "after-rename");
+                assert!(workspace.join("textures").is_dir());
+                assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), bytes);
+            };
+            fs::remove_file(&texture).unwrap();
+            expect_mismatch();
+            let mut changed = bytes.clone();
+            changed[0] ^= 1;
+            fs::write(&texture, changed).unwrap();
+            expect_mismatch();
+            fs::write(&texture, &bytes).unwrap();
+            let extra = verified.join("unrecorded-directory");
+            fs::create_dir(&extra).unwrap();
+            expect_mismatch();
+            fs::remove_dir(extra).unwrap();
+            let marker = verified.join("BACKUP-COMPLETE");
+            fs::write(&marker, b"incorrect marker").unwrap();
+            expect_mismatch();
+            fs::write(marker, BACKUP_COMPLETE).unwrap();
+            if mode == "before-rename" {
+                let p = preview(&s, || false).unwrap();
+                let error = apply_with_state(
+                    &s,
+                    &p.id,
+                    || false,
+                    |_| panic!("retry must stop before staging"),
+                    &state,
+                    platform::available,
+                )
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+            } else {
+                let moved = f.0.join("moved-workspace");
+                fs::rename(&workspace, &moved).unwrap();
+                fs::create_dir(&workspace).unwrap();
+                fs::write(workspace.join("sentinel"), b"unrelated").unwrap();
+                assert!(recover().unwrap_err().to_string().contains("replaced"));
+                assert_eq!(fs::read(workspace.join("sentinel")).unwrap(), b"unrelated");
+                assert!(intent.is_file());
+                fs::rename(&workspace, f.0.join("unrelated-workspace")).unwrap();
+                assert!(matches!(
+                    recover().unwrap(),
+                    RestoreOutcome::CleanedPreparation
+                ));
+                assert!(moved.join("textures/aircraft/panel.ktx2").is_file());
+            }
+            assert!(!intent.exists());
+            assert_eq!(
+                identity(&Root::open(&s.output, false).unwrap().dir).unwrap(),
+                id
+            );
+            assert_eq!(
+                fs::read(s.output.join("originals/aircraft/panel.ktx2")).unwrap(),
+                bytes
+            );
+            assert_eq!(
+                fs::read(s.source.join("layout.json")).unwrap(),
+                original_layout
+            );
+            let fresh = Selection {
+                source: s.source.clone(),
+                output: f.0.join("fresh"),
+                cap: s.cap,
+            };
+            let preview = preview(&fresh, || false).unwrap();
+            apply_with_state(
+                &fresh,
+                &preview.id,
+                || false,
+                |_| {},
+                &state,
+                platform::available,
+            )
+            .unwrap();
+            restore_with_state(&s.source, || false, &state).unwrap();
+        } else if matches!(
+            mode,
+            "published" | "legacy" | "legacy-before" | "damaged" | "damaged-before"
+        ) {
+            let phase = if mode.ends_with("-before") {
+                "publishing"
+            } else {
+                "published"
+            };
+            let record = fs::read_dir(&state)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|s| s == phase))
+                .unwrap();
+            let mut prep: serde_json::Value =
+                serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            let workspace = work.join(prep["child"].as_str().unwrap());
+            let backup = if phase == "publishing" {
+                workspace.join("package")
+            } else {
+                s.output.clone()
+            };
+            let backed_up = backup.join("originals/aircraft/panel.ktx2");
+            let recover = || restore_with_state(&s.source, || false, &state);
+            assert!(!record.with_extension("json").exists());
+            if mode == "published" {
+                fs::remove_file(&backed_up).unwrap();
+                assert!(
+                    recover()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("backup contents changed")
+                );
+                assert!(record.is_file() && workspace.join("textures").is_dir());
+                fs::write(&backed_up, &bytes).unwrap();
+                // A completed publication must never move `package` again.
+                fs::rename(&s.output, workspace.join("package")).unwrap();
+                assert!(recover().is_err());
+                assert!(record.is_file() && !s.output.exists());
+                fs::rename(workspace.join("package"), &s.output).unwrap();
+                assert!(matches!(
+                    recover().unwrap(),
+                    RestoreOutcome::CleanedPreparation
+                ));
+                assert!(!record.exists());
+            } else {
+                let archive = |confirm: Option<&str>| {
+                    retire::retirement(&s.source, &state, confirm, &|| Ok(()))
+                };
+                let damaged = mode.starts_with("damaged");
+                let failure = if damaged {
+                    assert!(archive(None).is_err());
+                    assert_eq!(s.output.exists(), phase == "published");
+                    fs::remove_file(&backed_up).unwrap();
+                    "backup contents changed"
+                } else {
+                    prep["destination"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("tree_sha256");
+                    fs::write(&record, prep.to_string()).unwrap();
+                    "no backup digest"
+                };
+                let raw = fs::read_to_string(&record).unwrap();
+                assert!(recover().unwrap_err().to_string().contains(failure));
+                let review = archive(None).unwrap();
+                assert!(
+                    review.summary.contains("Archive only")
+                        && review.summary.contains(failure)
+                        && review
+                            .summary
+                            .contains(prep["destination"]["path"].as_str().unwrap())
+                        && review
+                            .summary
+                            .contains(workspace.file_name().unwrap().to_str().unwrap())
+                );
+                let confirm = || archive(Some(&review.id));
+                if damaged {
+                    fs::write(&backed_up, &bytes).unwrap();
+                    assert!(
+                        confirm().is_err(),
+                        "a repaired backup must invalidate confirmation"
+                    );
+                    assert_eq!(s.output.exists(), phase == "published");
+                    fs::remove_file(&backed_up).unwrap();
+                }
+                fs::write(&record, format!("{raw}\n")).unwrap();
+                assert!(confirm().is_err());
+                fs::write(&record, &raw).unwrap();
+                let swap = record.with_extension("json.swap");
+                fs::write(&swap, b"pending").unwrap();
+                assert!(confirm().is_err());
+                fs::remove_file(swap).unwrap();
+                let active = record.with_extension("json");
+                let active_record = json!({"backup":s.output,"packages":{"aircraft":{
+                    "root":fs::canonicalize(&s.source).unwrap(),"identity":identity(&Root::open(&s.source,false).unwrap().dir).unwrap(),
+                    "originals":{},"writes":{}
+                }}});
+                fs::write(&active, active_record.to_string()).unwrap();
+                assert!(confirm().is_err());
+                fs::remove_file(active).unwrap();
+                let archived = state.join(format!("{}.archived-preparation", review.id));
+                fs::write(&archived, b"previous archive").unwrap();
+                assert!(confirm().is_err());
+                assert_eq!(fs::read(&archived).unwrap(), b"previous archive");
+                fs::remove_file(&archived).unwrap();
+                confirm().unwrap();
+                assert_eq!(fs::read_to_string(&archived).unwrap(), raw);
+                assert!(!record.exists());
+                assert_eq!(backed_up.exists(), !damaged);
+                let staged_file = workspace.join("textures/aircraft/panel.ktx2");
+                let staged = fs::read(&staged_file).unwrap();
+                let fresh = Selection {
+                    source: s.source.clone(),
+                    output: f.0.join("fresh"),
+                    cap: s.cap,
+                };
+                let p = preview(&fresh, || false).unwrap();
+                assert!(
+                    apply_with_state(
+                        &fresh,
+                        "stale preview",
+                        || false,
+                        |_| {},
+                        &state,
+                        platform::available
+                    )
+                    .is_err()
+                );
+                apply_with_state(&fresh, &p.id, || false, |_| {}, &state, platform::available)
+                    .unwrap();
+                restore_with_state(&s.source, || false, &state).unwrap();
+                assert_eq!(fs::read(staged_file).unwrap(), staged);
+            }
+            if mode.starts_with("damaged") {
+                assert!(!backed_up.exists());
+                assert!(backup.join("BACKUP-COMPLETE").is_file());
+                assert_eq!(s.output.exists(), phase == "published");
+            } else {
+                assert_eq!(fs::read(&backed_up).unwrap(), bytes);
+            }
+        } else if mode == "before-active" || mode == "active" {
+            let active = fs::read_dir(&state)
+                .unwrap()
+                .any(|e| e.unwrap().path().extension().is_some_and(|x| x == "json"));
+            assert_eq!(active, mode == "active");
+            assert!(s.output.join("BACKUP-COMPLETE").is_file());
+            assert!(pending_swap(&state).is_none());
+            if active {
+                // Pre-existing active records have no publication phase, and an
+                // interrupted operation need not have created a .swap file yet.
+                let entry = fs::read_dir(&state)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .find(|p| p.extension().is_some_and(|x| x == "published"))
+                    .unwrap();
+                let mut legacy: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&entry).unwrap()).unwrap();
+                legacy.as_object_mut().unwrap().remove("destination");
+                fs::write(&entry, legacy.to_string()).unwrap();
+                fs::rename(&entry, entry.with_extension("preparing")).unwrap();
+                let path = entry.with_extension("json");
+                let mut record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                record.as_object_mut().unwrap().remove("backup_identity");
+                fs::write(path, record.to_string()).unwrap();
+            }
+            let result = restore_with_state(&s.source, || false, &state).unwrap();
+            assert_eq!(
+                matches!(result, RestoreOutcome::CleanedPreparation),
+                !active
+            );
+        } else if mode == "swapped" {
+            assert_ne!(fs::read(s.source.join("panel.ktx2")).unwrap(), bytes);
+            let moved = f.0.join("relocated");
+            fs::rename(&work, &moved).unwrap();
+            fs::create_dir(&work).unwrap();
+            fs::write(work.join("sentinel"), b"unrelated").unwrap();
+            let RestoreOutcome::Restored {
+                cleanup_pending: Some(warning),
+                ..
+            } = restore_with_state(&s.source, || false, &state).unwrap()
+            else {
+                panic!("expected a cleanup warning");
+            };
+            assert!(warning.contains(".msfs-downscale-staging"));
+            assert_eq!(fs::read(work.join("sentinel")).unwrap(), b"unrelated");
+            assert!(fs::read_dir(&moved).unwrap().count() > 1);
+            assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), bytes);
+            assert_eq!(
+                fs::read(s.source.join("layout.json")).unwrap(),
+                original_layout
+            );
+            fs::rename(&work, f.0.join("unrelated")).unwrap();
+            fs::rename(&moved, &work).unwrap();
+            assert!(matches!(
+                restore_with_state(&s.source, || false, &state).unwrap(),
+                RestoreOutcome::CleanedPreparation
+            ));
+        } else {
+            let intent = pending_swap(&state).unwrap();
+            let partial = scratch_path(&s.source, &intent);
+            let len = fs::metadata(partial.join("replacement")).unwrap().len();
+            assert!(len > 0 && len < bytes.len() as u64);
+            restore_with_state(&s.source, || false, &state).unwrap();
+            assert!(!partial.exists());
+            assert!(s.output.join("BACKUP-COMPLETE").is_file());
+        }
+        assert_eq!(
+            fs::read_dir(&work).unwrap().count(),
+            if mode.starts_with("legacy") || mode.starts_with("damaged") {
+                2
+            } else {
+                1
+            }
+        );
+        assert_eq!(
+            fs::read(work.join("other-operation/note")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), bytes);
+        assert!(pending_swap(&state).is_none());
+    }
+}
+
+#[test]
+fn restore_reconciles_intent_before_exchange_and_before_cleanup() {
+    for after_exchange in [false, true] {
+        let f = Fixture::new();
+        let s = selection(&f);
+        let state = f.0.join("state");
+        let p = preview(&s, || false).unwrap();
+        let target = s.source.join("other.ktx2");
+        let original = fs::read(&target).unwrap();
+        let interrupt = || {
+            pending_swap(&state).is_some()
+                && (fs::read(&target).unwrap() != original) == after_exchange
+        };
+        assert!(
+            apply_with_state(&s, &p.id, interrupt, |_| {}, &state, platform::available).is_err()
+        );
+        assert!(pending_swap(&state).is_some());
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(fs::read(target).unwrap(), original);
+        assert!(pending_swap(&state).is_none());
+    }
+}

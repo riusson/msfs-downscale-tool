@@ -61,8 +61,8 @@ impl Desktop {
     pub(super) fn page(&mut self, ui: &mut Ui) {
         egui::Frame::NONE.inner_margin(14).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading(RichText::new("Aircraft texture pack").size(28.0).strong());
-            ui.label("Create a separate pack for use in MSFS 2024. Nothing is enabled automatically.");
+            ui.heading(RichText::new("MSFS texture pack").size(28.0).strong());
+            ui.label("Choose how to use downscaled textures in MSFS 2024.");
             ui.collapsing("MSFS Downscale Tool licence", |ui| {
                 ui.label(include_str!("../../LICENSE"));
             });
@@ -71,11 +71,11 @@ impl Desktop {
                 self.notices = Some(super::notices::Notices::new(super::THIRD_PARTY_NOTICES));
             }
             let busy = self.worker.is_some();
-            section(ui, "Aircraft", |ui| {
-                ui.strong("Which aircraft?");
-                ui.label("Choose the installed aircraft folder containing manifest.json and layout.json.");
-                if ui.add_enabled(!busy, egui::Button::new("Choose aircraft folder…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().set_title("Choose aircraft folder").pick_folder() {
+            section(ui, "Add-on", |ui| {
+                ui.strong("Which package?");
+                ui.label("Choose the installed add-on folder containing manifest.json and layout.json.");
+                if ui.add_enabled(!busy, egui::Button::new("Choose package folder…")).clicked()
+                    && let Some(path) = rfd::FileDialog::new().set_title("Choose package folder").pick_folder() {
                     self.source = path;
                     self.aircraft = None;
                     self.output_parent = None;
@@ -103,14 +103,23 @@ impl Desktop {
                 };
                 ui.label(format!("At {name}, textures are limited to {pixels} pixels on their longest side. Smaller textures stay as they are."));
                 ui.label("Lower settings can make cockpit labels harder to read.");
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.strong("Where should the downscaled textures go?");
+                    let pack = ui.radio_value(&mut self.replace, false, "Create a separate texture pack");
+                    let replace = ui.radio_value(&mut self.replace, true, "Replace installed textures");
+                    if pack.changed() || replace.changed() {
+                        self.update_destination();
+                    }
+                });
             });
             section(ui, "Preview", |ui| {
                 ui.strong("What will change?");
                 if !self.output.as_os_str().is_empty() {
-                    ui.label(format!("Pack location: {}", self.output.display()));
+                    let label = if self.replace {"Full backup location"} else {"Pack location"};
+                    ui.label(format!("{label}: {}", self.output.display()));
                 }
                 if ui.add_enabled(!busy && self.aircraft.is_some(), egui::Button::new("Change save location…")).clicked()
-                    && let Some(dir) = rfd::FileDialog::new().set_title("Choose a folder for texture packs outside MSFS").pick_folder() {
+                    && let Some(dir) = rfd::FileDialog::new().set_title("Choose a save location outside MSFS").pick_folder() {
                     self.output_parent = Some(dir);
                     self.update_destination();
                 }
@@ -142,25 +151,46 @@ impl Desktop {
                     });
                 } else if self.verified {
                     ui.strong("Enable this pack");
-                    ui.label("Close MSFS. Keep the aircraft enabled and disable competing texture packs. Enable the overlay folder containing manifest.json, then restart MSFS.");
+                    ui.label("Close MSFS. Keep the original add-on enabled and disable competing texture packs. Enable the overlay folder containing manifest.json, then restart MSFS.");
                     ui.strong("Return to original textures");
                     ui.label("Close MSFS, disable this texture pack and restart. Verification checks the files on disk; it does not check what MSFS loaded.");
                     if primary(ui, true, "Verify this pack again") { self.start(ui.ctx(), Task::Verify); }
                 } else if let Some(review) = self.review.as_ref().filter(|r| r.blocker.is_none()) {
+                    if self.replace {
+                        ui.label("Close MSFS and the add-on updater. This will modify your installed packages after verifying a full backup.");
+                        if primary(ui, true, "Confirm backup and replace installed textures") {
+                            self.start(ui.ctx(), Task::Replace(review.id.clone()));
+                        }
+                    } else {
                     let create = ui.horizontal_wrapped(|ui| {
                         let clicked = primary(ui, true, "Create texture pack");
                         ui.vertical(|ui| {
-                            ui.label("Your original aircraft files stay unchanged.");
+                            ui.label("Your original add-on files stay unchanged.");
                             ui.label("The pack stays inactive until you enable it.");
                         });
                         clicked
                     }).inner;
                     if create { self.start(ui.ctx(), Task::Build(review.id.clone())); }
+                    }
                 } else if primary(ui, self.aircraft.is_some() && !self.output.as_os_str().is_empty(), "Preview changes") {
-                    self.start(ui.ctx(), Task::Preview);
+                    self.start(ui.ctx(), if self.replace {Task::PreviewReplacement} else {Task::Preview});
                 }
                 ui.separator();
-                ui.label("Already have a pack? Choose its original aircraft and texture size, then select the pack to check.");
+                if self.replace {
+                    ui.label("To undo a completed or interrupted replacement, close MSFS and select the original add-on folder.");
+                    if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Restore originals")).clicked() {
+                        self.start(ui.ctx(), Task::Restore);
+                    }
+                    if let Some(id) = self.retirement.clone() {
+                        if primary(ui, !busy, "Confirm archival of the reviewed records") {
+                            self.start(ui.ctx(), Task::Retire(id));
+                        }
+                    } else if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Review previous replacement or preparation")).clicked() {
+                        self.start(ui.ctx(), Task::ReviewRetirement);
+                    }
+                    return;
+                }
+                ui.label("Already have a pack? Choose its original add-on and texture size, then select the pack to check.");
                 if ui.add_enabled(!busy && self.aircraft.is_some(), egui::Button::new("Verify an existing pack…")).clicked()
                     && let Some(path) = rfd::FileDialog::new().set_title("Choose existing pack to verify").pick_folder() {
                     self.output = path;

@@ -14,7 +14,7 @@ The first milestone runs the Rust CLI on the A350 in Aggressive mode at 2K using
 - Treat `vendor/` as private, read-only local input. Tests must run without it; never copy its contents into Git, CI or release artifacts.
 - Never commit aircraft textures, paintkit files, models, copied aircraft configurations, extracted inventories, sidecars, generated overlays or private developer emails.
 - Never alter a real source installation in tests. Use temporary synthetic packages.
-- Source roots are read-only. Output/staging/work roots must be disjoint from source roots, including resolved junction/symlink paths and case-insensitive Windows comparisons.
+- Source roots are read-only except for explicitly confirmed installed-texture replacement and restoration. Verify full backups of all affected packages before any installed write. Backup/output/staging/work roots must be disjoint from source roots, including resolved junction/symlink paths and case-insensitive Windows comparisons.
 - No DRM bypass, decryption, license circumvention, automatic uploads, silent installs or enabling Community links.
 - Do not claim developer approval, guaranteed legal clearance, measured VRAM savings or universal aircraft/update compatibility.
 
@@ -50,4 +50,4 @@ Run checks relevant to your changes and report what could not be tested. Never m
 
 ## Reference code
 
-The [historical Python prototypes, rules and synthetic tests](https://github.com/riusson/msfs-downscale-tool/tree/7e8bf870f7847012c35ba7bbc3357b0136c937e7/reference) are archived for design reference. They are not supported tools. No historical source-version rule constitutes ongoing compatibility approval.
+The [historical Python prototypes, rules and synthetic tests](https://github.com/riusson/msfs-downscale-tool/tree/7e8bf870f7847012c35ba7bbc3357b0136c937e7/reference) are archived for design reference. They are not supported tools; do not carry their installation-specific defaults into production. No historical source-version rule constitutes ongoing compatibility approval.

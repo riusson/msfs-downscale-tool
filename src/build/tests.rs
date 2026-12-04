@@ -1,6 +1,9 @@
 use super::*;
 use crate::planning::plan_aggressive;
+use cap_tempfile::ambient_authority;
+use serde_json::Value;
 use std::cell::Cell;
+use std::fs;
 
 use crate::synthetic_ktx2 as ktx2;
 use crate::synthetic_package::Fixture;
@@ -26,8 +29,46 @@ fn json_file(path: PathBuf) -> Value {
 }
 
 #[test]
+fn legacy_dds_resize_uses_dx10_scratch_and_preserves_fourcc() {
+    let f = Fixture::new();
+    let bytes = crate::synthetic_dds::texture(b"BC5S", 32, 16, 1);
+    let sources = [f.package("scenery", &[("normal.DDS", &bytes)])];
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let dest = f.0.join("out");
+    let report = build(
+        &sources,
+        (8, &plan_id(&plan).unwrap()),
+        &dest,
+        &f.0.join("work"),
+        || {
+            Ok(ConverterInput::Fake(|dir, surface| {
+                let input = dir.read("source.dds")?;
+                assert_eq!(&input[84..88], b"DX10");
+                assert_eq!(input[128], 84);
+                assert_eq!(surface.name, "BC5_SNORM");
+                let mut out = dir.create("source_resized.dds")?;
+                surface.write_header(&mut out)?;
+                assert_eq!(surface.lengths()?, [32]);
+                out.write_all(&[0x5a; 32])
+            }))
+        },
+        |_| false,
+        platform::available,
+    )
+    .unwrap();
+    assert_eq!(report.resized_sha256.len(), 1);
+    let out = fs::read(dest.join("normal.DDS")).unwrap();
+    assert_eq!(&out[84..88], b"BC5S");
+    assert_eq!(&out[128..], &[0x5a; 32]);
+    for full in [false, true] {
+        validation::verify_completed(&sources, &plan, &inventory, &dest, full).unwrap();
+    }
+}
+
+#[test]
 fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication() {
     use crate::formats::dds::Surface;
+    use crate::models::ValidationStatus;
     let f = Fixture::new();
     let sources = [f.package(
         "mixed",
@@ -64,11 +105,21 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
     }
     assert!(run(|d, _| d.write("source_resized.dds", b"bad DDS")).is_err());
     assert!(!dest.exists() && fs::read_dir(&work).unwrap().count() == 0);
-    let report = run(fake).unwrap();
+    let mut report = run(fake).unwrap();
     assert_eq!(report.written_textures, 2);
     assert_eq!(report.resized_sha256.len(), 1);
+    assert_eq!(report.converter.as_deref(), Some("synthetic-test-backend"));
+    let verify_saved = |bundle: &Path, full| {
+        validation::verify_completed(&sources, &plan, &inventory, bundle, full)
+    };
     for full in [false, true] {
-        validation::verify_completed(&sources, &plan, &inventory, &dest, full).unwrap();
+        let verified = verify_saved(&dest, full).unwrap();
+        assert_eq!(verified.resized_sha256, report.resized_sha256);
+        assert_eq!(verified.converter, None);
+        assert_eq!(
+            verified.validation.native_converter,
+            ValidationStatus::NotRun
+        );
     }
     let path = dest.join(TEXTURE);
     let stamp = fs::metadata(&path).unwrap().modified().unwrap();
@@ -82,11 +133,100 @@ fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication(
         .set_modified(stamp)
         .unwrap();
     assert!(
-        validation::verify_completed(&sources, &plan, &inventory, &dest, true)
+        verify_saved(&dest, true)
             .unwrap_err()
             .to_string()
             .contains("resized SHA-256")
     );
+
+    // A legacy report can claim the pinned converter even for our fake output.
+    let legacy = f.0.join("legacy");
+    fs::create_dir(&legacy).unwrap();
+    let package = legacy.join(validation::package_name(&plan).unwrap());
+    fs::rename(dest, &package).unwrap();
+    fs::write(legacy.join("plan.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(legacy.join("README.txt"), "").unwrap();
+    report.converter = Some(crate::converter::PIN.into());
+    report.validation.native_converter = ValidationStatus::Passed;
+    let saved = legacy.join("build-report.json");
+    fs::write(&saved, serde_json::to_vec(&report).unwrap()).unwrap();
+    let err = verify_saved(&legacy, true).unwrap_err().to_string();
+    assert!(
+        err.contains("build-report.json: resized SHA-256 differs"),
+        "{err}"
+    );
+    let digest = crate::converter::digest(File::open(package.join(TEXTURE)).unwrap()).unwrap();
+    report.resized_sha256.insert(TEXTURE.into(), digest);
+    fs::write(saved, serde_json::to_vec(&report).unwrap()).unwrap();
+    let verified = verify_saved(&legacy, true).unwrap();
+    assert_eq!(verified.resized_sha256, report.resized_sha256);
+    assert_eq!(verified.converter, None);
+    assert_eq!(
+        verified.validation.native_converter,
+        ValidationStatus::NotRun
+    );
+}
+
+#[test]
+fn resize_rejects_changed_payload_after_scan_before_conversion() {
+    let f = Fixture::new();
+    let mut bytes = ktx2::texture(142, 32, 16, 1, &[]);
+    let sources = [f.package("synthetic", &[(TEXTURE, &bytes)])];
+    let plan = plan_aggressive(&sources, 8).unwrap();
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let err = build(
+        &sources,
+        (8, &plan_id(&plan).unwrap()),
+        &dest,
+        &work,
+        || {
+            // Backend selection happens after the build's fresh inventory scan.
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(sources[0].join(TEXTURE), &bytes)?;
+            Ok(ConverterInput::Fake(|_, _| {
+                panic!("converted changed input")
+            }))
+        },
+        |_| false,
+        platform::available,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains(TEXTURE), "{err}");
+    assert!(err.to_string().contains("SHA-256"), "{err}");
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+}
+
+#[test]
+#[cfg(windows)]
+fn verified_resize_source_denies_write_and_delete_through_dds_export() {
+    let f = Fixture::new();
+    let sources = [f.package(
+        "synthetic",
+        &[(TEXTURE, &ktx2::texture(142, 32, 16, 1, &[]))],
+    )];
+    let (_, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let path = sources[0].join(TEXTURE);
+    let root = Root::open(&sources[0], false).unwrap();
+    let input = root.source_file(TEXTURE).unwrap();
+    let mut src = read_resize_source(
+        input,
+        &inventory.packages["synthetic"].files[TEXTURE],
+        &|| Ok(()),
+    )
+    .unwrap();
+    src.write_dds_input(0, io::sink()).unwrap();
+    for err in [
+        File::options().write(true).open(&path).unwrap_err(),
+        fs::remove_file(&path).unwrap_err(),
+    ] {
+        assert_eq!(err.raw_os_error(), Some(32)); // ERROR_SHARING_VIOLATION
+    }
+    drop(src);
+    File::options().write(true).open(&path).unwrap();
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -250,6 +390,262 @@ fn bundled_resize_charges_private_storage_and_cleans_up_on_error_and_cancel() {
 }
 
 #[test]
+fn source_minimum_version_skips_unrelated_fields_but_rejects_invalid_declarations() {
+    let f = Fixture::new();
+    let root = f.package("source", &[]);
+    let held = Root::open(&root, false).unwrap();
+    let read = |fields: &str| {
+        fs::write(
+            root.join("manifest.json"),
+            format!("\u{feff}\r\n {{\"package_version\":\"1.0\"{fields}}}"),
+        )
+        .unwrap();
+        let inventory = inventory::scan_packages(std::slice::from_ref(&root), None).unwrap();
+        package_requirements(
+            &held,
+            &inventory.packages["source"].files["manifest.json"],
+            true,
+        )
+        .map(|requirements| requirements.minimum)
+    };
+    // Deeper than a serde_json::Value can deserialize with the default recursion limit.
+    let unrelated = format!(
+        r#","notes":{}{{"minimum_game_version":"99"}}{}"#,
+        "[".repeat(256),
+        "]".repeat(256)
+    );
+    assert_eq!(read(&unrelated).unwrap(), None);
+    assert_eq!(
+        read(&format!(
+            r#"{unrelated},"minimum_game_versi\u006fn":"01.10.2""#
+        ))
+        .unwrap(),
+        Some((vec![1, 10, 2], "01.10.2".into()))
+    );
+    for bad in [
+        "null",
+        "3",
+        "[]",
+        "{}",
+        "\"\"",
+        "\"1..2\"",
+        "\"1.4294967296\"",
+    ] {
+        let err = read(&format!(",\"minimum_game_version\":{bad}")).unwrap_err();
+        assert!(err.to_string().contains("minimum_game_version"));
+    }
+}
+
+#[test]
+fn source_minimum_version_requires_utf8_and_named_fields() {
+    let f = Fixture::new();
+    let root = f.package("source", &[]);
+    let held = Root::open(&root, false).unwrap();
+    for (bytes, reason) in [
+        (
+            &b"\xef\xbb\xbf{\"notes\":\"\xff\",\"minimum_game_version\":\"1.0\"}"[..],
+            "UTF-8",
+        ),
+        (&b"\r\n [\"1.0\"]"[..], "object"),
+        (&br#"{"package_order_hint":null}"#[..], "package_order_hint"),
+    ] {
+        fs::write(root.join("manifest.json"), bytes).unwrap();
+        let record = crate::models::SourceFile {
+            kind: crate::models::FileKind::Manifest,
+            size: bytes.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            sidecar: None,
+        };
+        let err = package_requirements(&held, &record, true).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert!(err.local_detail().contains("manifest.json"));
+    }
+}
+
+#[test]
+fn source_order_hint_controls_emitted_and_verified_patch_hint() {
+    let aircraft = "CUSTOM_SIMOBJECTS_PATCH";
+    let library = "CUSTOM_TEXTURELIB_PATCH";
+    for (hint, content_type, expected) in [
+        (Some("CUSTOM_TEXTURELIB"), Some("SCENERY"), Some(library)),
+        (Some("CUSTOM_TEXTURELIB"), None, Some(library)),
+        (
+            Some("CUSTOM_MATERIAL_LIB"),
+            None,
+            Some("CUSTOM_MATERIAL_LIB_PATCH"),
+        ),
+        (
+            Some("CUSTOM_WORLD_SCENERY"),
+            None,
+            Some("CUSTOM_SCENERY_PATCH"),
+        ),
+        (Some("UI"), None, Some("UI PATCH")),
+        (Some("UNKNOWN"), Some("AIRCRAFT"), None),
+        (Some("UNKNOWN"), None, None),
+        (Some("GENERIC_TEXTURELIB"), None, None),
+        (Some("INSTRUMENT"), None, None),
+        (None, Some(" Aircraft "), Some(aircraft)),
+        (None, None, Some(aircraft)),
+        (None, Some("SCENERY"), None),
+    ] {
+        let f = Fixture::new();
+        let sources = [base(&f)];
+        let mut source = json!({"package_version": "1.0"});
+        if let Some(hint) = hint {
+            source["package_order_hint"] = hint.into();
+        }
+        if let Some(content_type) = content_type {
+            source["content_type"] = content_type.into();
+        }
+        fs::write(sources[0].join("manifest.json"), source.to_string()).unwrap();
+
+        let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+        let dest = f.0.join("out");
+        build_aggressive(&sources, &plan, &dest, &f.0.join("work"), || false).unwrap();
+        let path = dest.join("manifest.json");
+        let mut manifest = json_file(path.clone());
+        assert_eq!(
+            manifest.get("package_order_hint"),
+            expected.map(Value::from).as_ref(),
+            "source: {source}"
+        );
+        let verify = || validation::verify_completed(&sources, &plan, &inventory, &dest, true);
+        verify().unwrap();
+
+        if expected.is_none() {
+            manifest["package_order_hint"] = Value::Null;
+            fs::write(&path, manifest.to_string()).unwrap();
+            let err = verify().unwrap_err();
+            assert!(err.to_string().contains("manifest.json"), "{err}");
+        }
+        manifest["package_order_hint"] = if expected == Some(aircraft) {
+            library
+        } else {
+            aircraft
+        }
+        .into();
+        fs::write(path, manifest.to_string()).unwrap();
+        let err = verify().unwrap_err();
+        assert!(
+            err.to_string().contains("incorrect package_order_hint"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn invalid_manifest_priority_keeps_package_context_local() {
+    let f = Fixture::new();
+    let sources = [base(&f)];
+    for (field, invalid_value) in [
+        ("content_type", Value::Null),
+        ("package_order_hint", json!({"private-metadata": 1})),
+    ] {
+        let manifest = json!({"package_version": "1", field: invalid_value});
+        fs::write(sources[0].join("manifest.json"), manifest.to_string()).unwrap();
+
+        let err = plan_aggressive(&sources, 8).unwrap_err();
+        for public in [err.to_string(), format!("{err:?}")] {
+            assert!(public.contains(field), "{public}");
+            for private in ["synthetic-base", "manifest.json", "private-metadata"] {
+                assert!(!public.contains(private), "{public}");
+            }
+        }
+        assert_eq!(
+            err.local_detail(),
+            format!("synthetic-base/manifest.json: invalid {field}")
+        );
+    }
+}
+
+#[test]
+fn invalid_contributor_priority_stops_build_before_converter_or_staging() {
+    let f = Fixture::new();
+    let sources = [f.package(
+        "source",
+        &[("resize.ktx2", &ktx2::texture(142, 32, 16, 1, &[]))],
+    )];
+    fs::write(
+        sources[0].join("manifest.json"),
+        br#"{"package_version":"1","package_order_hint":null}"#,
+    )
+    .unwrap();
+    // Simulate a caller with a matching ID issued before preview validated priority.
+    let (plan, _) = crate::planning::verification_snapshot(&sources, 8, || false).unwrap();
+    assert!(matches!(
+        plan.packages["source"]["resize.ktx2"].action,
+        TextureAction::Resize { .. }
+    ));
+    let work = f.0.join("work");
+    let output = f.0.join("output");
+    let err = build(
+        &sources,
+        (8, &plan_id(&plan).unwrap()),
+        &output,
+        &work,
+        || panic!("loaded converter"),
+        |phase| {
+            assert!(phase == BuildPhase::CheckingPlan);
+            false
+        },
+        |_| panic!("checked staging space"),
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("source/manifest.json: invalid package_order_hint"),
+        "{err}"
+    );
+    assert!(!work.exists() && !output.exists());
+}
+
+#[test]
+fn dependency_only_family_members_set_requirements_but_not_patch_priority() {
+    let f = Fixture::new();
+    let base_id = "fnx-aircraft-320";
+    let common_id = "fnx-aircraft-a32x-common";
+    let expansion_id = "fnx-aircraft-319-321";
+    let sources = [
+        f.package(base_id, &[("base.cfg", b"base")]),
+        f.package(common_id, &[(TEXTURE, &ktx2::texture(142, 32, 16, 4, &[]))]),
+        f.package(expansion_id, &[("expansion.cfg", b"expansion")]),
+    ];
+    for (root, title, minimum, hint) in [
+        (&sources[0], "A320", "1.20", json!("CUSTOM_SIMOBJECTS")),
+        (
+            &sources[1],
+            "A32X Common",
+            "1.9",
+            json!("CUSTOM_TEXTURELIB"),
+        ),
+        (&sources[2], "A319 A321", "1.1", Value::Null),
+    ] {
+        fs::write(
+            root.join("manifest.json"),
+            json!({"title": title, "creator": "Fenix Simulations", "content_type": "AIRCRAFT",
+                   "package_version": "1.0", "minimum_game_version": minimum, "package_order_hint": hint})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let dest = f.0.join("out");
+    build_aggressive(&sources, &plan, &dest, &f.0.join("work"), || false).unwrap();
+    let manifest = json_file(dest.join("manifest.json"));
+    assert_eq!(
+        manifest["dependencies"],
+        json!([
+            {"name": expansion_id, "package_version": "1.0"},
+            {"name": base_id, "package_version": "1.0"},
+            {"name": common_id, "package_version": "1.0"}
+        ])
+    );
+    assert_eq!(manifest["minimum_game_version"], "1.20");
+    assert_eq!(manifest["package_order_hint"], "CUSTOM_TEXTURELIB_PATCH");
+    validation::verify_completed(&sources, &plan, &inventory, &dest, true).unwrap();
+}
+
+#[test]
 fn completed_bundle_matches_layout_and_only_depends_on_contributors() {
     let f = Fixture::new();
     let base = base(&f);
@@ -266,7 +662,13 @@ fn completed_bundle_matches_layout_and_only_depends_on_contributors() {
     }
     let sources = [
         base.clone(),
-        f.package("unchanged", &[("small.dds", b"DDS ")]),
+        f.package(
+            "unchanged",
+            &[(
+                "small.dds",
+                &crate::synthetic_dds::texture(b"DXT1", 8, 4, 1),
+            )],
+        ),
         extra,
     ];
     let plan = plan_aggressive(&sources, 8).unwrap();
@@ -465,6 +867,217 @@ fn rejects_overlapping_roots_before_writing() {
         assert!(!out.exists());
         assert!(!work.exists());
     }
+}
+
+#[test]
+fn root_creation_never_follows_a_redirect_after_disjointness_validation() {
+    #[cfg(unix)]
+    let link = |alias: &Path, target: &Path| std::os::unix::fs::symlink(target, alias).unwrap();
+    #[cfg(windows)]
+    let link = crate::inventory::windows::junction;
+    let f = Fixture::new();
+    let source = base(&f);
+    let alias = f.0.join("alias");
+    let safe = f.0.join("safe");
+    fs::create_dir(&safe).unwrap();
+    link(&alias, &safe);
+    let output = alias.join("output/pack");
+    let work = alias.join("work");
+    let logs = safe.join("state/logs");
+    let (_, writable) =
+        prepare_roots(std::slice::from_ref(&source), &output, &work, &logs).unwrap();
+    // Retarget an existing ancestor and install a link at a formerly absent component.
+    #[cfg(unix)]
+    fs::remove_file(&alias).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(&alias).unwrap();
+    link(&alias, &source);
+    link(&safe.join("state"), &source);
+    for root in &writable {
+        assert!(materialize(root).is_err());
+    }
+    for name in ["output", "work", "logs"] {
+        assert!(
+            !source.join(name).exists(),
+            "{name} was created inside source"
+        );
+        assert!(
+            !safe.join(name).exists(),
+            "{name} was created under the former target"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(safe.join("state")).unwrap();
+        let moved = source.join("moved");
+        fs::rename(&safe, &moved).unwrap();
+        link(&safe, &moved);
+        assert!(materialize(&writable[2]).is_err());
+        assert!(!moved.join("state").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn all_writable_paths_reject_a_renameable_ancestor_before_creating_anything() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let source = base(&f);
+    let shared = f.0.join("shared");
+    let movable = shared.join("owned");
+    fs::create_dir_all(&movable).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    for unsafe_index in 0..3 {
+        let mut paths = [
+            f.0.join("output/pack"),
+            f.0.join("work"),
+            f.0.join("state/logs"),
+        ];
+        paths[unsafe_index] = movable.join("missing/new");
+        let error = prepare_roots(
+            std::slice::from_ref(&source),
+            &paths[0],
+            &paths[1],
+            &paths[2],
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(paths.iter().all(|p| !p.exists()) && !movable.join("missing").exists());
+    }
+
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    let root = Root::open(&shared.join("missing/nested"), true).unwrap();
+    platform::check_writable_ancestry(&root).unwrap();
+    // A concurrent creator supplied an unsafe component after preflight.
+    fs::create_dir(shared.join("missing")).unwrap();
+    fs::set_permissions(shared.join("missing"), fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(
+        materialize(&root).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(!shared.join("missing/nested").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fresh_scan_uses_the_preflight_source_when_package_selection_changes() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let selected = f.0.join("selected");
+    let original = base(&f);
+    let texture = ktx2::texture(142, 32, 16, 1, &[]);
+    let newer = f.package("updated", &[(TEXTURE, &texture)]);
+    symlink(&newer, &selected).unwrap();
+    let sources = std::slice::from_ref(&selected);
+    let approved = plan_id(&plan_aggressive(sources, 8).unwrap()).unwrap();
+    let select = |package: &Path| {
+        fs::remove_file(&selected).unwrap();
+        symlink(package, &selected).unwrap();
+    };
+    select(&original);
+    let calls = Cell::new(0);
+    let dest = f.0.join("out");
+    let work = f.0.join("work");
+    let error = build(
+        sources,
+        (8, &approved),
+        &dest,
+        &work,
+        || panic!("a different package revision reached conversion"),
+        |phase| {
+            assert!(phase == BuildPhase::CheckingPlan);
+            match calls.get() {
+                0 => select(&newer),
+                1 => select(&original),
+                _ => (),
+            }
+            calls.set(calls.get() + 1);
+            false
+        },
+        platform::available,
+    )
+    .unwrap_err();
+    assert!(calls.get() >= 2);
+    assert!(error.to_string().contains("plan ID differs"), "{error}");
+    assert!(!dest.exists() && !work.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replaced_source_root_aborts_after_stamps_and_before_publication() {
+    for stop in [BuildPhase::CheckingSourceStamp, BuildPhase::BeforePublish] {
+        let f = Fixture::new();
+        let sources = [base(&f)];
+        let plan = plan_aggressive(&sources, 8).unwrap();
+        let dest = f.0.join("out");
+        let work = f.0.join("work");
+        let changed = Cell::new(false);
+        let err = build(
+            &sources,
+            (8, &plan_id(&plan).unwrap()),
+            &dest,
+            &work,
+            || panic!("mip-only build queried converter"),
+            |phase| {
+                assert!(stop == BuildPhase::BeforePublish || phase != BuildPhase::BeforePublish);
+                if phase == stop && !changed.replace(true) {
+                    fs::rename(&sources[0], f.0.join("original")).unwrap();
+                    base(&f); // Same spelling, inventory and plan ID, different directory.
+                }
+                false
+            },
+            platform::available,
+        )
+        .unwrap_err();
+        assert!(changed.get());
+        assert!(err.to_string().contains("directory changed"), "{err}");
+        assert!(!dest.exists() && fs::read_dir(&work).unwrap().count() == 0);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn building_from_readable_files_does_not_require_listing_the_package_directory() {
+    let f = Fixture::new();
+    let source = base(&f);
+    let acl = |path: &Path, args: &[&str]| {
+        assert!(
+            std::process::Command::new("icacls")
+                .arg(path)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    // Directory-only deny; file ACLs and traversal rights remain intact.
+    acl(&source, &["/deny", "*S-1-1-0:(RD)"]);
+    let listing = fs::read_dir(&source);
+    let sources = std::slice::from_ref(&source);
+    let result = plan_aggressive(sources, 8)
+        .map_err(io::Error::other)
+        .and_then(|plan| {
+            build_aggressive(sources, &plan, &f.0.join("out"), &f.0.join("work"), || {
+                false
+            })
+        });
+    let moved = f.0.join("renamed");
+    let renames = Root::open(&source, false).map(|held| {
+        let while_held = fs::rename(&source, &moved);
+        drop(held);
+        (while_held, fs::rename(&source, &moved))
+    });
+    acl(
+        if moved.exists() { &moved } else { &source },
+        &["/remove:d", "*S-1-1-0"],
+    );
+    assert_eq!(listing.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(result.unwrap().written_textures, 1);
+    let (while_held, after_drop) = renames.unwrap();
+    assert!(while_held.is_err(), "held source directory was renamed");
+    after_drop.unwrap();
 }
 
 #[cfg(unix)]

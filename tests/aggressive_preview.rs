@@ -1,3 +1,5 @@
+#[path = "support/dds.rs"]
+mod dds;
 #[path = "support/ktx2.rs"]
 mod ktx2;
 #[path = "support/package.rs"]
@@ -46,7 +48,7 @@ fn uncatalogued_package_applies_2k_cap_to_unknown_and_cockpit_textures() {
     assert_eq!(plan.schema_version, SchemaVersion::V1);
     assert_eq!(plan.mode, Mode::Aggressive);
     assert_eq!(plan.max_dimension, 2048);
-    assert_eq!(plan.rule_revision, "aggressive-v3");
+    assert_eq!(plan.rule_revision, "aggressive-v4");
     let rows = &plan.packages["unlisted-aircraft"];
     assert_eq!(rows.len(), 4);
     assert_eq!(rows["textures/000.ktx2"].action, retain(1, 2048, 2048));
@@ -118,6 +120,152 @@ fn last_retained_level_must_agree_with_preserved_metadata() {
 }
 
 #[test]
+fn legacy_dxt_color_transfer_is_only_required_for_resize() {
+    let installation = Installation::new();
+    for code in [b"DXT1", b"DXT5"] {
+        let package = installation.package(
+            "legacy",
+            &[
+                ("small.dds", &dds::texture(code, 8, 4, 1)),
+                ("tail.dds", &dds::texture(code, 16, 8, 2)),
+                ("albedo.dds", &dds::texture(code, 16, 8, 1)),
+            ],
+        );
+        let plan = plan_aggressive(&[package], 8).unwrap();
+        let rows = &plan.packages["legacy"];
+        assert_eq!(rows["small.dds"].action, keep(8, 4));
+        assert_eq!(rows["tail.dds"].action, retain(1, 8, 4));
+        assert_eq!(rows["albedo.dds"].action, TextureAction::Blocked);
+        assert!(rows["albedo.dds"].reason.contains("linear or sRGB"));
+    }
+}
+
+#[test]
+fn dx10_nvtt_normals_can_use_stored_mips_but_cannot_be_resized() {
+    let installation = Installation::new();
+    let normal = |width, height, count| {
+        let mut bytes = dds::dx10(98, 1, width, height, count);
+        dds::tag_nvtt(&mut bytes, 0x8000_0000);
+        bytes
+    };
+    let mut color = dds::dx10(98, 1, 16, 8, 1);
+    color[20..24].copy_from_slice(&((16u32 + 3) * 4).to_le_bytes()); // Pillow BC writer
+    let package = installation.package(
+        "bc7",
+        &[
+            ("small.dds", &normal(8, 4, 1)),
+            ("tail.dds", &normal(16, 8, 3)),
+            ("normal.dds", &normal(16, 8, 1)),
+            ("color.dds", &color),
+        ],
+    );
+    let plan = plan_aggressive(&[package], 8).unwrap();
+    let rows = &plan.packages["bc7"];
+    assert_eq!(rows["small.dds"].action, keep(8, 4));
+    assert_eq!(rows["tail.dds"].action, retain(1, 8, 4));
+    assert_eq!(rows["normal.dds"].action, TextureAction::Blocked);
+    assert!(rows["normal.dds"].reason.contains("NVTT normal map"));
+    assert!(matches!(
+        rows["color.dds"].action,
+        TextureAction::Resize { .. }
+    ));
+    assert_payload(&rows["color.dds"], 128, 32, 32);
+}
+
+#[test]
+fn custom_dds_encodings_keep_and_build_verified_mip_tails_but_block_resize() {
+    use msfs_downscale::{
+        build::build_aggressive, planning::preview_aggressive, validation::verify_completed,
+    };
+    let f = Installation::new();
+    let encoded = |marker: &[u8; 4]| {
+        let mut bytes = dds::dx10(77, 0, 32, 32, 3);
+        bytes[44..48].copy_from_slice(marker);
+        bytes
+    };
+    let mut gimp = encoded(b"YCG1");
+    gimp[32..40].copy_from_slice(b"GIMP-DDS");
+    gimp[40..44].copy_from_slice(&1u32.to_le_bytes());
+    let mut normal = dds::dx10(98, 1, 32, 32, 3);
+    normal[68..72].copy_from_slice(b"NVT3");
+    normal[80..84].copy_from_slice(&0x8000_0004u32.to_le_bytes());
+    let mut premult = dds::dx10(77, 2, 32, 32, 3);
+    premult[80..84].copy_from_slice(&0x8004u32.to_le_bytes());
+    let sources = [
+        ("aexp.dds", encoded(b"AEXP"), "AEXP"),
+        ("ycg1.dds", gimp, "YCG1"),
+        ("ycg2.dds", encoded(b"YCG2"), "YCG2"),
+        ("normal.dds", normal, "NVTT normal map"),
+        ("premult.dds", premult, "premultiplied"),
+    ];
+    let plain = dds::dx10(77, 0, 32, 32, 3);
+    let mut files: Vec<_> = sources
+        .iter()
+        .map(|(name, bytes, _)| (*name, bytes.as_slice()))
+        .collect();
+    files.push(("plain.dds", &plain));
+    let roots = [f.package("encoded", &files)];
+    let kept = plan_aggressive(&roots, 32).unwrap();
+    let (plan, inventory) = preview_aggressive(&roots, 16, || false).unwrap();
+    let resize = plan_aggressive(&roots, 4).unwrap();
+    assert!(matches!(
+        resize.packages["encoded"]["plain.dds"].action,
+        TextureAction::Resize { .. }
+    ));
+    let dest = f.0.join("overlay");
+    build_aggressive(&roots, &plan, &dest, &f.0.join("work"), || false).unwrap();
+    verify_completed(&roots, &plan, &inventory, &dest, true).unwrap();
+    for (name, bytes, reason) in sources {
+        assert_eq!(kept.packages["encoded"][name].action, keep(32, 32));
+        assert_eq!(plan.packages["encoded"][name].action, retain(1, 16, 16));
+        let row = &resize.packages["encoded"][name];
+        assert_eq!(row.action, TextureAction::Blocked);
+        assert!(row.reason.contains(reason), "{name}: {}", row.reason);
+        let out = fs::read(dest.join(name)).unwrap();
+        assert_eq!(&out[32..108], &bytes[32..108], "{name}");
+        assert_eq!(&out[128..148], &bytes[128..148], "{name}");
+        assert_eq!(&out[148..], &bytes[148 + 1024..], "{name}");
+    }
+}
+
+#[test]
+fn dds_block_alignment_applies_only_to_the_top_level_of_changed_outputs() {
+    let installation = Installation::new();
+    let package = installation.package(
+        "alignment",
+        &[
+            ("tail.dds", &dds::texture(b"DXT1", 4096, 1028, 3)),
+            ("resize.dds", &dds::texture(b"BC4U", 1028, 4096, 1)),
+            ("aligned-tail.dds", &dds::texture(b"DXT1", 4096, 8, 3)),
+            ("aligned-resize.dds", &dds::texture(b"BC4U", 4096, 8, 1)),
+            ("keep.dds", &dds::texture(b"DXT1", 15, 11, 2)),
+        ],
+    );
+    let plan = plan_aggressive(&[package], 2048).unwrap();
+    let rows = &plan.packages["alignment"];
+    for (path, target) in [("tail.dds", "2048x514"), ("resize.dds", "514x2048")] {
+        let row = &rows[path];
+        assert_eq!(row.action, TextureAction::Blocked, "{path}");
+        assert!(row.reason.contains(target), "{}", row.reason);
+        assert!(row.reason.contains("multiples of 4"), "{}", row.reason);
+        assert!(row.payload_estimate.is_none());
+    }
+    assert_eq!(rows["aligned-tail.dds"].action, retain(1, 2048, 4));
+    assert_eq!(
+        rows["aligned-resize.dds"].action,
+        TextureAction::Resize {
+            source_level: 0,
+            target: Dimensions {
+                width: 2048,
+                height: 4,
+            },
+            mip_count: 1,
+        }
+    );
+    assert_eq!(rows["keep.dds"].action, keep(15, 11));
+}
+
+#[test]
 fn missing_mips_resize_corruption_blocks_and_unsupported_inputs_are_excluded() {
     let installation = Installation::new();
     let mut array = ktx2::texture(133, 32, 8, 3, &[]);
@@ -141,6 +289,7 @@ fn missing_mips_resize_corruption_blocks_and_unsupported_inputs_are_excluded() {
     let rows = &plan.packages["mixed"];
     for path in [
         "truncated.ktx2",
+        "legacy.DDS",
         "array-without-index.ktx2",
         "array-with-short-payload.ktx2",
     ] {
@@ -174,11 +323,8 @@ fn missing_mips_resize_corruption_blocks_and_unsupported_inputs_are_excluded() {
             .reason
             .contains("mip 0")
     );
-    for path in ["array.ktx2", "legacy.DDS"] {
-        assert_eq!(rows[path].action, TextureAction::Unsupported, "{path}");
-        assert!(rows[path].payload_estimate.is_none(), "{path}");
-        assert!(!rows[path].reason.is_empty(), "{path}");
-    }
+    assert_eq!(rows["array.ktx2"].action, TextureAction::Unsupported);
+    assert!(rows["array.ktx2"].payload_estimate.is_none());
     assert_eq!(rows["fits.ktx2"].action, retain(2, 7, 3));
     assert_payload(&rows["fits.ktx2"], 256 + 64 + 16, 16, 16);
 }

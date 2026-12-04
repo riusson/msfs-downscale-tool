@@ -1,23 +1,46 @@
-use crate::formats::{dds::Surface, ktx2::Ktx2};
-use cap_tempfile::{TempDir, cap_std::fs::Dir};
-use std::{
-    fs::File,
-    io,
-    path::{Path, PathBuf},
+use crate::formats::{
+    dds::{Dds, Surface},
+    ktx2::Ktx2,
 };
+use crate::models::Dimensions;
+use cap_tempfile::{TempDir, cap_std::fs::Dir};
+use std::{fs::File, io, path::Path};
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::private_temp_dir;
 
 pub(crate) const PIN: &str = "dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06";
 
 pub(crate) enum ConverterInput {
     #[cfg(windows)]
-    Installed(windows::Executable),
+    Installed(File),
     #[cfg(all(windows, feature = "bundled-texconv"))]
     Bundled,
     #[cfg(test)]
     Fake(fn(&Dir, Surface) -> io::Result<()>),
+}
+
+pub(crate) enum ResizeSource {
+    Ktx2(Ktx2<File>),
+    Dds(Dds<File>),
+}
+
+impl ResizeSource {
+    pub fn surface(&self, size: Dimensions, count: u32) -> io::Result<Surface> {
+        match self {
+            Self::Ktx2(src) => src.surface(size, count),
+            Self::Dds(src) => src.resize_surface(size, count),
+        }
+    }
+
+    pub fn write_dds_input(&mut self, level: u32, out: impl io::Write) -> io::Result<()> {
+        match self {
+            Self::Ktx2(src) => src.write_dds_input(level, out),
+            Self::Dds(src) => src.write_dds_input(level, out),
+        }
+    }
 }
 
 pub(crate) enum Converter {
@@ -44,7 +67,7 @@ impl ConverterInput {
         #[cfg(windows)]
         {
             match path {
-                Some(path) => windows::Executable::open(path)
+                Some(path) => windows::open_override(path)
                     .map(Self::Installed)
                     .map_err(|e| {
                         io::Error::new(e.kind(), format!("open texconv {}: {e}", path.display()))
@@ -64,7 +87,7 @@ impl ConverterInput {
 
     pub fn prepare(
         self,
-        _sources: &[PathBuf],
+        _sources: &[crate::inventory::Root],
         _work: &Dir,
         _space: impl FnOnce(&Dir, u64) -> io::Result<()>,
     ) -> io::Result<Converter> {
@@ -75,17 +98,14 @@ impl ConverterInput {
                 Ok(Converter::Fake(fake))
             }
             #[cfg(windows)]
-            Self::Installed(executable) => Converter::prepare_native(_sources, |workspace| {
-                _space(&workspace.dir, 0)?;
-                Ok(executable)
+            Self::Installed(file) => Converter::prepare_native(_sources, |workspace| {
+                _space(&workspace.dir, file.metadata()?.len())?;
+                workspace.install(file)
             }),
             #[cfg(all(windows, feature = "bundled-texconv"))]
             Self::Bundled => Converter::prepare_native(_sources, |workspace| {
-                use std::io::Write;
                 _space(&workspace.dir, windows::IMAGE.len() as u64)?;
-                let path = workspace.path().join("texconv.exe");
-                File::create_new(&path)?.write_all(windows::IMAGE)?;
-                windows::Executable::open(&path)
+                workspace.install(windows::IMAGE)
             }),
         }
     }
@@ -94,7 +114,7 @@ impl ConverterInput {
 impl Converter {
     #[cfg(windows)]
     fn prepare_native(
-        sources: &[PathBuf],
+        sources: &[crate::inventory::Root],
         open: impl FnOnce(&windows::Workspace) -> io::Result<windows::Executable>,
     ) -> io::Result<Self> {
         let workspace = windows::Workspace::new(sources)?;
@@ -133,7 +153,7 @@ impl Converter {
 
     pub fn resize(
         &self,
-        mut source: Ktx2<File>,
+        mut source: ResizeSource,
         level: u32,
         surface: Surface,
         _stage: &Dir,
@@ -176,11 +196,11 @@ impl Converter {
             }
         }
         let mut writer = HashedOutput(out, Sha256::new());
-        source.write_resized(
-            surface,
-            &mut scratch.open("source_resized.dds")?,
-            &mut writer,
-        )?;
+        let mut converted = scratch.open("source_resized.dds")?;
+        match source {
+            ResizeSource::Ktx2(src) => src.write_resized(surface, &mut converted, &mut writer)?,
+            ResizeSource::Dds(src) => src.write_resized(surface, &mut converted, &mut writer)?,
+        }
         Ok(format!("{:x}", writer.1.finalize()))
     }
 
