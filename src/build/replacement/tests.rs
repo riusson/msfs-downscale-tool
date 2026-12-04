@@ -925,16 +925,17 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         let original_len = fs::metadata(s.source.join("panel.ktx2")).unwrap().len();
         let interrupt = || {
             let staging = s.output.with_file_name(".msfs-downscale-staging");
-            if matches!(mode.as_str(), "before-rename" | "after-rename")
-                && state.read_dir().is_ok_and(|mut entries| {
-                    entries.any(|e| {
-                        e.unwrap()
-                            .path()
-                            .extension()
-                            .is_some_and(|ext| ext == "publishing")
-                    })
+            if matches!(
+                mode.as_str(),
+                "before-rename" | "after-rename" | "legacy-before"
+            ) && state.read_dir().is_ok_and(|mut entries| {
+                entries.any(|e| {
+                    e.unwrap()
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "publishing")
                 })
-                && s.output.exists() == (mode == "after-rename")
+            }) && s.output.exists() == (mode == "after-rename")
             {
                 stop();
             }
@@ -973,7 +974,9 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
                 &p.id,
                 interrupt,
                 |phase| {
-                    if (mode == "before-active" && phase.starts_with("Preflight passed"))
+                    if (matches!(mode.as_str(), "published" | "legacy")
+                        && phase.starts_with("Checking the published backup"))
+                        || (mode == "before-active" && phase.starts_with("Preflight passed"))
                         || (mode == "active" && phase.starts_with("Applying verified"))
                     {
                         stop();
@@ -990,6 +993,9 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
         "stage",
         "before-rename",
         "after-rename",
+        "published",
+        "legacy",
+        "legacy-before",
         "before-active",
         "active",
         "swapped",
@@ -1177,6 +1183,121 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
             )
             .unwrap();
             restore_with_state(&s.source, || false, &state).unwrap();
+        } else if matches!(mode, "published" | "legacy" | "legacy-before") {
+            let phase = if mode == "legacy-before" {
+                "publishing"
+            } else {
+                "published"
+            };
+            let record = fs::read_dir(&state)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().is_some_and(|s| s == phase))
+                .unwrap();
+            let mut prep: serde_json::Value =
+                serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+            let workspace = work.join(prep["child"].as_str().unwrap());
+            let backup = if mode == "legacy-before" {
+                workspace.join("package")
+            } else {
+                s.output.clone()
+            };
+            let backed_up = backup.join("originals/aircraft/panel.ktx2");
+            let recover = || restore_with_state(&s.source, || false, &state);
+            assert!(!record.with_extension("json").exists());
+            if mode == "published" {
+                fs::remove_file(&backed_up).unwrap();
+                assert!(
+                    recover()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("backup contents changed")
+                );
+                assert!(record.is_file() && workspace.join("textures").is_dir());
+                fs::write(&backed_up, &bytes).unwrap();
+                // A completed publication must never move `package` again.
+                fs::rename(&s.output, workspace.join("package")).unwrap();
+                assert!(recover().is_err());
+                assert!(record.is_file() && !s.output.exists());
+                fs::rename(workspace.join("package"), &s.output).unwrap();
+                assert!(matches!(
+                    recover().unwrap(),
+                    RestoreOutcome::CleanedPreparation
+                ));
+                assert!(!record.exists());
+            } else {
+                prep["destination"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("tree_sha256");
+                let raw = prep.to_string();
+                fs::write(&record, &raw).unwrap();
+                assert!(
+                    recover()
+                        .unwrap_err()
+                        .to_string()
+                        .contains("no backup digest")
+                );
+                let archive = |confirm: Option<&str>| {
+                    retire::retirement(&s.source, &state, confirm, &|| Ok(()))
+                };
+                let review = archive(None).unwrap();
+                assert!(
+                    review.summary.contains("Archive only")
+                        && review
+                            .summary
+                            .contains(workspace.file_name().unwrap().to_str().unwrap())
+                );
+                let confirm = || archive(Some(&review.id));
+                fs::write(&record, format!("{raw}\n")).unwrap();
+                assert!(confirm().is_err());
+                fs::write(&record, &raw).unwrap();
+                let swap = record.with_extension("json.swap");
+                fs::write(&swap, b"pending").unwrap();
+                assert!(confirm().is_err());
+                fs::remove_file(swap).unwrap();
+                let active = record.with_extension("json");
+                let active_record = json!({"backup":s.output,"packages":{"aircraft":{
+                    "root":fs::canonicalize(&s.source).unwrap(),"identity":identity(&Root::open(&s.source,false).unwrap().dir).unwrap(),
+                    "originals":{},"writes":{}
+                }}});
+                fs::write(&active, active_record.to_string()).unwrap();
+                assert!(confirm().is_err());
+                fs::remove_file(active).unwrap();
+                let archived = state.join(format!("{}.archived-preparation", review.id));
+                fs::write(&archived, b"previous archive").unwrap();
+                assert!(confirm().is_err());
+                assert_eq!(fs::read(&archived).unwrap(), b"previous archive");
+                fs::remove_file(&archived).unwrap();
+                confirm().unwrap();
+                assert_eq!(fs::read_to_string(&archived).unwrap(), raw);
+                assert!(!record.exists());
+                assert_eq!(fs::read(&backed_up).unwrap(), bytes);
+                let staged_file = workspace.join("textures/aircraft/panel.ktx2");
+                let staged = fs::read(&staged_file).unwrap();
+                let fresh = Selection {
+                    source: s.source.clone(),
+                    output: f.0.join("fresh"),
+                    cap: s.cap,
+                };
+                let p = preview(&fresh, || false).unwrap();
+                assert!(
+                    apply_with_state(
+                        &fresh,
+                        "stale preview",
+                        || false,
+                        |_| {},
+                        &state,
+                        platform::available
+                    )
+                    .is_err()
+                );
+                apply_with_state(&fresh, &p.id, || false, |_| {}, &state, platform::available)
+                    .unwrap();
+                restore_with_state(&s.source, || false, &state).unwrap();
+                assert_eq!(fs::read(staged_file).unwrap(), staged);
+            }
+            assert_eq!(fs::read(&backed_up).unwrap(), bytes);
         } else if mode == "before-active" || mode == "active" {
             let active = fs::read_dir(&state)
                 .unwrap()
@@ -1244,7 +1365,10 @@ fn killed_during_payload_copy_recovers_in_both_directions() {
             assert!(!partial.exists());
             assert!(s.output.join("BACKUP-COMPLETE").is_file());
         }
-        assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_dir(&work).unwrap().count(),
+            if mode.starts_with("legacy") { 2 } else { 1 }
+        );
         assert_eq!(
             fs::read(work.join("other-operation/note")).unwrap(),
             b"keep"

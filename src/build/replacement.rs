@@ -1047,7 +1047,7 @@ fn restore_with_state(
         protect_backups(state, &retention_paths(roots))?;
         let backups = Root::open(&record.backup, false).map_err(local)?;
         install(roots, &record, &backups.dir, None, &check, state, &name)?;
-        staging::preserve_legacy_backup(state, &name)?;
+        staging::mark_cleanup_only(state, &name)?;
         state.remove_file(&name)?;
         sync_dir(state)?;
         let cleanup_pending = staging::recover(state, state_path, roots, &check)

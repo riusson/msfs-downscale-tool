@@ -294,16 +294,7 @@ impl Journal<'_> {
                 files::single_link(&regular(&scratch, saved)?)?;
                 #[cfg(windows)]
                 {
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        MOVEFILE_WRITE_THROUGH, MoveFileExW,
-                    };
-                    let from = platform::wide_path(&scratch, saved.as_ref())?;
-                    let to = platform::wide_path(&parent, name.as_ref())?;
-                    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) }
-                        == 0
-                    {
-                        return Err(io::Error::last_os_error());
-                    }
+                    platform::rename_new(&scratch, saved.as_ref(), &parent, name.as_ref())?;
                     verified.retain(|n| n != saved);
                 }
                 #[cfg(not(windows))]
