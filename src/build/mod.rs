@@ -382,6 +382,7 @@ fn prepare_writable_roots(
     let writable = [open(destination)?, open(work)?, open(logs)?];
     inventory::check_disjoint(sources, &writable).map_err(|e| invalid_input(e.local_detail()))?;
     if let Some(all) = protected {
+        crate::workflow::collection::reject_backup_writes(&writable)?;
         inventory::check_writes(all, &writable).map_err(local)?;
     }
     let [output, work, _] = &writable;

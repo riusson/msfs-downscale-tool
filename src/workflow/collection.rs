@@ -2,6 +2,7 @@
 use super::*;
 use crate::build::local;
 use crate::inventory::{self, Root};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
@@ -41,24 +42,32 @@ fn has_marker(path: &Path, name: &str) -> io::Result<bool> {
     }
 }
 
-fn package_group(path: &Path, actual: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
-    let linked = discover_packages(path);
-    // A Community link can supply the family name and siblings even when its
-    // library target has another name. An arbitrary alias uses the actual name.
-    let use_link = linked.as_ref().is_ok_and(|r| r.len() > 1)
-        || path.file_name() == actual.file_name() && linked.is_ok();
-    let (source, roots) = if use_link {
-        (path, linked.map_err(local)?)
-    } else {
-        (actual, discover_packages(actual).map_err(local)?)
-    };
-    Ok((
-        source.to_owned(),
-        roots
-            .iter()
-            .map(fs::canonicalize)
-            .collect::<io::Result<_>>()?,
-    ))
+// A Community link can point directly inside a backup, bypassing its top directory.
+fn tool_directory(resolved: &Path) -> io::Result<Option<&Path>> {
+    for parent in resolved.ancestors() {
+        if parent.file_name().is_some_and(|s| {
+            s.eq_ignore_ascii_case(".msfs-downscale-staging")
+                || s.eq_ignore_ascii_case(".msfs-downscale-retained")
+        }) || has_marker(parent, "BACKUP-COMPLETE")?
+        {
+            return Ok(Some(parent));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn reject_backup_writes(writable: &[Root]) -> io::Result<()> {
+    for root in writable {
+        for parent in root.existing.ancestors() {
+            if has_marker(parent, "BACKUP-COMPLETE")? {
+                return Err(io::Error::other(format!(
+                    "destination inside retained backup {}",
+                    parent.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Collection> {
@@ -85,6 +94,7 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
         check()?;
         let mut inspect = || -> io::Result<_> {
             let actual = fs::canonicalize(&path)?;
+            found.check_discovered_path(&actual)?;
             let identity = directory_id(&actual)?;
             let manifest = has_marker(&path, "manifest.json")?;
             let layout = has_marker(&path, "layout.json")?;
@@ -93,12 +103,23 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
                 found.identities.insert(path.clone(), identity);
             }
             if manifest && layout {
-                let (source, resolved) = package_group(&path, &actual)?;
+                let resolved = discover_packages(&path)
+                    .map_err(local)?
+                    .iter()
+                    .map(fs::canonicalize)
+                    .collect::<io::Result<Vec<_>>>()?;
                 for root in &resolved {
+                    if root != &actual {
+                        found.check_discovered_path(root)?;
+                    }
                     found.identities.insert(root.clone(), directory_id(root)?);
                 }
                 found.sources.extend(resolved.iter().cloned());
-                candidates.push((source, resolved, path.clone()));
+                candidates.push((
+                    path.clone(),
+                    resolved,
+                    path.file_name() == actual.file_name(),
+                ));
                 return Ok(());
             }
             if !visited.insert(identity) {
@@ -151,11 +172,14 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
         }
     }
     // Claim families before individual members, regardless of enumeration order.
-    candidates.sort_by(|(a, ar, ap), (b, br, bp)| {
-        br.len().cmp(&ar.len()).then_with(|| (a, ap).cmp(&(b, bp)))
+    candidates.sort_by(|(a, ar, named_a), (b, br, named_b)| {
+        br.len()
+            .cmp(&ar.len())
+            .then_with(|| named_b.cmp(named_a))
+            .then_with(|| a.cmp(b))
     });
     let mut claimed: BTreeSet<PathBuf> = BTreeSet::new();
-    for (source, roots, path) in candidates {
+    for (source, roots, _) in candidates {
         if roots.iter().any(|r| {
             claimed
                 .iter()
@@ -163,7 +187,7 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
         }) {
             found.skipped.push(format!(
                 "{}: duplicate, nested, or already included by related package discovery",
-                path.display()
+                source.display()
             ));
         } else {
             claimed.extend(roots.iter().cloned());
@@ -175,17 +199,35 @@ pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Coll
 }
 
 impl Collection {
+    fn check_discovered_path(&mut self, resolved: &Path) -> io::Result<()> {
+        if let Some(reserved) = tool_directory(resolved)? {
+            if has_marker(reserved, "BACKUP-COMPLETE")? {
+                self.sources.insert(reserved.to_owned());
+            }
+            return Err(io::Error::other(format!(
+                "inside backup or private workspace {}",
+                reserved.display()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn selections(&self, library: &Selection) -> Vec<Selection> {
         self.groups
             .keys()
-            .enumerate()
-            .map(|(index, source)| {
+            .map(|source| {
                 let name = source.file_name().unwrap_or_default().to_string_lossy();
+                // Equal names in different categories need distinct, stable destinations.
+                let relative = source.strip_prefix(&library.source).unwrap_or(source);
+                let key = format!(
+                    "{:x}",
+                    Sha256::digest(relative.as_os_str().as_encoded_bytes())
+                );
                 Selection {
                     source: source.clone(),
                     output: library
                         .output
-                        .join(format!("{}-{name}-{}", index + 1, library.cap)),
+                        .join(format!("{name}-{}-{}", library.cap, &key[..16])),
                     cap: library.cap,
                 }
             })
@@ -208,6 +250,14 @@ impl Collection {
             logs,
         ];
         validate_roots(std::slice::from_ref(&library.source), &writes).map_err(local)?;
+        for root in inventory::writable_roots(&writes).map_err(local)? {
+            if let Some(reserved) = tool_directory(&root.existing)? {
+                return Err(io::Error::other(format!(
+                    "destination inside backup or private workspace {}",
+                    reserved.display()
+                )));
+            }
+        }
         let protected = if self.sources.is_empty() {
             vec![]
         } else {
@@ -235,6 +285,12 @@ impl Collection {
             ));
         }
         for root in current {
+            if let Some(reserved) = tool_directory(&root)? {
+                return Err(io::Error::other(format!(
+                    "package inside backup or private workspace {}",
+                    reserved.display()
+                )));
+            }
             if self.identities.get(&root) != Some(&directory_id(&root)?) {
                 return Err(io::Error::other(
                     "package folder was replaced; preview again",

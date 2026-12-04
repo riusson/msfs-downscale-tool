@@ -216,6 +216,100 @@ fn desktop_collection_build_backup_barrier_and_restore() {
         assert_eq!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
     }
     assert_eq!(changed, 1);
+
+    // The usual single-package backup lives beside the package. Its originals
+    // must not become collection members after restore removes the active record.
+    let single = Selection {
+        source: first.clone(),
+        output: first.with_file_name("alpha-original-backup"),
+        cap: 2048,
+    };
+    use msfs_downscale::build::replacement;
+    let p = replacement::preview(&single, || false).unwrap();
+    replacement::apply(&single, &p.id, || false, |_| {}).unwrap();
+    replacement::restore(&first, || false).unwrap();
+    let retained = single.output.join("originals/alpha");
+    directory_link(&retained, &library.join("backup-alias"), true);
+    let s = sel(&library, "after-restore");
+    let report = review(&s, true).run(&s, &|| false, &|_| {});
+    assert_eq!(report.matches("Completed — backup:").count(), 2, "{report}");
+    assert!(report.contains("inside backup"), "{report}");
+    assert_eq!(fs::read(retained.join("same.ktx2")).unwrap(), bytes);
+    for package in [&first, &second] {
+        replacement::restore(package, || false).unwrap();
+    }
+
+    let renamed = f.0.join("Linked");
+    fs::create_dir(&renamed).unwrap();
+    let link = renamed.join("installed-name");
+    directory_link(&first, &link, true);
+    let s = sel(&renamed, "renamed-packs");
+    let review = batch::preview(&s, false, &|| false, &|_| {}).unwrap();
+    assert!(
+        review
+            .rows
+            .iter()
+            .any(|r| r.contains("installed-name/same.ktx2"))
+    );
+    assert!(
+        review
+            .batch
+            .unwrap()
+            .run(&s, &|| false, &|_| {})
+            .contains("Completed")
+    );
+    let found = msfs_downscale::workflow::collection::discover(&renamed, || false).unwrap();
+    let group = found.selections(&s).pop().unwrap();
+    assert_eq!(group.source, link);
+    group.verify(|| false).unwrap();
+    let s = sel(&renamed, "renamed-backups");
+    let review = batch::preview(&s, true, &|| false, &|_| {}).unwrap();
+    assert!(
+        review
+            .batch
+            .unwrap()
+            .run(&s, &|| false, &|_| {})
+            .contains("Completed")
+    );
+    replacement::restore(&link, || false).unwrap();
+    assert_eq!(fs::read(first.join("same.ktx2")).unwrap(), bytes);
+
+    let s = sel(&renamed, "retarget-backups");
+    let review = batch::preview(&s, true, &|| false, &|_| {}).unwrap();
+    let retargeted = Cell::new(false);
+    let report = review.batch.unwrap().run(&s, &|| false, &|phase| {
+        if phase.contains("Preflight passed") && !retargeted.replace(true) {
+            #[cfg(windows)]
+            fs::remove_dir(&link).unwrap();
+            #[cfg(unix)]
+            fs::remove_file(&link).unwrap();
+            directory_link(&second, &link, true);
+        }
+    });
+    assert!(retargeted.get() && report.contains("Failed"), "{report}");
+    for package in [&first, &second] {
+        assert_eq!(fs::read(package.join("same.ktx2")).unwrap(), bytes);
+    }
+
+    // A missing Community sibling cannot be substituted from the backing library.
+    let fenix = f.package("fenix-library/fnx-aircraft-320", &[]);
+    f.package("fenix-library/fnx-aircraft-a32x-common", &[]);
+    directory_link(&fenix, &renamed.join("fnx-aircraft-320"), true);
+    f.package("Linked/a-first", &[]);
+    let updated = msfs_downscale::workflow::collection::discover(&renamed, || false).unwrap();
+    assert!(
+        updated
+            .skipped
+            .iter()
+            .any(|s| s.contains("required Fenix package is missing"))
+    );
+    let updated = updated.selections(&sel(&renamed, "renamed-packs"));
+    assert_eq!(updated.len(), 2);
+    assert!(
+        updated
+            .iter()
+            .any(|s| s.source == link && s.output == group.output)
+    );
 }
 
 #[cfg(all(windows, feature = "bundled-texconv"))]
