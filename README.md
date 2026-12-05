@@ -14,6 +14,8 @@ Downscale standalone DDS and KTX2 textures in your local MSFS 2024 add-on packag
 
 **Replace installed textures** is optional. It changes installed files after confirmation and a verified backup. See [replacement and restore](docs/development.md#desktop-interface) before using it.
 
+Check the rules of any service you use with modified files; using this tool does not guarantee that your account will remain in good standing.
+
 ## What the Windows executable does
 
 The download includes the Visual C++ runtime. You need an OpenGL 2.0+ graphics driver, but no separate runtime installer.
