@@ -81,8 +81,8 @@ fn last_retained_level_must_agree_with_preserved_metadata() {
             ("t.ktx2", &two),
             ("T.KTX2.JSON", flagged),
             ("opaque.ktx2", &ktx2::texture(133, 1024, 4, 2, embedded)),
-            ("bad.ktx2", &two),
-            ("bad.ktx2.json", br#"{"Flags":false}"#),
+            ("textures/bad.ktx2", &two),
+            ("textures/BAD.KTX2.JSON", br#"{"Flags":false}"#),
         ],
     )];
     let plan = plan_aggressive(&blocked, 512).unwrap();
@@ -97,7 +97,10 @@ fn last_retained_level_must_agree_with_preserved_metadata() {
     let work = f.0.join("work");
     for (path, reason) in [
         ("opaque.ktx2", "ASOBO_flags"),
-        ("bad.ktx2", "invalid sidecar"),
+        (
+            "textures/bad.ktx2",
+            "textures/BAD.KTX2.JSON: cannot check single-level mip policy: invalid sidecar flags",
+        ),
     ] {
         let row = &plan.packages["blocked"][path];
         assert_eq!(row.action, TextureAction::Blocked);

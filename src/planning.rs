@@ -17,20 +17,23 @@ use std::{
 
 pub const RULE_REVISION: &str = "aggressive-v5";
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 enum MipRequirement {
     #[default]
     Optional,
     Required,
-    Invalid(&'static str),
+    Invalid(String),
 }
 
-fn sidecar_requirement(mut file: &File) -> io::Result<MipRequirement> {
+fn sidecar_requirement(mut file: &File, path: &str) -> io::Result<MipRequirement> {
     const LIMIT: u64 = 1024 * 1024;
+    let invalid = |reason: &str| {
+        MipRequirement::Invalid(format!(
+            "{path}: cannot check single-level mip policy: {reason}"
+        ))
+    };
     if file.metadata()?.len() > LIMIT {
-        return Ok(MipRequirement::Invalid(
-            "cannot check single-level mip policy: sidecar exceeds 1 MiB",
-        ));
+        return Ok(invalid("sidecar exceeds 1 MiB"));
     }
     let mut bytes = Vec::new();
     file.rewind()?;
@@ -49,7 +52,7 @@ fn sidecar_requirement(mut file: &File) -> io::Result<MipRequirement> {
                 MipRequirement::Optional
             }
         }
-        _ => MipRequirement::Invalid("cannot check single-level mip policy: invalid sidecar flags"),
+        _ => invalid("invalid sidecar flags"),
     })
 }
 
@@ -395,7 +398,7 @@ pub(crate) fn snapshot(
     let mut sidecars = BTreeMap::<String, BTreeMap<String, MipRequirement>>::new();
     let inventory = inventory::scan_with_inspection(sources, on_chunk, |id, path, kind, file| {
         if kind == FileKind::Sidecar {
-            let requirement = sidecar_requirement(file)
+            let requirement = sidecar_requirement(file, path)
                 .map_err(|_| InventoryError::at("cannot inspect sidecar for planning", path))?;
             sidecars
                 .entry(id.into())
@@ -451,7 +454,7 @@ pub(crate) fn snapshot(
                         .sidecar
                         .as_ref()
                         .and_then(|sidecar| sidecars.get(id)?.get(sidecar))
-                        .copied()
+                        .cloned()
                         .unwrap_or_default();
                     plan_texture(max_dimension, info, requirement, file.kind)
                         .map_err(|_| InventoryError::at("cannot calculate planned payload", path))?
