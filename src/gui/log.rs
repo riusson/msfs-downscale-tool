@@ -58,7 +58,9 @@ impl SessionLog {
                 for (i, line) in self.lines.iter().enumerate() {
                     let id = self.first_id + i as u64;
                     let row = ui
-                        .push_id(id, |ui| ui.add(egui::Label::new(line).selectable(true)))
+                        .scope_builder(egui::UiBuilder::new().id(("session-log", id)), |ui| {
+                            ui.add(egui::Label::new(line).selectable(true))
+                        })
                         .inner;
                     row_tops.push(row.rect.top() - top);
                     if row.gained_focus() {
@@ -100,6 +102,68 @@ impl SessionLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copying_selected_text_survives_eviction_of_an_older_line() {
+        let ctx = egui::Context::default();
+        let mut log = SessionLog::default();
+        let error = "Backup failed";
+        for _ in 0..SessionLog::LIMIT - 2 {
+            log.append("Earlier phase");
+        }
+        log.append(error);
+        log.append("Retrying");
+        let frame = |log: &mut SessionLog, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 240.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| log.show(ui));
+            })
+        };
+        frame(&mut log, vec![]);
+        let output = frame(&mut log, vec![]);
+        let rect = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == error => {
+                    Some(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let start = rect.left_center() + egui::vec2(0.5, 0.0);
+        let end = rect.right_center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut log,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        frame(&mut log, vec![egui::Event::PointerMoved(end)]);
+        frame(&mut log, vec![button(end, false)]);
+        let assert_copies_error =
+            |log: &mut SessionLog| {
+                let output = frame(log, vec![egui::Event::Copy]);
+                assert!(output.platform_output.commands.iter().any(
+                    |cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == error)
+                ));
+            };
+        assert_copies_error(&mut log);
+        log.append("Retry finished");
+        frame(&mut log, vec![]);
+        assert_copies_error(&mut log);
+    }
 
     #[test]
     fn wrapped_history_keeps_the_reader_or_follows_the_bottom() {
