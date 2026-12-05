@@ -2,7 +2,7 @@
 pub fn texture(code: &[u8; 4], width: u32, height: u32, count: u32) -> Vec<u8> {
     let block = match code {
         b"DXT1" | b"ATI1" | b"BC4U" => 8,
-        b"DXT5" | b"BC5S" => 16,
+        b"DXT3" | b"DXT5" | b"BC5S" => 16,
         _ => panic!("unknown fixture FourCC {code:?}"),
     };
     let length = |level: u32| {

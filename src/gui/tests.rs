@@ -502,10 +502,15 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
     let fixture = package::Fixture::new();
     let trim = ktx2::texture(133, 4096, 8, 2, &[]);
     let keep = dds::texture(b"DXT1", 256, 8, 1);
+    let excluded = dds::texture(b"DXT3", 2048, 16, 1);
     for id in ["alpha", "bravo"] {
         fixture.package(
             &format!("library/{id}"),
-            &[("same.ktx2", &trim), ("small.dds", &keep)],
+            &[
+                ("same.ktx2", &trim),
+                ("small.dds", &keep),
+                ("unsupported.dds", &excluded),
+            ],
         );
     }
     fixture.package("library/empty", &[]);
@@ -552,7 +557,7 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
                 }
                 _ => {
                     assert!(package.skip_reason.is_none());
-                    assert_eq!(rows.len(), 2);
+                    assert_eq!(rows.len(), 3);
                     assert!(rows[0].contains(
                         "same.ktx2\nTrim mip levels · Source: 4096 × 8 · Target: 2048 × 4"
                     ));
@@ -560,6 +565,7 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
                         rows[1]
                             .contains("small.dds\nUnchanged · Source: 256 × 8 · Target: 256 × 8")
                     );
+                    assert!(rows[2].contains("unsupported.dds\nExcluded · Source: 2048 × 16 · Target: no output — unsupported DDS FourCC"));
                 }
             }
         }

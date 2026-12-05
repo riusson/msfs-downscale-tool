@@ -112,9 +112,13 @@ struct TextureInfo {
     conversion: io::Result<Surface>,
 }
 
-fn inspect(kind: FileKind, file: &File) -> io::Result<Result<TextureInfo, Decision>> {
+fn inspect(
+    kind: FileKind,
+    file: &File,
+    observe_dds: impl FnOnce(Dimensions),
+) -> io::Result<Result<TextureInfo, Decision>> {
     if kind == FileKind::Dds {
-        let dds = match Dds::read(file) {
+        let dds = match Dds::read_with_dimensions(file, observe_dds) {
             Ok(dds) => dds,
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                 return Ok(Err(decision(TextureAction::Unsupported, e.to_string())));
@@ -423,13 +427,8 @@ pub(crate) fn snapshot(
                 .insert(path.into(), requirement);
             return Ok(());
         }
-        let row = inspect(kind, file)
+        let row = inspect(kind, file, |size| observe_dds(id, path, size))
             .map_err(|_| InventoryError::at("cannot inspect texture for planning", path))?;
-        if kind == FileKind::Dds
-            && let Ok(info) = &row
-        {
-            observe_dds(id, path, info.dimensions);
-        }
         inspected
             .entry(id.into())
             .or_default()
