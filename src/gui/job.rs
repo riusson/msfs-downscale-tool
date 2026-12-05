@@ -130,7 +130,7 @@ fn texture_groups(plan: &Plan, inventory: &Inventory, dds: &DdsDimensions) -> Ve
                 };
                 let target = target.map_or_else(|| "no output".into(), |d| size(Some(d)));
                 let mut line = format!(
-                    "{path}\n{action} · {} → {target} — {}",
+                    "{path}\n{action} · Source: {} · Target: {target} — {}",
                     size(original),
                     row.reason
                 );

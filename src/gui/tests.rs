@@ -536,13 +536,22 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
                 "empty" => assert!(rows.is_empty()),
                 "blocked" => {
                     assert_eq!(rows.len(), 2);
-                    assert!(rows[0].contains("Blocked · unknown → no output"));
-                    assert!(rows[1].contains("missing.ktx2\nExcluded · unknown → no output"));
+                    assert!(rows[0].contains("Blocked · Source: unknown · Target: no output"));
+                    assert!(
+                        rows[1].contains(
+                            "missing.ktx2\nExcluded · Source: unknown · Target: no output"
+                        )
+                    );
                 }
                 _ => {
                     assert_eq!(rows.len(), 2);
-                    assert!(rows[0].contains("same.ktx2\nTrim mip levels · 4096 × 8 → 2048 × 4"));
-                    assert!(rows[1].contains("small.dds\nUnchanged · 256 × 8 → 256 × 8"));
+                    assert!(rows[0].contains(
+                        "same.ktx2\nTrim mip levels · Source: 4096 × 8 · Target: 2048 × 4"
+                    ));
+                    assert!(
+                        rows[1]
+                            .contains("small.dds\nUnchanged · Source: 256 × 8 · Target: 256 × 8")
+                    );
                 }
             }
         }
@@ -639,7 +648,7 @@ fn desktop_job_states_follow_the_reviewed_files() {
                 .rows
                 .iter()
                 .any(|r| r.contains("Resize with texconv")
-                    && r.contains("4096 × 8 → 2048 × 4")
+                    && r.contains("Source: 4096 × 8 · Target: 2048 × 4")
                     && r.starts_with(path)),
             "{path}"
         );
