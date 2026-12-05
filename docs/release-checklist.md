@@ -25,10 +25,10 @@ The branded build supersedes earlier uploads under the same `v1.0.0` filenames. 
 - **Exclusions:** Reviewed the packaging inputs, project embed sites and ZIP entries against the [release boundaries](release-boundaries.md). No aircraft files, sidecars, inventories, generated packs or backups were identified. The EXE contained no KTX2 identifier or DDS signature with both required header sizes. Common token, access-key, private-key-header and credential-bearing URL patterns had no matches in ASCII or UTF-16LE. These checks cover known inputs and detectable patterns.
 - **Native smoke check:** The Windows build has seven icon sizes (16–256 px). On the Windows development VM the running window reported `MSFS Downscale Tool v1.0.0` and returned the three-plane title-bar icon. This check covered launch and branding.
 
-### Still open in [#15](https://github.com/riusson/msfs-downscale-tool/issues/15)
+### Publication decision and follow-up
 
-- Run the **published EXE** as a standard user on clean Windows: open offline notices by keyboard; preview, build and verify an inactive overlay requiring mip generation; then confirm replacement and byte-for-byte restore on disposable local packages. Record the EXE hash with the results.
-- Record the owner's decision on whether the terms summarized below require narrower aircraft-specific guidance or further clarification. Publication was authorized; developer endorsement is not claimed.
+- **Owner decision, 5 December 2026 ([#15](https://github.com/riusson/msfs-downscale-tool/issues/15)):** Publish the tool without recommending any add-on or game developer, naming specific products as supported, or claiming their endorsement. The owner requested no further clarification for this release. The terms review below records the basis and limits of that decision.
+- **Clean Windows test pending ([#72](https://github.com/riusson/msfs-downscale-tool/issues/72)):** Run the published EXE as a standard user. Check keyboard access to offline notices, overlay generation and verification, and confirmed replacement and byte-for-byte restore on disposable local packages.
 - Controlled simulator comparisons remain in [#18](https://github.com/riusson/msfs-downscale-tool/issues/18). Historical overlay observations below do not validate installed-file replacement or establish measured VRAM or FPS gains for v1.0.0.
 
 ## Historical audit: Windows x64 GUI after PR #58
@@ -83,7 +83,6 @@ Public terms reviewed 4 December 2026: the [Fenix terms](https://fenixsim.com/as
 
 The [owner's existing summary](release-boundaries.md) records that both developers refused redistribution of converted assets and that Fenix allowed personal-use downscaling. It records no equivalent personal-use clarification from iniBuilds. No approval to publish this tool has been established or is claimed. No requirement to notify either developer merely to publish independently written code was identified in the reviewed terms.
 
-Before publication, the owner records whether the available terms suffice for the intended distribution and claims, whether to narrow aircraft-specific guidance, or whether a particular question needs clarification. If clarification is needed, obtain it privately and record only the conclusion, scope and date. Do not attach correspondence, addresses or installation details.
 
 ## Scope of historical validation
 
