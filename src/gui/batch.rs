@@ -11,8 +11,16 @@ pub struct Batch {
     collection: Collection,
     replace: bool,
     jobs: Vec<(Selection, String)>,
-    labels: Vec<String>,
-    skipped: Vec<String>,
+    pub ready: Vec<ReadyGroup>,
+    pub skipped: Vec<String>,
+    pub ready_page: usize,
+    pub skipped_page: usize,
+}
+
+pub struct ReadyGroup {
+    pub name: String,
+    pub label: String,
+    pub details: String,
 }
 
 pub fn preview(
@@ -25,18 +33,16 @@ pub fn preview(
     let collection = collection::discover_for_preview(&library.source, cancelled)?;
     let groups = collection.selection_views(library);
     let mut batch = Batch {
-        skipped: collection
-            .skipped
-            .iter()
-            .map(|s| format!("Skipped — {s}"))
-            .collect(),
+        skipped: collection.skipped.clone(),
         collection,
         replace,
         jobs: vec![],
-        labels: vec![],
+        ready: vec![],
+        ready_page: 0,
+        skipped_page: 0,
     };
     let mut details = Vec::new();
-    let mut summaries = vec![];
+    let mut textures = Vec::new();
     let check_cancel = || {
         if cancelled() {
             Err(io::Error::new(
@@ -53,6 +59,7 @@ pub fn preview(
     for group in groups {
         let mut views = group.into_iter();
         let mut group_details = vec![];
+        let mut group_textures = vec![];
         for selection in views.by_ref() {
             let label = selection.source.display().to_string();
             progress(&format!("Previewing {label}…"));
@@ -63,47 +70,53 @@ pub fn preview(
             let review = match result {
                 Ok(review) => review,
                 Err(error) => {
-                    batch.skipped.push(format!("Skipped — {label}: {error}"));
+                    batch.skipped.push(format!("{label}: {error}"));
                     continue;
                 }
             };
-            let label = format!("{label} [{}]", review.packages.join(", "));
+            group_textures = review.textures;
+            for package in &mut group_textures {
+                package.name = format!("{} — {label}", package.name);
+                if let Some(reason) = &review.blocker {
+                    package.skip_reason = Some(review.blockers.first().unwrap_or(reason).clone());
+                }
+            }
+            let name = review.packages.join(", ");
+            let label = format!("{label} [{name}]");
             group_details = review.rows;
-            group_details.extend(review.blockers);
             if let Some(reason) = review.blocker {
-                batch.skipped.push(format!("Skipped — {label}: {reason}"));
+                let reason = review.blockers.first().unwrap_or(&reason);
+                batch.skipped.push(format!("{label}: {reason}"));
+                group_details.extend(review.blockers);
                 continue;
             }
-            summaries.push(format!(
-                "{label}\n{}\nDestination: {}",
-                review.summary,
-                selection.output.display()
-            ));
-            batch.labels.push(label);
+            batch.ready.push(ReadyGroup {
+                name,
+                label,
+                details: format!(
+                    "{}\nDestination: {}",
+                    review.summary,
+                    selection.output.display()
+                ),
+            });
             batch.jobs.push((selection, review.id));
             break;
         }
         details.extend(group_details);
-        batch.skipped.extend(views.map(|view| {
-            format!(
-                "Skipped — {}: duplicate package view",
-                view.source.display()
-            )
-        }));
+        textures.extend(group_textures);
+        batch
+            .skipped
+            .extend(views.map(|view| format!("{}: duplicate package view", view.source.display())));
     }
     drop(check_paths);
-    summaries.extend(batch.skipped.iter().cloned());
     Ok(Review {
         id: String::new(),
         blocker: batch.jobs.is_empty().then(|| "No eligible packages".into()),
         blockers: vec![],
         packages: vec![],
-        summary: format!(
-            "{} eligible add-on groups.\n{}",
-            batch.jobs.len(),
-            summaries.join("\n")
-        ),
+        summary: format!("{} eligible add-on groups.", batch.jobs.len()),
         rows: details,
+        textures,
         batch: Some(Box::new(batch)),
     })
 }
@@ -129,7 +142,7 @@ impl Batch {
                         "{} / {}: {stage} — {}",
                         i + 1,
                         self.jobs.len(),
-                        self.labels[i]
+                        self.ready[i].label
                     ),
                     writes,
                 )
@@ -154,9 +167,9 @@ impl Batch {
                         return Ok(reports);
                     }
                 }
-                return replacement::apply_collection(&guard, &self.jobs, cancelled, |i, stage| {
-                    notify(i, stage, None)
-                });
+                return replacement::apply_collection_with_progress(
+                    &guard, &self.jobs, cancelled, notify,
+                );
             }
             Ok(self
                 .jobs
@@ -186,12 +199,12 @@ impl Batch {
             vec![format!("{status} — collection could not start: {e}"); self.jobs.len()]
         });
         let mut lines: Vec<_> = self
-            .labels
+            .ready
             .iter()
             .zip(reports)
-            .map(|(label, report)| format!("{label}: {report}"))
+            .map(|(group, report)| format!("{}: {report}", group.label))
             .collect();
-        lines.extend(self.skipped);
+        lines.extend(self.skipped.into_iter().map(|s| format!("Skipped — {s}")));
         if self.replace {
             lines.push(
                 "To restore a group, choose its original package folder, then Restore originals."

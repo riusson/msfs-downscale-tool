@@ -659,12 +659,7 @@ fn build_with_protected_sources(
         converter =
             Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
-    let total_textures = fresh
-        .packages
-        .values()
-        .flat_map(|rows| rows.values())
-        .filter(|row| row.action.writes_texture())
-        .count() as u64;
+    let total_textures = fresh.texture_write_count();
     let staging = |completed_textures| {
         check(BuildPhase::Staging(Progress {
             schema_version: SCHEMA_VERSION,

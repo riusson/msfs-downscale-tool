@@ -81,15 +81,15 @@ fn fenix_batch_tries_the_next_view_and_confirms_only_the_reviewed_one() {
     let review = |replace, category: &str| {
         let review = batch::preview(&library, replace, &|| false, &|_| {}).unwrap();
         let expected = library.source.join(category).join(names[0]);
+        assert!(review.textures.iter().all(|p| p.skip_reason.is_none()));
+        let batch = review.batch.unwrap();
+        assert_eq!(batch.ready.len(), 1);
         assert!(
-            review.summary.starts_with(&format!(
-                "1 eligible add-on groups.\n{} [",
-                expected.display()
-            )),
-            "{}",
-            review.summary
+            batch.ready[0]
+                .label
+                .starts_with(&format!("{} [", expected.display()))
         );
-        review.batch.unwrap()
+        batch
     };
     let overlay = review(false, "a");
     let replace = review(true, "a");
@@ -115,30 +115,35 @@ fn fenix_batch_tries_the_next_view_and_confirms_only_the_reviewed_one() {
     }
 }
 
-#[test]
-fn desktop_collection_build_backup_barrier_and_restore() {
-    // Keep active transactions isolated from other GUI tests and the user's state.
+// Run collection builds with a private state directory and operation lock.
+fn isolated_collection_fixture() -> Option<package::Fixture> {
     const CHILD: &str = "MSFS_TEST_COLLECTION";
     let f = package::Fixture::new();
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::desktop_collection_build_backup_barrier_and_restore",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("XDG_STATE_HOME", &f.0)
-            .env("LOCALAPPDATA", &f.0)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return Some(f);
     }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .env("XDG_STATE_HOME", &f.0)
+        .env("LOCALAPPDATA", &f.0)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+#[test]
+fn desktop_collection_build_backup_barrier_and_restore() {
+    let Some(f) = isolated_collection_fixture() else {
+        return;
+    };
     let bytes = ktx2::texture(133, 4096, 8, 2, &[]);
     let first = f.package("Library/category/alpha", &[("same.ktx2", &bytes)]);
     let second = f.package("Library/bravo", &[("same.ktx2", &bytes)]);
@@ -170,15 +175,12 @@ fn desktop_collection_build_backup_barrier_and_restore() {
             "{}",
             r.summary
         );
-        assert!(
-            r.summary.contains("Skipped")
-                && r.summary.contains("bad")
-                && r.summary.contains("duplicate"),
-            "{}",
-            r.summary
-        );
-        assert!(!r.summary.contains("must-not-scan"));
-        assert!(r.rows.iter().any(|r| r.contains("bravo/same.ktx2")));
+        let skipped = &r.batch.as_ref().unwrap().skipped;
+        assert!(skipped.iter().any(|s| s.contains("bad")));
+        assert!(skipped.iter().any(|s| s.contains("duplicate")));
+        assert!(!skipped.iter().any(|s| s.contains("must-not-scan")));
+        assert!(r.textures.iter().any(|p| p.name.starts_with("bravo — ")
+            && p.rows.iter().any(|r| r.starts_with("same.ktx2\n"))));
         r.batch.unwrap()
     };
     let category = library.join("empty-category");
@@ -233,7 +235,15 @@ fn desktop_collection_build_backup_barrier_and_restore() {
             );
         }
         let again = batch::preview(&s, false, &|| false, &|_| {}).unwrap();
-        assert!(again.blocker.is_some() && again.summary.contains("already exists"));
+        assert!(
+            again.blocker.is_some()
+                && again
+                    .batch
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("already exists"))
+        );
         for root in [&first, &second] {
             assert_eq!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
         }
@@ -254,7 +264,12 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     for replace in [false, true] {
         let r = batch::preview(&s, replace, &|| false, &|_| {}).unwrap();
         assert!(
-            r.blocker.is_some() && r.summary.contains("overlap"),
+            r.blocker.is_some()
+                && r.batch
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("overlap")),
             "{}",
             r.summary
         );
@@ -273,7 +288,12 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     for replace in [false, true] {
         let r = batch::preview(&outside, replace, &|| false, &|_| {}).unwrap();
         assert!(
-            r.blocker.is_some() && r.summary.contains("overlap"),
+            r.blocker.is_some()
+                && r.batch
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("overlap")),
             "{}",
             r.summary
         );
@@ -350,8 +370,11 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     assert!(
         remaining.summary.contains("1 eligible")
             && remaining
-                .summary
-                .contains("restore the existing replacement"),
+                .batch
+                .unwrap()
+                .skipped
+                .iter()
+                .any(|s| s.contains("restore the existing replacement")),
         "{}",
         remaining.summary
     );
@@ -387,7 +410,13 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     for replace in [false, true] {
         let review = batch::preview(&staging, replace, &|| false, &|_| {}).unwrap();
         assert!(
-            review.blocker.is_some() && review.summary.contains("backup"),
+            review.blocker.is_some()
+                && review
+                    .batch
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("backup")),
             "{}",
             review.summary
         );
@@ -410,9 +439,10 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     let review = batch::preview(&s, false, &|| false, &|_| {}).unwrap();
     assert!(
         review
-            .rows
+            .textures
             .iter()
-            .any(|r| r.contains("installed-name/same.ktx2"))
+            .any(|p| p.name.starts_with("installed-name — ")
+                && p.rows.iter().any(|r| r.starts_with("same.ktx2\n")))
     );
     assert!(
         review
@@ -495,6 +525,125 @@ fn packaged_notices_include_the_converter_library_and_font_credits() {
 }
 
 #[test]
+fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_separate() {
+    let Some(fixture) = isolated_collection_fixture() else {
+        return;
+    };
+    let trim = ktx2::texture(133, 4096, 8, 2, &[]);
+    let keep = dds::texture(b"DXT1", 256, 8, 1);
+    let excluded = dds::texture(b"DXT3", 2048, 16, 1);
+    for id in ["alpha", "bravo"] {
+        fixture.package(
+            &format!("library/{id}"),
+            &[
+                ("same.ktx2", &trim),
+                ("small.dds", &keep),
+                ("unsupported.dds", &excluded),
+            ],
+        );
+    }
+    fixture.package("library/empty", &[]);
+    let blocked = fixture.package(
+        "library/blocked",
+        &[("broken.dds", b"no header"), ("trim.ktx2", &trim)],
+    );
+    package::layout(
+        &blocked,
+        &[
+            ("broken.dds", 9),
+            ("missing.ktx2", 16),
+            ("missing.ktx2.json", 2),
+            ("trim.ktx2", trim.len() as u64),
+        ],
+    );
+    let library = Selection {
+        source: fixture.0.join("library"),
+        output: fixture.0.join("packs"),
+        cap: 2048,
+    };
+    for replace in [true, false] {
+        let review = batch::preview(&library, replace, &|| false, &|_| {}).unwrap();
+        let batch = review.batch.as_ref().unwrap();
+        assert_eq!(
+            batch
+                .ready
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "bravo"]
+        );
+        assert_eq!(batch.skipped.len(), 2);
+        assert!(batch.skipped.iter().any(|s| s.contains("broken.dds")));
+        assert_eq!(review.textures.len(), 4, "{}", review.summary);
+        for id in ["alpha", "bravo", "empty", "blocked"] {
+            let package = review
+                .textures
+                .iter()
+                .find(|p| p.name.starts_with(&format!("{id} — ")))
+                .unwrap();
+            let rows = &package.rows;
+            match id {
+                "empty" => assert!(rows.is_empty() && package.skip_reason.is_some()),
+                "blocked" => {
+                    assert!(package.skip_reason.as_ref().unwrap().contains("broken.dds"));
+                    assert_eq!(rows.len(), 3);
+                    assert!(rows[2].contains("Trim mip levels"));
+                    assert!(rows[0].contains("Blocked · Source: unknown · Target: no output"));
+                    assert!(
+                        rows[1].contains(
+                            "missing.ktx2\nExcluded · Source: unknown · Target: no output"
+                        )
+                    );
+                }
+                _ => {
+                    assert!(package.skip_reason.is_none());
+                    assert_eq!(rows.len(), 3);
+                    assert!(rows[0].contains(
+                        "same.ktx2\nTrim mip levels · Source: 4096 × 8 · Target: 2048 × 4"
+                    ));
+                    assert!(
+                        rows[1]
+                            .contains("small.dds\nUnchanged · Source: 256 × 8 · Target: 256 × 8")
+                    );
+                    assert!(rows[2].contains("unsupported.dds\nExcluded · Source: 2048 × 16 · Target: no output — unsupported DDS FourCC"));
+                }
+            }
+        }
+        if !replace {
+            let report = review.batch.unwrap().run(&library, &|| false, &|_, _| {});
+            assert_eq!(
+                report.matches("Completed — inactive pack").count(),
+                2,
+                "{report}"
+            );
+            for selection in
+                msfs_downscale::workflow::collection::discover(&library.source, || false)
+                    .unwrap()
+                    .selections(&library)
+            {
+                let eligible =
+                    selection.source.ends_with("alpha") || selection.source.ends_with("bravo");
+                assert_eq!(selection.output.exists(), eligible);
+            }
+        }
+    }
+}
+
+#[test]
+fn session_log_limits_lines_and_long_unicode_messages() {
+    let mut log = SessionLog::default();
+    for i in 0..SessionLog::LIMIT {
+        log.append(&i.to_string());
+    }
+    log.append(&format!("retry\n{}", "界".repeat(2000)));
+    assert_eq!(log.lines.len(), SessionLog::LIMIT);
+    assert_eq!(log.lines[0], "2");
+    assert_eq!(log.lines[SessionLog::LIMIT - 2], "retry");
+    assert!(log.lines.back().unwrap().ends_with('…'));
+    assert!(log.lines.back().unwrap().len() <= 4099);
+}
+
+#[test]
 fn cancelled_preview_does_not_prompt_to_restore_installed_files() {
     let mut desktop = Desktop::new(&egui::Context::default());
     desktop.replace = true;
@@ -564,12 +713,14 @@ fn desktop_job_states_follow_the_reviewed_files() {
     );
     run(&mut desktop, Task::Preview);
     let resize = desktop.review.as_ref().unwrap();
-    for path in ["test-aircraft/panel.ktx2", "test-aircraft/scenery/tile.dds"] {
+    for path in ["panel.ktx2", "scenery/tile.dds"] {
         assert!(
-            resize
+            desktop.textures[0]
                 .rows
                 .iter()
-                .any(|r| r.contains("Resize to 2048 × 4") && r.contains(path)),
+                .any(|r| r.contains("Resize with texconv")
+                    && r.contains("Source: 4096 × 8 · Target: 2048 × 4")
+                    && r.starts_with(path)),
             "{path}"
         );
     }
@@ -654,6 +805,14 @@ fn desktop_job_states_follow_the_reviewed_files() {
     assert!(desktop.verified, "{}", desktop.status);
     assert!(
         desktop
+            .log
+            .lines
+            .iter()
+            .any(|line| line.contains("plan ID differs"))
+    );
+    assert_eq!(desktop.textures[0].rows.len(), 3);
+    assert!(
+        desktop
             .status
             .starts_with("Pack created and verified. It is not enabled yet.")
     );
@@ -666,14 +825,41 @@ fn desktop_job_states_follow_the_reviewed_files() {
     assert!(!desktop.verified && desktop.status.contains("plan.json"));
     desktop.replace = true;
     desktop.update_destination();
-    assert!(desktop.review.is_none());
+    assert!(desktop.review.is_none() && desktop.textures.is_empty());
     assert_eq!(desktop.output, parent.join("test-aircraft-original-backup"));
     let panel = source.join("panel.ktx2");
     let original = fs::read(&panel).unwrap();
     run(&mut desktop, Task::PreviewReplacement);
     let reviewed = desktop.review.as_ref().unwrap();
     assert!(reviewed.blocker.is_none() && reviewed.summary.contains("Full backup:"));
+    assert_eq!(desktop.textures[0].rows.len(), 3);
+    assert!(
+        reviewed
+            .rows
+            .iter()
+            .any(|line| line.contains("panel.ktx2.json"))
+    );
     let id = reviewed.id.clone();
+    let counts = std::cell::RefCell::new(Vec::new());
+    let cancelled = Cell::new(false);
+    let interrupted = Task::Replace(id.clone()).run(
+        Selection {
+            source: source.clone(),
+            output: desktop.output.clone(),
+            cap: desktop.cap,
+        },
+        || cancelled.get(),
+        |_, writes| {
+            if let Some(p) = writes {
+                assert_eq!(p.total_textures, 2);
+                counts.borrow_mut().push(p.completed_textures);
+                cancelled.set(p.completed_textures == 1);
+            }
+        },
+    );
+    assert!(interrupted.is_err());
+    assert_eq!(*counts.borrow(), [0, 1]);
+    assert_eq!(fs::read(&panel).unwrap(), original);
     run(&mut desktop, Task::Replace(id));
     assert!(
         desktop.status.contains("Installed textures replaced"),

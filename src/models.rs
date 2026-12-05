@@ -98,6 +98,16 @@ pub struct Plan {
     pub packages: BTreeMap<String, BTreeMap<String, Decision>>,
 }
 
+impl Plan {
+    pub fn texture_write_count(&self) -> u64 {
+        self.packages
+            .values()
+            .flat_map(|rows| rows.values())
+            .filter(|row| row.action.writes_texture())
+            .count() as u64
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Decision {
     pub reason: String,

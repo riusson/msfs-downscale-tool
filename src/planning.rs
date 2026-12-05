@@ -112,9 +112,13 @@ struct TextureInfo {
     conversion: io::Result<Surface>,
 }
 
-fn inspect(kind: FileKind, file: &File) -> io::Result<Result<TextureInfo, Decision>> {
+fn inspect(
+    kind: FileKind,
+    file: &File,
+    observe_dds: impl FnOnce(Dimensions),
+) -> io::Result<Result<TextureInfo, Decision>> {
     if kind == FileKind::Dds {
-        let dds = match Dds::read(file) {
+        let dds = match Dds::read_with_dimensions(file, observe_dds) {
             Ok(dds) => dds,
             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                 return Ok(Err(decision(TextureAction::Unsupported, e.to_string())));
@@ -345,8 +349,17 @@ pub fn preview_aggressive(
     max_dimension: u32,
     cancelled: impl Fn() -> bool,
 ) -> Result<(Plan, Inventory), PlanError> {
+    preview_with_dimensions(sources, max_dimension, cancelled, |_, _, _| {})
+}
+
+pub(crate) fn preview_with_dimensions(
+    sources: &[PathBuf],
+    max_dimension: u32,
+    cancelled: impl Fn() -> bool,
+    observe_dds: impl FnMut(&str, &str, Dimensions),
+) -> Result<(Plan, Inventory), PlanError> {
     let roots = inventory::checked_sources(sources, &[])?;
-    let (plan, inventory) = cancellable_snapshot(&roots, max_dimension, cancelled)?;
+    let (plan, inventory) = cancellable_snapshot(&roots, max_dimension, cancelled, observe_dds)?;
     crate::build::planned_manifest(&roots, &plan, &inventory)?;
     Ok((plan, inventory))
 }
@@ -358,21 +371,28 @@ pub(crate) fn verification_snapshot(
     cancelled: impl Fn() -> bool,
 ) -> Result<(Plan, Inventory), PlanError> {
     let roots = inventory::checked_sources(sources, &[])?;
-    cancellable_snapshot(&roots, max_dimension, cancelled)
+    cancellable_snapshot(&roots, max_dimension, cancelled, |_, _, _| {})
 }
 
 fn cancellable_snapshot(
     roots: &[inventory::Root],
     max_dimension: u32,
     cancelled: impl Fn() -> bool,
+    observe_dds: impl FnMut(&str, &str, Dimensions),
 ) -> Result<(Plan, Inventory), PlanError> {
-    snapshot_from_roots(roots, max_dimension, |path, _| {
-        if cancelled() {
-            Err(InventoryError::at("preview cancelled", path))
-        } else {
-            Ok(())
-        }
-    })
+    snapshot(
+        roots,
+        max_dimension,
+        |path, _| {
+            if cancelled() {
+                Err(InventoryError::at("preview cancelled", path))
+            } else {
+                Ok(())
+            }
+        },
+        true,
+        observe_dds,
+    )
 }
 
 pub(crate) fn snapshot_from_roots(
@@ -380,7 +400,7 @@ pub(crate) fn snapshot_from_roots(
     max_dimension: u32,
     on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
 ) -> Result<(Plan, Inventory), PlanError> {
-    snapshot(sources, max_dimension, on_chunk, true)
+    snapshot(sources, max_dimension, on_chunk, true, |_, _, _| {})
 }
 
 pub(crate) fn snapshot(
@@ -388,6 +408,7 @@ pub(crate) fn snapshot(
     max_dimension: u32,
     on_chunk: impl FnMut(&str, usize) -> inventory::Result<()>,
     overlay: bool,
+    mut observe_dds: impl FnMut(&str, &str, Dimensions),
 ) -> Result<(Plan, Inventory), PlanError> {
     if max_dimension == 0 {
         return Err(PlanError::InvalidRequest(
@@ -406,7 +427,7 @@ pub(crate) fn snapshot(
                 .insert(path.into(), requirement);
             return Ok(());
         }
-        let row = inspect(kind, file)
+        let row = inspect(kind, file, |size| observe_dds(id, path, size))
             .map_err(|_| InventoryError::at("cannot inspect texture for planning", path))?;
         inspected
             .entry(id.into())

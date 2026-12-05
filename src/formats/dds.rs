@@ -191,7 +191,14 @@ pub(crate) struct Dds<R> {
 }
 
 impl<R: Read + Seek> Dds<R> {
-    pub fn read(mut reader: R) -> io::Result<Self> {
+    pub fn read(reader: R) -> io::Result<Self> {
+        Self::read_with_dimensions(reader, |_| {})
+    }
+
+    pub fn read_with_dimensions(
+        mut reader: R,
+        observe: impl FnOnce(Dimensions),
+    ) -> io::Result<Self> {
         let end = reader.seek(SeekFrom::End(0))?;
         reader.rewind()?;
         if end < 128 {
@@ -203,18 +210,26 @@ impl<R: Read + Seek> Dds<R> {
         if &header[..4] != b"DDS " || word(4) != 124 || word(76) != 32 {
             return Err(invalid("invalid DDS header"));
         }
+        let size = Dimensions {
+            width: word(16),
+            height: word(12),
+        };
+        let flags = word(8);
+        let fourcc = &header[84..88];
+        if flags & 0x6 == 0x6
+            && size.width != 0
+            && size.height != 0
+            && (fourcc != b"DX10" || end >= HEADER_BYTES as u64)
+        {
+            observe(size);
+        }
         let unsupported = |s| io::Error::new(io::ErrorKind::Unsupported, s);
         if word(112) != 0 || word(24) > 1 || word(8) & 0x800000 != 0 {
             return Err(unsupported(
                 "DDS cubes, volumes and other non-2D surfaces are unsupported",
             ));
         }
-        let size = Dimensions {
-            width: word(16),
-            height: word(12),
-        };
         let count = word(28);
-        let flags = word(8);
         if count == 0 && flags & 0x20000 != 0 {
             return Err(invalid("DDS mip flags disagree with mip count"));
         }
@@ -224,7 +239,6 @@ impl<R: Read + Seek> Dds<R> {
             return Err(invalid("missing DDS width or height flag"));
         }
         let pixel_flags = word(80);
-        let fourcc = &header[84..88];
         // NVIDIA writers identify their private flags with reserved1[9].
         let nvtt_flags = match (&header[68..72], fourcc) {
             (b"NVTT", b"DXT1" | b"DXT5") => pixel_flags & (DDPF_SRGB | DDPF_NORMAL),
