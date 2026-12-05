@@ -126,7 +126,7 @@ impl Batch {
             let notify = |i: usize, stage: &str, writes| {
                 report(
                     &format!(
-                        "{} / {}: {} — {stage}",
+                        "{} / {}: {stage} — {}",
                         i + 1,
                         self.jobs.len(),
                         self.labels[i]
