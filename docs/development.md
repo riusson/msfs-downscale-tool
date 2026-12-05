@@ -160,7 +160,7 @@ Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive vo
 
 Hosted checks run only on manual dispatch. Pushing a commit, opening a PR or merging to `master` does not start a build.
 
-[Rust CI](../.github/workflows/ci.yml) runs the documented Cargo commands on fresh GitHub-hosted Ubuntu and Windows MSVC runners. The portable checkout includes only the Cargo manifests, Rust sources and synthetic tests. The job fetches the locked crates before running Cargo offline. Tests must generate their own inputs without network access or account credentials. Do not add private installs, `vendor/`, reference scripts or user-supplied paths to the job. The read-only checkout credential is not persisted. Only the packaging job uploads the two files listed above; never include private paths or inventories in diagnostics.
+[Rust CI](../.github/workflows/ci.yml) runs the documented Cargo commands on fresh GitHub-hosted Ubuntu and Windows MSVC runners. The portable checkout includes only the Cargo manifests, Rust sources and synthetic tests. The job fetches the locked crates before running Cargo offline. Tests must generate their own inputs without network access or account credentials. Do not add private installs, `vendor/` or user-supplied paths to the job. The read-only checkout credential is not persisted. Only the packaging job uploads the two files listed above; never include private paths or inventories in diagnostics.
 
 On Windows, CI copies the built CLI into a synthetic directory on the runner's temporary volume and launches it through a junction using a spaced Unicode path and different filename case. Linux explicitly skips this check. This demonstrates native path lookup; it does not test source/output containment. Add native containment cases with #2, including roots aliased through junctions. UNC shares, long paths and case-sensitive Windows directories are not exercised by the scaffold.
 
@@ -184,6 +184,6 @@ Keep raw aircraft assets and detailed extracted reports private. Publish only re
 
 ## Work sequencing
 
-Start with bootstrap/contracts and reference review. Then parsing/path safety, adapters and converter interfaces can proceed in separate PRs with synthetic tests. Planning precedes transactional building; output verification follows building. CLI integrates those components. GUI/Windows packaging follow a working CLI. Release readiness requires real Windows and manual simulator evidence plus unresolved permission/licence decisions to be addressed.
+Start with bootstrap/contracts. Then parsing/path safety, adapters and converter interfaces can proceed in separate PRs with synthetic tests. Planning precedes transactional building; output verification follows building. CLI integrates those components. GUI/Windows packaging follow a working CLI. Release readiness requires real Windows and manual simulator evidence plus unresolved permission/licence decisions to be addressed.
 
-The GitHub issue backlog supplies the authoritative task dependencies and acceptance criteria. Agents should not assume experimental reference scripts are already a production implementation.
+The GitHub issue backlog supplies the authoritative task dependencies and acceptance criteria.
