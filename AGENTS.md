@@ -2,11 +2,9 @@
 
 ## Product and environment
 
-Build a Rust Windows desktop application for locally generating reversible MSFS 2024 aircraft texture overlays. Share the processing engine across aircraft. Conservative mode uses versioned profiles, starting with Fenix A32X V3 and iniBuilds A350. Aggressive mode needs no catalog entry; validate the selected package layout before building. Agents often run on Linux without MSFS or Windows executables.
+The Windows desktop app and CLI share a Rust engine for downscaling local MSFS 2024 add-on textures. Validate the selected package layout; the resolution-cap planner needs no aircraft catalog. Keep the engine, CLI and synthetic tests runnable on Linux without MSFS or Windows executables.
 
-Read [README.md](README.md), the [architecture](docs/architecture.md) and the [roadmap](docs/roadmap.md) before implementation. The GitHub issues define scope, prerequisites and acceptance criteria. Pick one issue per branch/PR; use codex/<issue>-<topic>. Do not merge other agents' work or publish releases without authorization.
-
-The first milestone runs the Rust CLI on the A350 in Aggressive mode at 2K using existing mip levels. It passes when MSFS resolves the same texture to the base package, then the enabled overlay, then the base package again after rollback. Fenix discovery, conversion, the GUI and Conservative profiles come later.
+Read the [README](README.md) and the [engine overview](src/lib.rs) before implementation. The [GitHub issues](https://github.com/riusson/msfs-downscale-tool/issues) define scope, prerequisites and acceptance criteria. Pick one issue per branch/PR; use codex/<issue>-<topic>. Do not merge other agents' work or publish releases without authorization.
 
 ## Boundaries
 
@@ -26,7 +24,7 @@ The first milestone runs the Rust CLI on the A350 in Aggressive mode at 2K using
 - Make plans reproducible: sort entries by validated virtual path before serializing. Do not rely on filesystem enumeration or hash-map iteration order.
 - Prefer a direct function and standard-library types when they solve the problem. Reuse existing modules before adding a trait or crate; explain any new runtime dependency in the PR.
 
-Once the Cargo project exists, run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` for Rust changes. Put parser and planner edge cases next to the code they exercise; test CLI behaviour end to end with temporary synthetic packages.
+Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets` and `cargo test --workspace` for Rust changes. Put parser and planner edge cases next to the code they exercise; test CLI behaviour end to end with temporary synthetic packages.
 
 ## Implementation expectations
 

@@ -1,4 +1,10 @@
 //! Confirmed, recoverable installed-file replacement. Overlay builds never enter here.
+//!
+//! Here [`Selection::output`] names the backup destination. The review binds it
+//! to the selected package roots and their contents. Apply holds the per-user
+//! operation lock, publishes verified full-folder backups and records the
+//! transaction before swapping installed files. In a collection the backup
+//! check covers every reviewed group before the first installed write.
 mod files;
 mod retire;
 use retire::OptionalMember;
@@ -1493,6 +1499,10 @@ pub enum RestoreOutcome {
     CleanedPreparation,
 }
 
+/// Recover using the active transaction for `source`, not a caller-supplied backup.
+/// A cancellation can leave some files restored: on retry, original files are
+/// skipped and unexpected contents are treated as conflicts. Interrupted staging
+/// can instead yield [`RestoreOutcome::CleanedPreparation`] without an installed write.
 pub fn restore_with_report(
     source: &Path,
     cancelled: impl Fn() -> bool,

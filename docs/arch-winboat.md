@@ -50,17 +50,14 @@ The image digest pins the tested Bookworm image. Components and locked dependenc
 1. Start WinBoat, choose the **Podman** backend, allocate the guest disk and complete Windows setup. Open the Windows desktop.
 2. In the guest, install Git for Windows and Microsoft's **Visual Studio Build Tools**. Select **Desktop development with C++**, including the x64/x86 MSVC build tools and a Windows SDK.
 3. Use [rustup for Windows](https://rustup.rs/) with stable x64 MSVC, rustfmt and Clippy. Open PowerShell 7.4 or newer (`pwsh`) for the commands below.
-4. Clone onto the guest's own disk. For the private repository, use Git Credential Manager (included with Git for Windows). In guest PowerShell:
+4. Clone the public repository onto the guest's own disk. In guest PowerShell:
 
    ```powershell
    Get-Volume -DriveLetter C | Select-Object DriveLetter, FileSystem, SizeRemaining
-   git credential-manager github login --device --no-ui
    git clone https://github.com/riusson/msfs-downscale-tool.git C:\src\msfs-downscale-tool
    ```
 
-   Enter the displayed code at <https://github.com/login/device> in your host browser and authorize the account with repository access before cloning.
-
-   Alternatively, keep GitHub credentials out of the guest: from the host checkout run `git bundle create "$HOME/review.bundle" HEAD`. Copy it to the guest's Downloads directory, then run `git clone "$HOME\Downloads\review.bundle" C:\src\msfs-downscale-tool`. For subsequent runs, transfer a fresh bundle and run `git fetch "$HOME\Downloads\review.bundle" HEAD` from the guest checkout.
+   To test a local commit instead, use `git bundle create "$HOME/review.bundle" HEAD` on the host. Copy it to the guest's Downloads directory, then run `git clone "$HOME\Downloads\review.bundle" C:\src\msfs-downscale-tool`. For subsequent runs, transfer a fresh bundle and run `git fetch "$HOME\Downloads\review.bundle" HEAD` from the guest checkout.
 
    For either clone, verify the revision and toolchain:
 
@@ -118,14 +115,3 @@ cargo test --locked --release --workspace --features gui,bundled-texconv --targe
 ```
 
 Confirm `tests/native_conversion.rs` ran tests and the standalone CLI passed with and without a converter override. Report opt-in skips separately. After testing, delete the temporary `$dir` created in step 5 and close this shell to discard the test-specific environment variables. A successful VM run does not establish GUI rendering, MSFS loading or rollback.
-
-## Verification record
-
-Scaffold revision: `09b75931c1872d8ed0db8ddb407a0d162cad78ca` (issue #1).
-
-| Environment | Toolchain | Build / fmt / Clippy | Tests | CLI `--help` |
-| --- | --- | --- | --- | --- |
-| Arch, rootless Podman 6.2.1, Linux x86_64 | rustc and Cargo 1.100.0, rustfmt 1.11.0-stable, Clippy 0.1.100 | All exited 0 | 6 model tests and 1 CLI test passed | Exit 0: `Usage: msfs-downscale [--help \| --version]` |
-| WinBoat 0.9.2, Windows 11 Enterprise LTSC Evaluation (build 26100), guest-local NTFS | rustc and Cargo 1.100.0 (`x86_64-pc-windows-msvc`), rustfmt 1.11.0-stable, Clippy 0.1.100; MSVC 14.44.35207, SDK 10.0.26100.0 | All exited 0 | 6 model tests and 1 CLI test passed | Exit 0: `Usage: msfs-downscale [--help \| --version]` |
-
-For the Windows run, the guest had no GitHub credentials. We transferred a Git bundle over FreeRDP 3.33.1, fetched it into `C:\src\msfs-downscale-tool` and verified the SHA before building there. `--version` printed `msfs-downscale 0.1.0`. These scaffold checks do not test MSFS loading or rollback.

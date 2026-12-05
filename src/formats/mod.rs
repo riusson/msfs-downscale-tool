@@ -1,3 +1,6 @@
+//! Container readers and mip selection shared by preview, build and verification.
+//! Mip levels are numbered from largest to smallest. Trimming retains a suffix
+//! of the stored levels, so its compressed texture data needs no re-encoding.
 pub(crate) mod dds;
 pub mod ktx2;
 
