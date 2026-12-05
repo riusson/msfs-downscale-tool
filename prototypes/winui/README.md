@@ -58,9 +58,11 @@ texconv. ZIPs used .NET's Optimal compression and excluded PDBs.
 | Idle private working set after preview (30 s, 100%) | 41.6 MiB¹ | 26.5 MiB |
 
 ¹ The stock egui app reported that OpenGL 2.0+ was unavailable with the VM's
-default display driver. For the timing and memory checks only, the same EXE
-ran with process-local Mesa 26.3.1 (llvmpipe). The renderer is not part of the
-egui download. WinUI ran with the guest's default driver. Both timings used
+default display driver. For the interactive checks and measurements, the same EXE
+ran beside the MSYS2 UCRT64 Mesa 26.3.1 DLLs, with `GALLIUM_DRIVER=llvmpipe`
+and `GLUTIN_WGL_OPENGL_DLL` set to that directory's `opengl32.dll` for the
+test process. The renderer is not part of the egui download. WinUI ran with
+the guest's default driver. Both timings used
 Windows UI Automation over Remote Desktop; they are not physical-GPU results.
 
 WinUI opened the fixture by keyboard and exposed 256 rows at both 100% (96 DPI)
