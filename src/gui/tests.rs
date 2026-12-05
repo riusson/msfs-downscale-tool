@@ -207,7 +207,15 @@ fn desktop_collection_build_backup_barrier_and_restore() {
 
     for (source, dest) in [(&community, "linked-packs"), (&library, "library-packs")] {
         let s = sel(source, dest);
-        let report = review(&s, false).run(&s, &|| false, &|_, _| {});
+        let counts = std::cell::RefCell::new(Vec::new());
+        let report = review(&s, false).run(&s, &|| false, &|_, writes| {
+            if let Some(writes) = writes {
+                counts
+                    .borrow_mut()
+                    .push((writes.completed_textures, writes.total_textures));
+            }
+        });
+        assert_eq!(counts.into_inner(), [(0, 1), (1, 1), (0, 1), (1, 1)]);
         assert_eq!(
             report.matches("Completed — inactive pack").count(),
             2,
