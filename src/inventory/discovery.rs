@@ -45,13 +45,24 @@ pub(crate) fn secondary_fenix_member(path: &Path) -> bool {
 /// Return source roots in the selected installation (including linked package
 /// folders). Inventory validates the manifests and layouts of these candidates.
 pub fn discover_packages(selected: &Path) -> Result<Vec<PathBuf>> {
+    let (paths, missing) = discover_available(selected)?;
+    match missing {
+        Some(error) => Err(error),
+        None => Ok(paths),
+    }
+}
+
+// Recovery may match an older standalone record even if a required sibling is absent.
+pub(crate) fn discover_available(
+    selected: &Path,
+) -> Result<(Vec<PathBuf>, Option<InventoryError>)> {
     let selected = root_spelling(selected)?;
     let Some(selected_id) = selected
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(member_id)
     else {
-        return Ok(vec![selected]);
+        return Ok((vec![selected], None));
     };
     let parent = selected
         .parent()
@@ -71,12 +82,15 @@ pub fn discover_packages(selected: &Path) -> Result<Vec<PathBuf>> {
             return Err(InventoryError::new("cannot open family package directory").in_package(id));
         }
     }
-    for id in [selected_id, A320, COMMON] {
-        if !members.contains_key(id) {
-            return Err(InventoryError::new("required Fenix package is missing").in_package(id));
-        }
+    let missing = |id| InventoryError::new("required Fenix package is missing").in_package(id);
+    if !members.contains_key(selected_id) {
+        return Err(missing(selected_id));
     }
-    Ok(members.into_values().collect())
+    let incomplete = [A320, COMMON]
+        .into_iter()
+        .find(|id| !members.contains_key(id))
+        .map(missing);
+    Ok((members.into_values().collect(), incomplete))
 }
 
 pub(super) fn is_family(roots: &[super::paths::Root]) -> bool {

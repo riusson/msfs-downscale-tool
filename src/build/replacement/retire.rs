@@ -116,9 +116,11 @@ pub(super) fn retirement(
     reviewed: Option<&str>,
     check: &Check<'_>,
 ) -> io::Result<Retirement> {
-    with_recovery_state(source, state_path, |roots, state, active| {
+    with_recovery_state(source, state_path, |roots, discovered, state, active| {
         let Some((name, mut record)) = active else {
-            return staging::archive_unverified_preparation(source, roots, state, reviewed, check);
+            return staging::archive_unverified_preparation(
+                source, roots, discovered, state, reviewed, check,
+            );
         };
         let name = name.as_str();
         let swap = format!("{name}.swap");

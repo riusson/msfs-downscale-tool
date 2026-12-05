@@ -207,6 +207,45 @@ struct Dependency {
     package_version: String,
 }
 
+// This only selects between two locally reconstructed snapshots. Neither scope
+// can pass without verifying its plan fingerprint, dependencies and contents.
+pub(crate) fn standalone_overlay(bundle: &Path, selected: &str, cap: u32) -> io::Result<bool> {
+    let dir = Root::open(bundle, false).map_err(local)?.dir;
+    let output = match dir.symlink_metadata("manifest.json") {
+        Ok(_) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Older bundles have one output directory beside the build report.
+            let prefix = format!("msfs-downscale-{cap}-");
+            let mut output = None;
+            for entry in dir.entries()? {
+                let entry = entry?;
+                let name = entry.file_name();
+                if entry.file_type()?.is_dir()
+                    && name
+                        .to_str()
+                        .and_then(|n| n.strip_prefix(&prefix))
+                        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    if output.is_some() {
+                        return Err(invalid("ambiguous nested output package"));
+                    }
+                    output = Some(dir.open_dir(name)?);
+                }
+            }
+            output.ok_or_else(|| invalid("missing nested output package"))?
+        }
+        Err(e) => return Err(e),
+    };
+    #[derive(Deserialize)]
+    struct Scope {
+        dependencies: Vec<Dependency>,
+    }
+    let scope: Scope = bounded_json(&output, "manifest.json", inventory::METADATA_LIMIT, |r| {
+        serde_json::from_reader(r)
+    })?;
+    Ok(matches!(scope.dependencies.as_slice(), [dep] if dep.name == selected))
+}
+
 struct ManifestObject;
 
 impl<'de> Visitor<'de> for ManifestObject {

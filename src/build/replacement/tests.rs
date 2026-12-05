@@ -217,7 +217,14 @@ fn collection_recovery_keeps_alias_views_out_of_the_recovered_package_set() {
     let roots = inventory::source_roots(&s.sources().unwrap()).unwrap();
     let state = Root::open(&state_path, true).unwrap();
     let recover = |guard: &Guard<'_>| {
-        staging::recover(&state.dir, &state_path, &roots, &|| Ok(()), Some(guard))
+        staging::recover(
+            &state.dir,
+            &state_path,
+            &roots,
+            &roots,
+            &|| Ok(()),
+            Some(guard),
+        )
     };
     let mut check_conflict = |path: &Path| {
         fs::create_dir_all(path).unwrap();
@@ -261,7 +268,16 @@ fn recovery_never_publishes_a_backup_into_a_sibling_retention_directory() {
     guard.protected.push(Root::open(&sibling, false).unwrap());
     let roots = inventory::source_roots(&s.sources().unwrap()).unwrap();
     let state = Root::open(&state_path, true).unwrap();
-    let recover = || staging::recover(&state.dir, &state_path, &roots, &|| Ok(()), Some(&guard));
+    let recover = || {
+        staging::recover(
+            &state.dir,
+            &state_path,
+            &roots,
+            &roots,
+            &|| Ok(()),
+            Some(&guard),
+        )
+    };
     let error = recover().unwrap_err();
     assert!(error.to_string().contains("private workspace"), "{error}");
     assert!(fs::read_dir(&private.existing).unwrap().next().is_none());
@@ -1257,6 +1273,75 @@ fn listed_manifest_total_uses_exact_serialized_size() {
         assert_eq!(fs::read(manifest).unwrap(), original.as_bytes());
         assert_eq!(fs::read(layout).unwrap(), old_layout);
     }
+}
+
+#[test]
+fn legacy_preparation_protects_siblings_even_without_the_base_package() {
+    let f = Fixture::new();
+    let common = f.package(
+        "fnx-aircraft-a32x-common",
+        &[("panel.ktx2", &texture(133, 4096, 8, 2, &[]))],
+    );
+    let base = f.package("fnx-aircraft-320", &[("note.txt", b"unchanged")]);
+    for (root, title) in [(&base, "Fenix A320"), (&common, "Fenix A32X Common")] {
+        fs::write(root.join("manifest.json"), json!({
+            "title": title, "creator": "Fenix Simulations", "content_type": "AIRCRAFT", "package_version": "1"
+        }).to_string()).unwrap();
+    }
+    let selection = Selection {
+        source: common.clone(),
+        output: f.0.join("backup"),
+        cap: 2048,
+    };
+    let state = f.0.join("state");
+    let intent = interrupt_before_backup_rename(&selection, &state);
+    let workspace = recorded_workspace(&intent);
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&intent).unwrap()).unwrap();
+    // Older common-only preparations recorded just the selected source.
+    record["sources"] = json!([fs::canonicalize(&common).unwrap()]);
+    let safe_destination = record["destination"].clone();
+    let expansion = f.package("fnx-aircraft-319-321", &[("keep.txt", b"untouched")]);
+    let sibling = Root::open(&expansion, false).unwrap();
+    let destination = sibling.existing.join("backup");
+    record["destination"]["path"] = json!(destination);
+    record["destination"]["parent_id"] = identity(&sibling.dir).unwrap().into();
+    fs::write(&intent, record.to_string()).unwrap();
+    for complete in [true, false] {
+        if !complete {
+            fs::rename(&base, f.0.join("uninstalled")).unwrap();
+        }
+        let err = restore_with_state(&common, || false, &state).err().unwrap();
+        assert!(err.to_string().contains("overlap"), "{err}");
+        assert!(!destination.exists() && intent.exists() && workspace.exists());
+        assert_eq!(fs::read(expansion.join("keep.txt")).unwrap(), b"untouched");
+    }
+    record["destination"] = safe_destination;
+    let staging = workspace.parent().unwrap();
+    let nested = sibling.existing.join("old-staging");
+    let preparing = intent.with_extension("preparing");
+    fs::rename(staging, &nested).unwrap();
+    fs::rename(&intent, &preparing).unwrap();
+    record["parent"] = json!(nested);
+    fs::write(&preparing, record.to_string()).unwrap();
+    let err = restore_with_state(&common, || false, &state).err().unwrap();
+    assert!(err.to_string().contains("overlap"), "{err}");
+    assert!(
+        preparing.exists()
+            && recorded_workspace(&preparing)
+                .join("package/originals")
+                .is_dir()
+    );
+    fs::rename(nested, staging).unwrap();
+    fs::rename(preparing, &intent).unwrap();
+    record["parent"] = json!(staging);
+    fs::write(&intent, record.to_string()).unwrap();
+    assert!(matches!(
+        restore_with_state(&common, || false, &state).unwrap(),
+        RestoreOutcome::CleanedPreparation
+    ));
+    assert!(selection.output.join("BACKUP-COMPLETE").is_file());
+    assert!(!workspace.exists() && !intent.exists());
 }
 
 #[test]

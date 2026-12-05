@@ -22,6 +22,8 @@ The application version remains **1.0.0**. The [build tag `v1.0.0+build.2`](http
 
 **Public verification:** Downloaded all three files from the [immutable release](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0%2Bbuild.2). Each matched the audited artifact bytes. `gh release verify 'v1.0.0+build.2'` confirmed GitHub's attestation for the commit and all three hashes above. The sparse-checkout failure is tracked in [#79](https://github.com/riusson/msfs-downscale-tool/issues/79).
 
+**Fixes after build 2:** The source changes in [PR #80](https://github.com/riusson/msfs-downscale-tool/pull/80) protect sibling package folders during recovery of an interrupted standalone replacement and restore verification of older standalone common/expansion overlays. The build 2 download does not contain these fixes.
+
 ## Historical download: replacement under `v1.0.0`
 
 GitHub hosted three replacement assets under the [original release](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0) without a change to the source tag. The saved Windows build input `source.zip` had SHA-256 `c338775e637b3bad6b72e027991a2f8a17e25250ede95321ee48df107354d934`. Its complete list of 74 files and their bytes matched the build 2 source commit above. The Windows build's recorded EXE hash and retained EXE both matched the replacement download. Build 2 is a fresh build of that recovered source and has its own digest.

@@ -870,7 +870,7 @@ fn prepare(
             "restore the existing replacement before starting another",
         ));
     }
-    if staging::recover(state, state_path, &roots, check, protected)? {
+    if staging::recover(state, state_path, &roots, &roots, check, protected)? {
         // Recovery may just have published the backup at this selection's destination.
         replacement_writable_roots(&roots, selection, state_path, protected)?;
     }
@@ -1516,9 +1516,9 @@ fn restore_with_state(
     state_path: &Path,
 ) -> io::Result<RestoreOutcome> {
     let check = checked(&cancelled);
-    with_recovery_state(source, state_path, |roots, state, active| {
+    with_recovery_state(source, state_path, |roots, discovered, state, active| {
         let Some((name, record)) = active else {
-            return if staging::recover(state, state_path, roots, &check, None)? {
+            return if staging::recover(state, state_path, roots, discovered, &check, None)? {
                 Ok(RestoreOutcome::CleanedPreparation)
             } else {
                 Err(invalid("no active replacement for this package"))
@@ -1540,7 +1540,7 @@ fn restore_with_state(
         staging::mark_cleanup_only(state, &name)?;
         state.remove_file(&name)?;
         sync_dir(state)?;
-        let cleanup_pending = staging::recover(state, state_path, roots, &check, None)
+        let cleanup_pending = staging::recover(state, state_path, roots, discovered, &check, None)
             .err()
             .map(|e| e.to_string());
         Ok(RestoreOutcome::Restored {
@@ -1553,15 +1553,12 @@ fn restore_with_state(
 fn with_recovery_state<T>(
     source: &Path,
     state_path: &Path,
-    run: impl FnOnce(&[Root], &Dir, Option<(String, Transaction)>) -> io::Result<T>,
+    run: impl FnOnce(&[Root], &[Root], &Dir, Option<(String, Transaction)>) -> io::Result<T>,
 ) -> io::Result<T> {
     let state = Root::open(state_path, true).map_err(local)?;
-    let secondary = inventory::secondary_fenix_member(source);
-    let (sources, discovery_error) = match inventory::discover_packages(source) {
-        Ok(paths) => (paths, None),
-        Err(e) if secondary => (vec![source.to_owned()], Some(e)),
-        Err(e) => return Err(local(e)),
-    };
+    let (sources, mut discovery_error) = inventory::discover_available(source).map_err(local)?;
+    let source = std::path::absolute(source)?;
+    let secondary = inventory::secondary_fenix_member(&source);
     let discovered =
         inventory::checked_sources(&sources, std::slice::from_ref(&state)).map_err(local)?;
     if !state.missing.as_os_str().is_empty() {
@@ -1589,9 +1586,11 @@ fn with_recovery_state<T>(
         }) || staging::has_single_source(&state.dir, selected)?;
         if standalone {
             roots = single;
-        } else if let Some(error) = discovery_error {
-            return Err(local(error));
+            discovery_error = None;
         }
+    }
+    if let Some(error) = discovery_error {
+        return Err(local(error));
     }
     let active = active(&state.dir, roots)?;
     if let Some((_, record)) = &active {
@@ -1605,5 +1604,5 @@ fn with_recovery_state<T>(
         )
         .map_err(local)?;
     }
-    run(roots, &state.dir, active)
+    run(roots, &discovered, &state.dir, active)
 }

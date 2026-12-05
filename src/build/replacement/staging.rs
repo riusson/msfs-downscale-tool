@@ -421,6 +421,7 @@ fn dir_entry_exists(dir: &Dir, path: &Path) -> io::Result<bool> {
 pub(super) fn archive_unverified_preparation(
     source: &Path,
     roots: &[Root],
+    discovered: &[Root],
     state: &Dir,
     reviewed: Option<&str>,
     check: &Check<'_>,
@@ -452,7 +453,7 @@ pub(super) fn archive_unverified_preparation(
             ));
         }
         let reason = match record.check_publication(
-            roots,
+            discovered,
             name.extension().is_some_and(|ext| ext == "publishing"),
             None,
             None,
@@ -647,6 +648,7 @@ pub(super) fn recover(
     state: &Dir,
     state_path: &Path,
     roots: &[Root],
+    discovered: &[Root],
     check: &Check<'_>,
     protected: Option<&Guard<'_>>,
 ) -> io::Result<bool> {
@@ -682,7 +684,7 @@ pub(super) fn recover(
             ) {
                 context(
                     record.check_publication(
-                        roots,
+                        discovered,
                         name.extension().is_some_and(|ext| ext == "publishing"),
                         Some((state, state_path)),
                         protected,
@@ -700,7 +702,7 @@ pub(super) fn recover(
                 )?;
             }
             context(
-                record.cleanup(state, state_path, name, roots, protected),
+                record.cleanup(state, state_path, name, discovered, protected),
                 &record.parent.join(&record.child).display().to_string(),
             )?;
             cleaned = true;
