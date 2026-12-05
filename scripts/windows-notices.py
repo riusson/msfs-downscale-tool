@@ -15,7 +15,7 @@ CACHE = ROOT / "target/windows-notices"
 TARGET = "x86_64-pc-windows-msvc"
 FEATURES = ["--locked", "--features", "gui,bundled-texconv"]
 SEPARATOR = "\x1e"
-REVIEWED_FEATURES = "2d1b8dc5ccfb754452ebc5ea0bbd3b1f4041d6358bb6f961852f48f91b0e2519"
+REVIEWED_FEATURES = "eb18cb6eadcaa950993f612b8396f24e55e1b933c30f4bff227a28fc9a0aef47"
 
 
 def output(*args):

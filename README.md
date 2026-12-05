@@ -1,5 +1,7 @@
 # MSFS Downscale Tool
 
+<img src="src/gui/branding/msfs-downscale.svg" width="128" height="128" alt="Three planes getting smaller as they fly across a plum tile">
+
 A **Rust desktop app for Windows and Linux** for downscaling standalone KTX2 and DDS textures in Microsoft Flight Simulator 2024 add-ons. Pick an installed package, choose a resolution cap, preview the changes and build a local texture pack. If you enable the pack in MSFS, disable it to return to the original textures.
 
 ## What we want to achieve
