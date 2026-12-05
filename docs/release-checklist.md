@@ -1,14 +1,35 @@
 # Code-only Windows release checklist
 
-## Next release: pending the UI refresh
+## Shipped: v1.0.0 Windows x64 GUI · 5 December 2026
 
-After the UI refresh lands, select the Windows download intended for distribution. Use that same executable for the artifact audit and the hands-on test. None of the checks below are signed off for the next release.
+The [owner-authorized release](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0) is a portable Windows x64 application. It runs locally on the user's own MSFS 2024 add-ons and requires the x64 Microsoft Visual C++ runtime and an OpenGL 2.0+ driver. The download includes the converter and offline notices. No aircraft content, installer or separate CLI is distributed in the Windows ZIP.
 
-- [ ] Record the source commit, target, features, CI run/attempt, artifact ID, filenames and SHA-256 of both the downloaded ZIP and EXE. Verify the archive digest, entries and supplied executable checksum.
-- [ ] Check packaging inputs, embedded files and archive contents against the [release boundaries](release-boundaries.md), including aircraft files, backups and credentials. Verify the project, converter, dependency and font notices in the executable.
-- [ ] Record native Windows CI results separately from the hands-on test. On a clean Windows system, run the GUI as a standard user and record the tested EXE hash. Check keyboard access to offline notices, preview/build/verify an inactive overlay with required mip generation, and test confirmed replacement and byte-for-byte restore on disposable local packages.
-- [ ] For simulator claims, record the aircraft and simulator versions, cap, and what was observed before enabling the overlay, with it enabled, and after rollback. Review [#18](https://github.com/riusson/msfs-downscale-tool/issues/18) before claiming comparative visual quality or measured resident VRAM.
-- [ ] The owner reviews the terms and proposed release text for both workflows and decides whether to publish the identified bytes. If the artifact changes, record the new hashes and repeat the affected checks before sign-off.
+- **Texture processing:** Preview one package or a collection at a 4K, 2K, 1K or 512 cap. For supported standalone DDS and KTX2 textures, the app reuses stored mips where possible and can resize or generate required mips with the bundled converter.
+- **Output and rollback:** The default builds a separate, inactive overlay that can be verified before enabling it. The optional **Replace installed textures** workflow requires confirmation and a verified whole-package backup before it changes installed files; the app can restore from that backup.
+- **Desktop:** Overview distinguishes ready and skipped add-ons, Textures lists planned changes per package, and Logs retains recent job output. A progress strip reports completed writes. The three-plane logo appears in the EXE and title bar.
+
+### Identify the published download
+
+The branded build supersedes earlier uploads under the same `v1.0.0` filenames. Identify it by SHA-256. The [tagged source](https://github.com/riusson/msfs-downscale-tool/commit/03971d732f5d0a8cb3d5ad445d2219603281f1e8) has the same Git tree as build commit `745ffa001e253608228a941bad2e67f4674dad68`. The [packaging script](https://github.com/riusson/msfs-downscale-tool/blob/745ffa001e253608228a941bad2e67f4674dad68/scripts/package-windows.ps1) ran with `-Gui` on the local Windows VM, using Rust `1.100.1`, target `x86_64-pc-windows-msvc`, a locked release build and features `gui,bundled-texconv`. There is no Actions run or artifact ID for this build.
+
+| Published asset | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `msfs-downscale-gui-v1.0.0-windows-x64.exe` | 11,523,072 | `be052b7c45d4684dc06d5b14aeaa71182d8b00fad19f74456ebc66d3325a429f` |
+| `msfs-downscale-gui-v1.0.0-windows-x64.exe.sha256` | 108 | `824f1c9c426dd4bb0c9d76a857b3953599c73ca0692cecda08a82c867d4787c9` |
+| `msfs-downscale-gui-v1.0.0-windows-x64.zip` | 4,063,749 | `57466cb6384d48b6018bd26fbc4cda7b107b3de364fb65e1823f1b9445230030` |
+
+### What was verified for these bytes?
+
+- **Download:** All three files matched GitHub's published sizes and SHA-256 digests. The ZIP passed its CRC check and contains exactly the EXE and checksum listed above. Both match their standalone downloads byte for byte.
+- **Embedded content:** The EXE contains the project's MIT notice, the pinned Microsoft DirectXTex `may2026` converter, all four bundled fonts, and the regenerated offline dependency and font notices (document SHA-256 `0c28cfc2990fdddf26bbe22df581d62a4c7745d7b1f024c447134c804040f85b`). MIT covers the project's independently written code, not aircraft assets.
+- **Exclusions:** Reviewed the packaging inputs, project embed sites and ZIP entries against the [release boundaries](release-boundaries.md). No aircraft files, sidecars, inventories, generated packs or backups were identified. The EXE contained no KTX2 identifier or DDS signature with both required header sizes. Common token, access-key, private-key-header and credential-bearing URL patterns had no matches in ASCII or UTF-16LE. These checks cover known inputs and detectable patterns.
+- **Native smoke check:** The Windows build has seven icon sizes (16–256 px). On the Windows development VM the running window reported `MSFS Downscale Tool v1.0.0` and returned the three-plane title-bar icon. This check covered launch and branding.
+
+### Still open in [#15](https://github.com/riusson/msfs-downscale-tool/issues/15)
+
+- Run the **published EXE** as a standard user on clean Windows: open offline notices by keyboard; preview, build and verify an inactive overlay requiring mip generation; then confirm replacement and byte-for-byte restore on disposable local packages. Record the EXE hash with the results.
+- Record the owner's decision on whether the terms summarized below require narrower aircraft-specific guidance or further clarification. Publication was authorized; developer endorsement is not claimed.
+- Controlled simulator comparisons remain in [#18](https://github.com/riusson/msfs-downscale-tool/issues/18). Historical overlay observations below do not validate installed-file replacement or establish measured VRAM or FPS gains for v1.0.0.
 
 ## Historical audit: Windows x64 GUI after PR #58
 
