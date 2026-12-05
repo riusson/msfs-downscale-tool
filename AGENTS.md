@@ -4,7 +4,7 @@
 
 The Windows desktop app and CLI share a Rust engine for downscaling local MSFS 2024 add-on textures. Validate the selected package layout; the resolution-cap planner needs no aircraft catalog. Keep the engine, CLI and synthetic tests runnable on Linux without MSFS or Windows executables.
 
-Read the [README](README.md) and the [engine overview](src/lib.rs) before implementation. The [GitHub issues](https://github.com/riusson/msfs-downscale-tool/issues) define scope, prerequisites and acceptance criteria. Pick one issue per branch/PR; use codex/<issue>-<topic>. Do not merge other agents' work or publish releases without authorization.
+Read the [README](README.md) and the [engine overview](src/lib.rs) before implementation. The [GitHub issues](https://github.com/riusson/msfs-downscale-tool/issues) define scope, prerequisites and acceptance criteria. Pick one issue per branch/PR. Name branches by change type, for example `docs/73-engine-docs`, `fix/restore-path`, or `feat/batch-preview`. Do not merge other agents' work or publish releases without authorization.
 
 ## Boundaries
 
