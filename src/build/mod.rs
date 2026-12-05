@@ -9,6 +9,7 @@ use crate::inventory::{self, InventoryError, Root};
 use crate::models::{BuildReport, FileKind, Inventory, Plan, SourceFile, TextureAction};
 use crate::planning::snapshot_from_roots;
 use crate::validation;
+use crate::workflow::collection::Guard;
 use cap_tempfile::cap_std::fs::{Dir, OpenOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -349,11 +350,12 @@ pub fn log_directory() -> io::Result<PathBuf> {
 /// Check the proposed build paths without creating them or reading package contents.
 pub fn preflight_build(sources: &[PathBuf], destination: &Path, work: &Path) -> io::Result<()> {
     let logs = log_directory()?;
-    let (held_sources, _) = prepare_roots(sources, destination, work, &logs)?;
+    let (held_sources, _) = prepare_roots(sources, destination, work, &logs, None)?;
     replacement::guard_overlay(
         &held_sources,
         &[destination.into(), work.into(), logs],
         false,
+        None,
     )
     .map(|_| ())
 }
@@ -363,10 +365,11 @@ fn prepare_roots(
     destination: &Path,
     work: &Path,
     logs: &Path,
+    protected: Option<&Guard<'_>>,
 ) -> io::Result<(Vec<Root>, [Root; 3])> {
     let held_sources =
         inventory::source_roots(sources).map_err(|e| invalid_input(e.local_detail()))?;
-    let writable = prepare_writable_roots(&held_sources, destination, work, logs)?;
+    let writable = prepare_writable_roots(&held_sources, destination, work, logs, protected)?;
     Ok((held_sources, writable))
 }
 
@@ -375,10 +378,14 @@ fn prepare_writable_roots(
     destination: &Path,
     work: &Path,
     logs: &Path,
+    protected: Option<&Guard<'_>>,
 ) -> io::Result<[Root; 3]> {
     let open = |p| Root::open(p, true).map_err(|e| invalid_input(e.local_detail()));
     let writable = [open(destination)?, open(work)?, open(logs)?];
     inventory::check_disjoint(sources, &writable).map_err(|e| invalid_input(e.local_detail()))?;
+    if let Some(guard) = protected {
+        guard.check_external_writes(&writable)?;
+    }
     let [output, work, _] = &writable;
     let absolute = &output.spelling;
     if sources
@@ -536,12 +543,31 @@ pub(crate) fn build_with_progress(
     texconv: Option<&Path>,
     checkpoint: impl Fn(BuildPhase) -> bool,
 ) -> io::Result<BuildReport> {
-    build(
-        sources,
+    build_with_protected_sources(
+        (sources, None),
         (max_dimension, expected_id),
         destination,
         work,
         || ConverterInput::detect(texconv),
+        checkpoint,
+        platform::available,
+    )
+}
+
+pub(crate) fn build_in_collection(
+    sources: &[PathBuf],
+    protected: &Guard<'_>,
+    approved: (u32, &str),
+    destination: &Path,
+    work: &Path,
+    checkpoint: impl Fn(BuildPhase) -> bool,
+) -> io::Result<BuildReport> {
+    build_with_protected_sources(
+        (sources, Some(protected)),
+        approved,
+        destination,
+        work,
+        || ConverterInput::detect(None),
         checkpoint,
         platform::available,
     )
@@ -556,8 +582,8 @@ pub enum BuildPhase {
     BeforePublish,
 }
 
-fn build(
-    sources: &[PathBuf],
+fn build_with_protected_sources(
+    (sources, protected): (&[PathBuf], Option<&Guard<'_>>),
     (max_dimension, expected_id): (u32, &str),
     destination: &Path,
     work: &Path,
@@ -567,13 +593,33 @@ fn build(
 ) -> io::Result<BuildReport> {
     let log_path = log_directory()?;
     let (held_sources, [parent_root, work_root, logs_root]) =
-        prepare_roots(sources, destination, work, &log_path)?;
+        prepare_roots(sources, destination, work, &log_path, protected)?;
     let writable = [destination.to_owned(), work.to_owned(), log_path.clone()];
+    let protected_roots = protected.map_or(&held_sources, |guard| &guard.protected);
+    if protected.is_some()
+        && held_sources.iter().any(|r| {
+            !protected_roots
+                .iter()
+                .any(|p| r.existing.starts_with(&p.existing))
+        })
+    {
+        return Err(invalid_input(
+            "package link changed; preview the collection again",
+        ));
+    }
     let name = destination
         .file_name()
         .ok_or_else(|| invalid("missing destination name"))?;
-    let recheck_roots =
-        || inventory::check_disjoint(&held_sources, &inventory::writable_roots(&writable)?);
+    let recheck_roots = || -> io::Result<()> {
+        let writable = inventory::writable_roots(&writable).map_err(local)?;
+        if let Some(guard) = protected {
+            for root in &held_sources {
+                root.check_location().map_err(local)?;
+            }
+            return guard.check_external_writes(&writable);
+        }
+        inventory::check_writes(protected_roots, &writable).map_err(local)
+    };
     let check = |checkpoint| {
         if cancelled(checkpoint) {
             Err(io::Error::other("build cancelled"))
@@ -612,11 +658,11 @@ fn build(
             Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
     check(BuildPhase::Staging)?;
-    recheck_roots().map_err(local)?;
-    let _backup_guard = replacement::guard_overlay(&held_sources, &writable, true)?;
+    recheck_roots()?;
+    let _backup_guard = replacement::guard_overlay(protected_roots, &writable, true, protected)?;
     let work = materialize(&work_root)?;
     let parent = materialize(&parent_root)?;
-    recheck_roots().map_err(local)?;
+    recheck_roots()?;
     check_publish_volume(&work, &parent)?;
     let output_space = Space {
         path: &writable[1],
@@ -624,7 +670,7 @@ fn build(
         available: available(&work)?,
     };
     let converter = if let Some(input) = converter {
-        Some(input.prepare(&held_sources, &work, |dir, exe| {
+        Some(input.prepare(&held_sources, protected, &work, |dir, exe| {
             #[cfg(windows)]
             let path = crate::inventory::windows::final_path(
                 &dir.try_clone()?.into_std_file(),
@@ -640,7 +686,7 @@ fn build(
                     available: available(dir)?,
                 },
                 exe,
-                platform::volume_id(dir)? == platform::volume_id(&work)?,
+                platform::capacity_id(dir)? == platform::capacity_id(&work)?,
             )
         })?)
     } else {
@@ -690,9 +736,9 @@ fn build(
         report.validation.native_converter = crate::models::ValidationStatus::Passed;
     }
     let save_records = || -> io::Result<_> {
-        recheck_roots().map_err(local)?;
+        recheck_roots()?;
         let logs = materialize(&logs_root)?;
-        recheck_roots().map_err(local)?;
+        recheck_roots()?;
         let records = private_temp_dir(&logs)?;
         write_json(&records, "plan.json", &fresh)?;
         write_json(&records, "build-report.json", &report)?;
@@ -713,7 +759,7 @@ fn build(
         platform::check_directory(&work, &work_root)?;
         platform::check_directory(&logs, &logs_root)?;
         platform::check_directory(&parent, &parent_root)?;
-        recheck_roots().map_err(local)
+        recheck_roots()
     })
     .map_err(|e| {
         io::Error::new(

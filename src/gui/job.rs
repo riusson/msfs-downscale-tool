@@ -51,11 +51,14 @@ pub enum Task {
     Restore,
     ReviewRetirement,
     Retire(String),
+    PreviewCollection(bool),
+    RunCollection(Box<super::batch::Batch>),
 }
 
 pub enum Outcome {
     Aircraft(Aircraft),
     Reviewed(Review),
+    BatchReport(String),
     FinishedReplacement(String),
     Retirement(msfs_downscale::build::replacement::Retirement),
     Verified { report: BuildReport, created: bool },
@@ -68,6 +71,7 @@ pub struct Review {
     pub packages: Vec<String>,
     pub summary: String,
     pub rows: Vec<String>,
+    pub batch: Option<Box<super::batch::Batch>>,
 }
 
 impl From<Preview> for Review {
@@ -128,6 +132,7 @@ impl From<Preview> for Review {
         }
         let reasons = exclusions.into_iter().collect::<Vec<_>>().join("; ");
         Self {
+            batch: None,
             id: preview.id,
             blocker,
             blockers: blocked_rows,
@@ -147,15 +152,56 @@ impl From<Preview> for Review {
     }
 }
 
+pub fn preview_package(
+    selection: &Selection,
+    replace: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Review> {
+    if !replace {
+        return selection
+            .preview(
+                &selection.output.with_file_name(".msfs-downscale-staging"),
+                cancelled,
+            )
+            .map(Review::from);
+    }
+    let p = msfs_downscale::build::replacement::preview(selection, cancelled)?;
+    Ok(Review {
+        batch: None,
+        id: p.id,
+        summary: format!(
+            "Full backup: {} bytes. Staging: approximately {} bytes. Converter scratch: approximately {} bytes.{}",
+            p.backup_bytes,
+            p.staging_bytes,
+            p.converter_bytes,
+            p.retention
+                .iter()
+                .map(|line| format!("\n{line}"))
+                .collect::<String>()
+        ),
+        packages: p.packages,
+        rows: p.rows,
+        blocker: p.blockers.first().cloned(),
+        blockers: p.blockers,
+    })
+}
+
 impl Task {
     pub fn run(
         self,
         selection: Selection,
         cancelled: impl Fn() -> bool,
-        progress: impl Fn(&'static str),
+        progress: impl Fn(&str),
     ) -> io::Result<Outcome> {
         let work = selection.output.with_file_name(".msfs-downscale-staging");
         match self {
+            Self::PreviewCollection(replace) => {
+                super::batch::preview(&selection, replace, &cancelled, &progress)
+                    .map(Outcome::Reviewed)
+            }
+            Self::RunCollection(batch) => Ok(Outcome::BatchReport(
+                batch.run(&selection, &cancelled, &progress),
+            )),
             Self::ReviewRetirement => {
                 msfs_downscale::build::replacement::review_retirement(&selection.source, cancelled)
                     .map(Outcome::Retirement)
@@ -170,24 +216,7 @@ impl Task {
             }
             Self::PreviewReplacement => {
                 progress("Inspecting installed textures and measuring full-folder backups…");
-                let p = msfs_downscale::build::replacement::preview(&selection, cancelled)?;
-                Ok(Outcome::Reviewed(Review {
-                    id: p.id,
-                    summary: format!(
-                        "Full backup: {} bytes. Staging: approximately {} bytes. Converter scratch: approximately {} bytes.{}",
-                        p.backup_bytes,
-                        p.staging_bytes,
-                        p.converter_bytes,
-                        p.retention
-                            .iter()
-                            .map(|line| format!("\n{line}"))
-                            .collect::<String>()
-                    ),
-                    packages: p.packages,
-                    rows: p.rows,
-                    blocker: p.blockers.first().cloned(),
-                    blockers: p.blockers,
-                }))
+                preview_package(&selection, true, &cancelled).map(Outcome::Reviewed)
             }
             Self::Replace(id) => {
                 msfs_downscale::build::replacement::apply(&selection, &id, cancelled, progress)?;
@@ -228,7 +257,7 @@ impl Task {
             }
             Self::Preview => {
                 progress("Inspecting packages and planning texture changes…");
-                let review = selection.preview(&work, &cancelled)?.into();
+                let review = preview_package(&selection, false, &cancelled)?;
                 if cancelled() {
                     return Err(io::Error::other("preview cancelled"));
                 }

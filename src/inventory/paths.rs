@@ -1,5 +1,6 @@
 use super::{InventoryError, Result};
 use cap_tempfile::{ambient_authority, cap_std::fs::Dir};
+use std::borrow::Borrow;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -260,6 +261,56 @@ pub(crate) fn check_disjoint(sources: &[Root], writable: &[Root]) -> Result<()> 
 }
 
 pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()> {
+    compare_roots(sources, writable, true)
+}
+
+/// The sources have already been checked against one another. Recheck their
+/// locations against these writes without comparing every two add-ons again.
+pub(crate) fn check_writes(sources: &[Root], writable: &[Root]) -> Result<()> {
+    compare_roots(sources, writable, false)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_retention_writes(
+    sources: &[Root],
+    writable: &[Root],
+    retention: &[Root],
+) -> Result<()> {
+    let mut writes: Vec<_> = writable.iter().collect();
+    if retention.len() <= 1 {
+        writes.extend(retention);
+        return compare_roots(sources, &writes, false);
+    }
+    let mounts = super::linux::Mounts::read()?;
+    let mut previous = Vec::new();
+    for view in retention {
+        writes.push(view);
+        compare_roots(sources, &writes, false)?;
+        writes.pop();
+        // A missing retention directory is identified by its held parent and
+        // exact suffix. Equal directory inodes alone do not identify nested mounts.
+        let stat = rustix::fs::fstat(&view.dir)
+            .map_err(|_| InventoryError::new("cannot identify retention directory"))?;
+        let alias = (mounts.backing_paths(view)?.len() == 1).then_some((
+            stat.st_dev,
+            stat.st_ino,
+            &view.missing,
+        ));
+        for &(other, key) in &previous {
+            if alias.is_none() || alias != key {
+                compare_roots(&[], &[other, view], false)?;
+            }
+        }
+        previous.push((view, alias));
+    }
+    Ok(())
+}
+
+fn compare_roots(
+    sources: &[Root],
+    writable: &[impl Borrow<Root>],
+    compare_sources: bool,
+) -> Result<()> {
     let mut seen: Vec<PathBuf> = Vec::new();
     #[cfg(target_os = "linux")]
     let mounts = (sources.len() > 1 || !writable.is_empty())
@@ -269,7 +320,11 @@ pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()
     let mut backing: Vec<(&str, PathBuf)> = Vec::new();
     #[cfg(windows)]
     let mut local_roots = Vec::new();
-    for root in sources.iter().chain(writable) {
+    for (root, remember) in writable
+        .iter()
+        .map(|r| (r.borrow(), true))
+        .chain(sources.iter().map(|r| (r, compare_sources)))
+    {
         root.check_location()?;
         #[cfg(target_os = "linux")]
         if let Some(mounts) = &mounts {
@@ -281,7 +336,9 @@ pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()
                     return Err(InventoryError::new("source or writable roots overlap"));
                 }
             }
-            backing.extend(current);
+            if remember {
+                backing.extend(current);
+            }
         }
         #[cfg(windows)]
         if sources.len() > 1 || !writable.is_empty() {
@@ -291,7 +348,9 @@ pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()
                     return Err(InventoryError::new("source or writable roots overlap"));
                 }
             }
-            local_roots.push(local);
+            if remember {
+                local_roots.push(local);
+            }
         }
         let names = [
             folded_root(&root.spelling)?,
@@ -305,7 +364,9 @@ pub(crate) fn check_root_pairs(sources: &[Root], writable: &[Root]) -> Result<()
                 return Err(InventoryError::new("source or writable roots overlap"));
             }
         }
-        seen.extend(names);
+        if remember {
+            seen.extend(names);
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(mounts) = &mounts {

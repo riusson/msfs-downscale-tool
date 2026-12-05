@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod batch;
 mod job;
 #[cfg(any(test, all(windows, feature = "bundled-texconv")))]
 mod notices;
@@ -65,13 +66,14 @@ fn follow_desktop_theme(ctx: egui::Context) {
 }
 
 enum Event {
-    Progress(&'static str),
+    Progress(String),
     Finished(std::io::Result<Outcome>),
 }
 
 struct Worker {
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    updates_installed_files: bool,
 }
 
 struct Desktop {
@@ -79,6 +81,7 @@ struct Desktop {
     notices: Option<notices::Notices>,
     source: PathBuf,
     aircraft: Option<Aircraft>,
+    collection: bool,
     output_parent: Option<PathBuf>,
     output: PathBuf,
     cap: u32,
@@ -112,6 +115,7 @@ impl Desktop {
             notices: None,
             source: PathBuf::new(),
             aircraft: None,
+            collection: false,
             output_parent: None,
             output: PathBuf::new(),
             cap: 2048,
@@ -140,6 +144,7 @@ impl Desktop {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let ctx = ctx.clone();
+        let updates_installed_files = matches!(task, Task::Replace(_) | Task::Restore);
         self.invalidate();
         self.status = "Checking package selection…".into();
         let spawn = std::thread::Builder::new()
@@ -149,7 +154,7 @@ impl Desktop {
                     selection,
                     || flag.load(Ordering::Relaxed),
                     |stage| {
-                        let _ = sender.send(Event::Progress(stage));
+                        let _ = sender.send(Event::Progress(stage.to_owned()));
                         ctx.request_repaint();
                     },
                 );
@@ -157,7 +162,13 @@ impl Desktop {
                 ctx.request_repaint();
             });
         match spawn {
-            Ok(_) => self.worker = Some(Worker { events, cancel }),
+            Ok(_) => {
+                self.worker = Some(Worker {
+                    events,
+                    cancel,
+                    updates_installed_files,
+                })
+            }
             Err(error) => self.status = format!("Could not start worker: {error}"),
         }
     }
@@ -166,7 +177,7 @@ impl Desktop {
         let Some(worker) = &self.worker else { return };
         loop {
             match worker.events.try_recv() {
-                Ok(Event::Progress(stage)) => self.status = stage.into(),
+                Ok(Event::Progress(stage)) => self.status = stage,
                 Ok(Event::Finished(result)) => {
                     match result {
                         Ok(Outcome::Aircraft(aircraft)) => {
@@ -176,6 +187,8 @@ impl Desktop {
                         Ok(Outcome::Reviewed(review)) => {
                             self.status = if review.blocker.is_none() {
                                 "Preview ready. No files have been written.".into()
+                            } else if review.batch.is_some() {
+                                "No eligible packages. See the skip reasons below.".into()
                             } else if review.blockers.is_empty() {
                                 "No pack needed. No supported textures need reducing at this size."
                                     .into()
@@ -206,11 +219,12 @@ impl Desktop {
                             }
                         }
                         Ok(Outcome::FinishedReplacement(message)) => self.status = message,
+                        Ok(Outcome::BatchReport(message)) => self.status = message,
                         Ok(Outcome::Retirement(review)) => {
                             self.status = review.summary;
                             self.retirement = Some(review.id);
                         }
-                        Err(error) if self.replace => {
+                        Err(error) if worker.updates_installed_files => {
                             self.status = format!(
                                 "Could not finish: {error}. If replacement was interrupted, choose Restore originals."
                             );
@@ -246,7 +260,11 @@ impl Desktop {
     fn update_destination(&mut self) {
         self.invalidate();
         self.output.clear();
-        if let Some(name) = self.source.file_name() {
+        let name = self.source.file_name().or_else(|| {
+            (self.collection && self.output_parent.is_some())
+                .then_some(std::ffi::OsStr::new("add-ons"))
+        });
+        if let Some(name) = name {
             let mut folder = name.to_owned();
             if self.replace {
                 folder.push("-original-backup");

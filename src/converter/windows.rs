@@ -1,5 +1,7 @@
 use super::{PIN, digest};
+use crate::build::local;
 use crate::inventory::{Root, check_disjoint, windows::final_path};
+use crate::workflow::collection::Guard;
 use cap_tempfile::cap_std::fs::{Dir, MetadataExt, OpenOptions, OpenOptionsExt as _};
 #[cfg(test)]
 use std::fs;
@@ -327,11 +329,12 @@ pub(crate) fn private_temp_dir(parent: &Dir) -> io::Result<Workspace> {
 }
 
 impl Workspace {
-    pub(super) fn new(sources: &[Root]) -> io::Result<Self> {
+    pub(super) fn new(sources: &[Root], guard: Option<&Guard<'_>>) -> io::Result<Self> {
         Self::from_folders(
             &known_folder(&FOLDERID_LocalAppData, "LocalAppData")?,
             || known_folder(&FOLDERID_Profile, "user profile"),
             sources,
+            guard,
         )
     }
 
@@ -339,9 +342,10 @@ impl Workspace {
         local: &Path,
         profile: impl FnOnce() -> io::Result<PathBuf>,
         sources: &[Root],
+        guard: Option<&Guard<'_>>,
     ) -> io::Result<Self> {
         let candidate = |path: &Path| {
-            Self::try_local(path, sources).map_err(|e| {
+            Self::try_local(path, sources, guard).map_err(|e| {
                 io::Error::new(
                     e.kind(),
                     format!("converter workspace parent {}: {e}", path.display()),
@@ -371,7 +375,11 @@ impl Workspace {
             })
     }
 
-    fn try_local(parent_path: &Path, sources: &[Root]) -> io::Result<Option<Self>> {
+    fn try_local(
+        parent_path: &Path,
+        sources: &[Root],
+        guard: Option<&Guard<'_>>,
+    ) -> io::Result<Option<Self>> {
         if network_location(parent_path) {
             return Ok(None);
         }
@@ -383,8 +391,12 @@ impl Workspace {
         let user = user_sid()?;
         check_acl(&parent, &user, AclUse::Parent)?;
         Self::create_in(parent, &user, |path| {
-            let workspace = Root::open(path, true).map_err(crate::build::local)?;
-            check_disjoint(sources, &[workspace]).map_err(crate::build::local)
+            let workspace = [Root::open(path, true).map_err(local)?];
+            if let Some(guard) = guard {
+                guard.check_external_writes(&workspace)
+            } else {
+                check_disjoint(sources, &workspace).map_err(local)
+            }
         })
         .map(Some)
     }
@@ -526,6 +538,60 @@ fn delete_empty(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()
 
 #[cfg(test)]
 #[test]
+fn rejects_batch_scratch_in_library_categories_and_retained_backups() {
+    use crate::{
+        synthetic_package::Fixture,
+        workflow::{Selection, collection::discover},
+    };
+
+    let f = Fixture::new();
+    let parent = Dir::open_ambient_dir(&f.0, cap_tempfile::cap_std::ambient_authority()).unwrap();
+    let private = private_temp_dir(&parent).unwrap();
+    let library = Selection {
+        source: private.path.join("library"),
+        output: f.0.join("output"),
+        cap: 2048,
+    };
+    let category = library.source.join("category");
+    fs::create_dir_all(&category).unwrap();
+    fs::rename(
+        f.package("synthetic", &[]),
+        library.source.join("synthetic"),
+    )
+    .unwrap();
+    let backup = private.path.join("backup");
+    let profile = backup.join("profile");
+    fs::create_dir_all(&profile).unwrap();
+    fs::write(backup.join("BACKUP-COMPLETE"), b"").unwrap();
+
+    let collection = discover(&library.source, || false).unwrap();
+    let guard = collection.guard(&library).unwrap();
+    let sources = [Root::open(&library.source.join("synthetic"), false).unwrap()];
+    let err = Workspace::from_folders(
+        &category,
+        || panic!("unexpected fallback"),
+        &sources,
+        Some(&guard),
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("overlap"), "{err}");
+    assert_eq!(fs::read_dir(category).unwrap().count(), 0);
+
+    let err = Workspace::from_folders(
+        Path::new(r"\\synthetic.invalid\redirected\LocalAppData"),
+        || Ok(profile.clone()),
+        &sources,
+        Some(&guard),
+    )
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("retained backup"), "{err}");
+    assert_eq!(fs::read_dir(profile).unwrap().count(), 0);
+}
+
+#[cfg(test)]
+#[test]
 fn shared_work_permissions_do_not_reach_staged_files() {
     use crate::{build, planning::plan_aggressive, synthetic_ktx2, synthetic_package::Fixture};
     use std::cell::Cell;
@@ -642,13 +708,13 @@ mod tests {
     fn launches_only_the_verified_private_copy_of_the_locked_override() {
         let f = Fixture::new();
         let sources = [Root::open(&f.package("synthetic", &[]), false).unwrap()];
-        let install = Workspace::new(&sources).unwrap();
+        let install = Workspace::new(&sources, None).unwrap();
         let exe = install.path().join("renamed tool.EXE");
         fs::write(&exe, IMAGE).unwrap();
         fs::write(install.path().join("neighbor.txt"), b"installation only").unwrap();
         let input = ConverterInput::detect(Some(&exe)).unwrap();
         let backend = input
-            .prepare(&sources, &install.dir, |empty, bytes| {
+            .prepare(&sources, None, &install.dir, |empty, bytes| {
                 assert_eq!(empty.entries()?.count(), 0);
                 assert_eq!(bytes, IMAGE.len() as u64);
                 assert_eq!(
@@ -711,21 +777,24 @@ mod tests {
     fn chooses_only_a_local_safe_parent() {
         let f = Fixture::new();
         let sources = [Root::open(&f.package("synthetic", &[]), false).unwrap()];
-        let root = Workspace::new(&sources).unwrap();
+        let root = Workspace::new(&sources, None).unwrap();
         let network = Path::new(r"\\synthetic.invalid\redirected\LocalAppData");
         let profile = root.path().join("profile");
         fs::create_dir(&profile).unwrap();
         let default =
-            Workspace::from_folders(&profile, || panic!("unexpected fallback"), &sources).unwrap();
+            Workspace::from_folders(&profile, || panic!("unexpected fallback"), &sources, None)
+                .unwrap();
         assert_eq!(default.path().parent(), Some(profile.as_path()));
         default.close().unwrap();
-        let fallback = Workspace::from_folders(network, || Ok(profile.clone()), &sources).unwrap();
+        let fallback =
+            Workspace::from_folders(network, || Ok(profile.clone()), &sources, None).unwrap();
         assert_eq!(fallback.path().parent(), Some(profile.as_path()));
         fallback.close().unwrap();
         let err = Workspace::from_folders(
             network,
             || Ok(profile.clone()),
             &[Root::open(&profile, false).unwrap()],
+            None,
         )
         .err()
         .unwrap()
@@ -758,7 +827,8 @@ mod tests {
         drop(ConverterInput::detect(Some(&exe)).unwrap());
         grant("*S-1-1-0:(OI)(CI)(IO)M");
         let child =
-            Workspace::from_folders(&shared, || panic!("unexpected fallback"), &sources).unwrap();
+            Workspace::from_folders(&shared, || panic!("unexpected fallback"), &sources, None)
+                .unwrap();
         child.close().unwrap();
         assert_eq!(
             ConverterInput::detect(Some(&exe)).err().unwrap().kind(),
@@ -770,7 +840,7 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         fs::remove_file(exe).unwrap();
-        let err = Workspace::from_folders(network, || Ok(shared.clone()), &sources)
+        let err = Workspace::from_folders(network, || Ok(shared.clone()), &sources, None)
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
@@ -781,7 +851,7 @@ mod tests {
     fn rejects_alias_into_source_before_writing() {
         let f = Fixture::new();
         let sources = [Root::open(&f.package("synthetic", &[]), false).unwrap()];
-        let root = Workspace::new(&sources).unwrap();
+        let root = Workspace::new(&sources, None).unwrap();
         let source = root.path().join("private-source");
         fs::create_dir(&source).unwrap();
         let alias = f.0.join("alias");
@@ -798,6 +868,7 @@ mod tests {
             &alias,
             || panic!("unexpected fallback"),
             &[Root::open(&source, false).unwrap()],
+            None,
         )
         .err()
         .unwrap();
@@ -810,7 +881,7 @@ mod tests {
     fn reports_locked_workspace_on_close_and_on_failed_prepare() {
         let f = Fixture::new();
         let sources = [Root::open(&f.package("synthetic", &[]), false).unwrap()];
-        let work = Workspace::new(&sources).unwrap();
+        let work = Workspace::new(&sources, None).unwrap();
         for fail_prepare in [false, true] {
             let mut path = PathBuf::new();
             let mut lock = None;
@@ -821,16 +892,18 @@ mod tests {
                     .share_mode(FILE_SHARE_READ)
                     .open(path.join("held"))
             };
-            let backend =
-                ConverterInput::detect(None)
-                    .unwrap()
-                    .prepare(&sources, &work.dir, |dir, _| {
-                        path = final_path(&dir.try_clone()?.into_std_file(), VOLUME_NAME_DOS)?;
-                        if fail_prepare {
-                            lock = Some(hold(&path)?);
-                        }
-                        Ok(())
-                    });
+            let backend = ConverterInput::detect(None).unwrap().prepare(
+                &sources,
+                None,
+                &work.dir,
+                |dir, _| {
+                    path = final_path(&dir.try_clone()?.into_std_file(), VOLUME_NAME_DOS)?;
+                    if fail_prepare {
+                        lock = Some(hold(&path)?);
+                    }
+                    Ok(())
+                },
+            );
             let err = if fail_prepare {
                 let err = backend.err().unwrap();
                 assert!(err.to_string().contains("workspace is not empty"));
