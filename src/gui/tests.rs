@@ -590,11 +590,11 @@ fn session_log_limits_lines_and_long_unicode_messages() {
         log.append(&i.to_string());
     }
     log.append(&format!("retry\n{}", "界".repeat(2000)));
-    assert_eq!(log.0.len(), SessionLog::LIMIT);
-    assert_eq!(log.0[0], "2");
-    assert_eq!(log.0[SessionLog::LIMIT - 2], "retry");
-    assert!(log.0.back().unwrap().ends_with('…'));
-    assert!(log.0.back().unwrap().len() <= 4099);
+    assert_eq!(log.lines.len(), SessionLog::LIMIT);
+    assert_eq!(log.lines[0], "2");
+    assert_eq!(log.lines[SessionLog::LIMIT - 2], "retry");
+    assert!(log.lines.back().unwrap().ends_with('…'));
+    assert!(log.lines.back().unwrap().len() <= 4099);
 }
 
 #[test]
@@ -760,7 +760,7 @@ fn desktop_job_states_follow_the_reviewed_files() {
     assert!(
         desktop
             .log
-            .0
+            .lines
             .iter()
             .any(|line| line.contains("plan ID differs"))
     );

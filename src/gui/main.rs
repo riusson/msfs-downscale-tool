@@ -2,6 +2,7 @@
 
 mod batch;
 mod job;
+mod log;
 #[cfg(any(test, all(windows, feature = "bundled-texconv")))]
 mod notices;
 mod page;
@@ -24,9 +25,9 @@ mod tests;
 
 use eframe::egui::{self, Color32};
 use job::{Aircraft, Outcome, Review, Task};
+use log::SessionLog;
 use msfs_downscale::models::Progress;
 use msfs_downscale::workflow::Selection;
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,27 +85,6 @@ enum Tab {
     Overview,
     Textures,
     Logs,
-}
-
-#[derive(Default)]
-struct SessionLog(VecDeque<String>);
-
-impl SessionLog {
-    const LIMIT: usize = 512;
-
-    fn append(&mut self, message: &str) {
-        for line in message.lines() {
-            if self.0.len() == Self::LIMIT {
-                self.0.pop_front();
-            }
-            let end = line.floor_char_boundary(4096);
-            self.0.push_back(if end < line.len() {
-                format!("{}…", &line[..end])
-            } else {
-                line.to_owned()
-            });
-        }
-    }
 }
 
 struct Desktop {

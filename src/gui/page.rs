@@ -69,31 +69,15 @@ impl Desktop {
         });
         ui.separator();
         if self.tab == Tab::Logs {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Session history");
-                if ui
-                    .add_enabled(!self.log.0.is_empty(), egui::Button::new("Copy log"))
-                    .clicked()
-                {
-                    ui.ctx().copy_text(
-                        self.log
-                            .0
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    );
-                }
-            });
-        }
-        egui::ScrollArea::vertical()
-            .id_salt(self.tab)
-            .stick_to_bottom(self.tab == Tab::Logs)
-            .auto_shrink([false; 2])
-            .show(ui, |ui| {
-                match self.tab {
-                    Tab::Overview => self.overview(ui),
-                    Tab::Textures => {
+            self.log.show(ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt(self.tab)
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    if self.tab == Tab::Overview {
+                        self.overview(ui);
+                    } else {
                         ui.heading("Reviewed textures");
                         if self.textures.is_empty() {
                             ui.label(
@@ -124,25 +108,17 @@ impl Desktop {
                             });
                         }
                     }
-                    Tab::Logs => {
-                        if self.log.0.is_empty() {
-                            ui.label("Job phases and results will appear here.");
-                        }
-                        for entry in &self.log.0 {
-                            ui.add(egui::Label::new(entry).selectable(true));
-                        }
+                    if let Some(widget) = ui
+                        .memory(|m| m.focused())
+                        .and_then(|id| ui.ctx().read_response(id))
+                        && widget.has_focus()
+                        && widget.gained_focus()
+                        && widget.rect.top() >= ui.min_rect().top()
+                    {
+                        widget.scroll_to_me(None);
                     }
-                }
-                if let Some(widget) = ui
-                    .memory(|m| m.focused())
-                    .and_then(|id| ui.ctx().read_response(id))
-                    && widget.has_focus()
-                    && widget.gained_focus()
-                    && widget.rect.top() >= ui.min_rect().top()
-                {
-                    widget.scroll_to_me(None);
-                }
-            });
+                });
+        }
         if let Some(widget) = ui
             .memory(|m| m.focused())
             .and_then(|id| ui.ctx().read_response(id))
