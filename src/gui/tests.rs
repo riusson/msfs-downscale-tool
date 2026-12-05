@@ -116,30 +116,35 @@ fn fenix_batch_tries_the_next_view_and_confirms_only_the_reviewed_one() {
     }
 }
 
-#[test]
-fn desktop_collection_build_backup_barrier_and_restore() {
-    // Keep active transactions isolated from other GUI tests and the user's state.
+// Run collection builds with a private state directory and operation lock.
+fn isolated_collection_fixture() -> Option<package::Fixture> {
     const CHILD: &str = "MSFS_TEST_COLLECTION";
     let f = package::Fixture::new();
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::desktop_collection_build_backup_barrier_and_restore",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("XDG_STATE_HOME", &f.0)
-            .env("LOCALAPPDATA", &f.0)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
+    let thread = std::thread::current();
+    let test = thread.name().unwrap();
+    if std::env::var(CHILD).as_deref() == Ok(test) {
+        return Some(f);
     }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, test)
+        .env("XDG_STATE_HOME", &f.0)
+        .env("LOCALAPPDATA", &f.0)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    None
+}
+
+#[test]
+fn desktop_collection_build_backup_barrier_and_restore() {
+    let Some(f) = isolated_collection_fixture() else {
+        return;
+    };
     let bytes = ktx2::texture(133, 4096, 8, 2, &[]);
     let first = f.package("Library/category/alpha", &[("same.ktx2", &bytes)]);
     let second = f.package("Library/bravo", &[("same.ktx2", &bytes)]);
@@ -499,7 +504,9 @@ fn packaged_notices_include_the_converter_library_and_font_credits() {
 
 #[test]
 fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_separate() {
-    let fixture = package::Fixture::new();
+    let Some(fixture) = isolated_collection_fixture() else {
+        return;
+    };
     let trim = ktx2::texture(133, 4096, 8, 2, &[]);
     let keep = dds::texture(b"DXT1", 256, 8, 1);
     let excluded = dds::texture(b"DXT3", 2048, 16, 1);
