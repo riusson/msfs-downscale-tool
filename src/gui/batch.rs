@@ -72,6 +72,9 @@ pub fn preview(
             group_textures = review.textures;
             for package in &mut group_textures {
                 package.name = format!("{} — {label}", package.name);
+                if let Some(reason) = &review.blocker {
+                    package.skip_reason = Some(review.blockers.first().unwrap_or(reason).clone());
+                }
             }
             let label = format!("{label} [{}]", review.packages.join(", "));
             group_details = review.rows;

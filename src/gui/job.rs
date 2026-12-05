@@ -77,6 +77,7 @@ pub struct Review {
 
 pub struct PackageTextures {
     pub name: String,
+    pub skip_reason: Option<String>,
     pub rows: Vec<String>,
     pub page: usize,
 }
@@ -146,6 +147,7 @@ fn texture_groups(plan: &Plan, inventory: &Inventory, dds: &DdsDimensions) -> Ve
             }
             PackageTextures {
                 name: id.clone(),
+                skip_reason: None,
                 rows,
                 page: 0,
             }

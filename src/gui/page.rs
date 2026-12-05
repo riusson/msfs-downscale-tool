@@ -101,13 +101,22 @@ impl Desktop {
                             );
                         }
                         for package in &mut self.textures {
+                            let prefix = if package.skip_reason.is_some() {
+                                "Skipped — "
+                            } else {
+                                ""
+                            };
                             egui::CollapsingHeader::new(format!(
-                                "{} · {} textures",
+                                "{prefix}{} · {} textures",
                                 package.name,
                                 package.rows.len()
                             ))
                             .id_salt(&package.name)
                             .show(ui, |ui| {
+                                if let Some(reason) = &package.skip_reason {
+                                    ui.strong("This group will not be changed.");
+                                    ui.label(reason);
+                                }
                                 if package.rows.is_empty() {
                                     ui.label("No texture entries in this package.");
                                 }

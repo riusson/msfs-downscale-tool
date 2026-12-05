@@ -81,6 +81,7 @@ fn fenix_batch_tries_the_next_view_and_confirms_only_the_reviewed_one() {
     let review = |replace, category: &str| {
         let review = batch::preview(&library, replace, &|| false, &|_| {}).unwrap();
         let expected = library.source.join(category).join(names[0]);
+        assert!(review.textures.iter().all(|p| p.skip_reason.is_none()));
         assert!(
             review.summary.starts_with(&format!(
                 "1 eligible add-on groups.\n{} [",
@@ -508,13 +509,17 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
         );
     }
     fixture.package("library/empty", &[]);
-    let blocked = fixture.package("library/blocked", &[("broken.dds", b"no header")]);
+    let blocked = fixture.package(
+        "library/blocked",
+        &[("broken.dds", b"no header"), ("trim.ktx2", &trim)],
+    );
     package::layout(
         &blocked,
         &[
             ("broken.dds", 9),
             ("missing.ktx2", 16),
             ("missing.ktx2.json", 2),
+            ("trim.ktx2", trim.len() as u64),
         ],
     );
     let library = Selection {
@@ -522,20 +527,22 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
         output: fixture.0.join("packs"),
         cap: 2048,
     };
-    for replace in [false, true] {
+    for replace in [true, false] {
         let review = batch::preview(&library, replace, &|| false, &|_| {}).unwrap();
         assert_eq!(review.textures.len(), 4, "{}", review.summary);
         for id in ["alpha", "bravo", "empty", "blocked"] {
-            let rows = &review
+            let package = review
                 .textures
                 .iter()
                 .find(|p| p.name.starts_with(&format!("{id} — ")))
-                .unwrap()
-                .rows;
+                .unwrap();
+            let rows = &package.rows;
             match id {
-                "empty" => assert!(rows.is_empty()),
+                "empty" => assert!(rows.is_empty() && package.skip_reason.is_some()),
                 "blocked" => {
-                    assert_eq!(rows.len(), 2);
+                    assert!(package.skip_reason.as_ref().unwrap().contains("broken.dds"));
+                    assert_eq!(rows.len(), 3);
+                    assert!(rows[2].contains("Trim mip levels"));
                     assert!(rows[0].contains("Blocked · Source: unknown · Target: no output"));
                     assert!(
                         rows[1].contains(
@@ -544,6 +551,7 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
                     );
                 }
                 _ => {
+                    assert!(package.skip_reason.is_none());
                     assert_eq!(rows.len(), 2);
                     assert!(rows[0].contains(
                         "same.ktx2\nTrim mip levels · Source: 4096 × 8 · Target: 2048 × 4"
@@ -553,6 +561,23 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
                             .contains("small.dds\nUnchanged · Source: 256 × 8 · Target: 256 × 8")
                     );
                 }
+            }
+        }
+        if !replace {
+            let report = review.batch.unwrap().run(&library, &|| false, &|_, _| {});
+            assert_eq!(
+                report.matches("Completed — inactive pack").count(),
+                2,
+                "{report}"
+            );
+            for selection in
+                msfs_downscale::workflow::collection::discover(&library.source, || false)
+                    .unwrap()
+                    .selections(&library)
+            {
+                let eligible =
+                    selection.source.ends_with("alpha") || selection.source.ends_with("bravo");
+                assert_eq!(selection.output.exists(), eligible);
             }
         }
     }
