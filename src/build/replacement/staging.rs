@@ -626,6 +626,23 @@ fn walk_cleanup_tree(
     Ok(())
 }
 
+// Older builds could prepare a common or expansion package on its own.
+pub(super) fn has_single_source(state: &Dir, source: &Root) -> io::Result<bool> {
+    for entry in state.entries()? {
+        let name = PathBuf::from(entry?.file_name());
+        if matches!(
+            name.extension().and_then(|ext| ext.to_str()),
+            Some("preparing" | "publishing" | "published" | "cleanup")
+        ) {
+            let record: Preparation = serde_json::from_reader(state.open(name)?)?;
+            if record.sources == std::slice::from_ref(&source.existing) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn recover(
     state: &Dir,
     state_path: &Path,

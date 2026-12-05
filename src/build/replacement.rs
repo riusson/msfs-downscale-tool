@@ -1555,9 +1555,14 @@ fn with_recovery_state<T>(
     state_path: &Path,
     run: impl FnOnce(&[Root], &Dir, Option<(String, Transaction)>) -> io::Result<T>,
 ) -> io::Result<T> {
-    let sources = inventory::discover_packages(source).map_err(local)?;
     let state = Root::open(state_path, true).map_err(local)?;
-    let roots =
+    let secondary = inventory::secondary_fenix_member(source);
+    let (sources, discovery_error) = match inventory::discover_packages(source) {
+        Ok(paths) => (paths, None),
+        Err(e) if secondary => (vec![source.to_owned()], Some(e)),
+        Err(e) => return Err(local(e)),
+    };
+    let discovered =
         inventory::checked_sources(&sources, std::slice::from_ref(&state)).map_err(local)?;
     if !state.missing.as_os_str().is_empty() {
         return Err(invalid("no active replacement for this package"));
@@ -1566,14 +1571,39 @@ fn with_recovery_state<T>(
     platform::check_writable_ancestry(&state.existing, &state.dir)?;
     check_unmarked_directory(&state.dir, state_path)?;
     let _lock = lock(&state.dir, false)?;
-    let active = active(&state.dir, &roots)?;
+    let mut roots = discovered.as_slice();
+    if secondary {
+        // Earlier versions let users replace common and expansion packages independently.
+        let selected = roots
+            .iter()
+            .find(|r| {
+                r.spelling
+                    .file_name()
+                    .zip(source.file_name())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+            .ok_or_else(|| invalid("selected Fenix package is missing"))?;
+        let single = std::slice::from_ref(selected);
+        let standalone = active(&state.dir, single)?.is_some_and(|(_, record)| {
+            record.packages.len() == 1 && record.optional_member.is_none()
+        }) || staging::has_single_source(&state.dir, selected)?;
+        if standalone {
+            roots = single;
+        } else if let Some(error) = discovery_error {
+            return Err(local(error));
+        }
+    }
+    let active = active(&state.dir, roots)?;
     if let Some((_, record)) = &active {
         let paths = [state.spelling.clone(), record.backup.clone()];
         #[cfg(target_os = "linux")]
-        validate_retention(&roots, &paths, None)?;
+        validate_retention(&discovered, &paths, None)?;
         #[cfg(not(target_os = "linux"))]
-        inventory::check_disjoint(&roots, &inventory::writable_roots(&paths).map_err(local)?)
-            .map_err(local)?;
+        inventory::check_disjoint(
+            &discovered,
+            &inventory::writable_roots(&paths).map_err(local)?,
+        )
+        .map_err(local)?;
     }
-    run(&roots, &state.dir, active)
+    run(roots, &state.dir, active)
 }

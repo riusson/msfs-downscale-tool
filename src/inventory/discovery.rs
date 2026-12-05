@@ -33,20 +33,31 @@ fn member_id(name: &str) -> Option<&'static str> {
         .find(|id| id.eq_ignore_ascii_case(name))
 }
 
+pub(crate) fn secondary_fenix_member(path: &Path) -> bool {
+    matches!(
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .and_then(member_id),
+        Some(COMMON | EXPANSION)
+    )
+}
+
 /// Return source roots in the selected installation (including linked package
 /// folders). Inventory validates the manifests and layouts of these candidates.
 pub fn discover_packages(selected: &Path) -> Result<Vec<PathBuf>> {
     let selected = root_spelling(selected)?;
-    if !selected
+    let Some(selected_id) = selected
         .file_name()
-        .is_some_and(|s| s.eq_ignore_ascii_case(A320))
-    {
+        .and_then(|n| n.to_str())
+        .and_then(member_id)
+    else {
         return Ok(vec![selected]);
-    }
+    };
     let parent = selected
         .parent()
         .ok_or(InventoryError::new("missing package parent"))?;
-    let read_error = |_| InventoryError::new("cannot list sibling packages").in_package(A320);
+    let read_error =
+        |_| InventoryError::new("cannot list sibling packages").in_package(selected_id);
     let mut members = std::collections::BTreeMap::new();
     for entry in fs::read_dir(parent).map_err(read_error)? {
         let entry = entry.map_err(read_error)?;
@@ -60,7 +71,7 @@ pub fn discover_packages(selected: &Path) -> Result<Vec<PathBuf>> {
             return Err(InventoryError::new("cannot open family package directory").in_package(id));
         }
     }
-    for id in [A320, COMMON] {
+    for id in [selected_id, A320, COMMON] {
         if !members.contains_key(id) {
             return Err(InventoryError::new("required Fenix package is missing").in_package(id));
         }

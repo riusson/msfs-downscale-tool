@@ -53,6 +53,26 @@ use windows_sys::Win32::{
 #[cfg(feature = "bundled-texconv")]
 pub(super) const IMAGE: &[u8] = include_bytes!("../../target/directxtex-may2026/texconv.exe");
 
+#[cfg(feature = "bundled-texconv")]
+macro_rules! runtime_files {
+    ($($name:literal),+) => {
+        &[$(($name, include_bytes!(concat!("../../target/windows-runtime/", $name)))),+]
+    };
+}
+#[cfg(feature = "bundled-texconv")]
+const RUNTIME: &[(&str, &[u8])] = runtime_files!(
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+    "msvcp140.dll",
+    "vcomp140.dll"
+);
+#[cfg(not(feature = "bundled-texconv"))]
+const RUNTIME: &[(&str, &[u8])] = &[];
+
+pub(super) fn runtime_bytes() -> u64 {
+    RUNTIME.iter().map(|(_, image)| image.len() as u64).sum()
+}
+
 fn ok(result: i32) -> io::Result<()> {
     if result == 0 {
         Err(io::Error::last_os_error())
@@ -202,6 +222,7 @@ fn directory(path: &Path) -> io::Result<File> {
 pub(crate) struct Executable {
     path: PathBuf,
     lock: File,
+    _runtime_locks: Vec<File>,
 }
 
 pub(super) fn open_override(path: &Path) -> io::Result<File> {
@@ -242,7 +263,11 @@ impl Executable {
                 "texconv SHA-256 mismatch; use the official DirectXTex may2026 x64 release",
             ));
         }
-        Ok(Self { path, lock: file })
+        Ok(Self {
+            path,
+            lock: file,
+            _runtime_locks: Vec::new(),
+        })
     }
 
     pub(super) fn command(&self, cwd: &Path) -> Command {
@@ -472,11 +497,22 @@ impl Workspace {
         })
     }
 
-    pub(super) fn install(&self, mut source: impl Read) -> io::Result<Executable> {
+    pub(super) fn install(&self, source: impl Read) -> io::Result<Executable> {
         if self.dir.entries()?.next().transpose()?.is_some() {
             return Err(io::Error::other("converter workspace is not empty"));
         }
-        let name = "texconv.exe";
+        let mut executable = Executable::verify(self.install_file("texconv.exe", source)?)?;
+        for &(name, image) in RUNTIME {
+            let mut file = self.install_file(name, image)?;
+            if digest(&mut file)? != digest(image)? {
+                return Err(io::Error::other(format!("runtime DLL mismatch: {name}")));
+            }
+            executable._runtime_locks.push(file);
+        }
+        Ok(executable)
+    }
+
+    fn install_file(&self, name: &str, mut source: impl Read) -> io::Result<File> {
         let mut copy = self
             .dir
             .open_with(name, OpenOptions::new().write(true).create_new(true))?;
@@ -486,7 +522,7 @@ impl Workspace {
             name,
             OpenOptions::new().read(true).share_mode(FILE_SHARE_READ),
         )?;
-        Executable::verify(locked.into_std())
+        Ok(locked.into_std())
     }
 
     fn remove(&self) -> io::Result<()> {
@@ -716,7 +752,7 @@ mod tests {
         let backend = input
             .prepare(&sources, None, &install.dir, |empty, bytes| {
                 assert_eq!(empty.entries()?.count(), 0);
-                assert_eq!(bytes, IMAGE.len() as u64);
+                assert_eq!(bytes, IMAGE.len() as u64 + runtime_bytes());
                 assert_eq!(
                     File::options()
                         .write(true)
@@ -736,7 +772,18 @@ mod tests {
             unreachable!()
         };
         let path = workspace.path().to_owned();
-        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1 + RUNTIME.len());
+        for &(name, image) in RUNTIME {
+            assert_eq!(fs::read(path.join(name)).unwrap(), image);
+            assert_eq!(
+                File::options()
+                    .write(true)
+                    .open(path.join(name))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(32)
+            );
+        }
         let copy = path.join("texconv.exe");
         let copy_id = identity(&File::open(&copy).unwrap()).unwrap();
         assert_ne!(copy_id, identity(&File::open(&exe).unwrap()).unwrap());

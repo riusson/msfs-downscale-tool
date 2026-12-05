@@ -31,6 +31,26 @@ try {
     }
     Get-PinnedAsset 'texconv.exe' 'https://github.com/microsoft/DirectXTex/releases/download/may2026/texconv.exe' 'dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06'
     Get-PinnedAsset 'LICENSE' 'https://raw.githubusercontent.com/microsoft/DirectXTex/may2026/LICENSE' 'c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383'
+    # Only use release redistributables from Visual Studio, never the system DLL directory.
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (!$vs) { throw 'Visual Studio with x64 C++ build tools is required for packaging' }
+    $redistVersion = [IO.File]::ReadAllText("$vs\VC\Auxiliary\Build\Microsoft.VCRedistVersion.default.txt").Trim()
+    $runtime = [IO.Directory]::CreateDirectory((Join-Path $repo 'target/windows-runtime'))
+    foreach ($group in 'CRT', 'OpenMP') {
+        $dirs = @(Get-ChildItem -LiteralPath "$vs\VC\Redist\MSVC\$redistVersion\x64" -Directory -Filter "Microsoft.VC*.$group")
+        if ($dirs.Count -ne 1) { throw "Expected one x64 $group redistributable directory" }
+        $names = if ($group -eq 'CRT') { 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll' } else { 'vcomp140.dll' }
+        foreach ($name in $names) {
+            $dest = Join-Path $runtime.FullName $name
+            [IO.File]::Copy((Join-Path $dirs[0].FullName $name), $dest, $true)
+            $signature = Get-AuthenticodeSignature -LiteralPath $dest
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+                throw "Expected Microsoft-signed $name from the Visual Studio redistributable"
+            }
+            Write-Host "$name ($redistVersion) SHA-256: $((Get-FileHash -LiteralPath $dest).Hash)"
+        }
+    }
     if ($Gui) {
         # These workspace-level notices were omitted from the published crates.
         $notices = [IO.Directory]::CreateDirectory((Join-Path $repo 'target/windows-notices')).FullName
@@ -45,10 +65,15 @@ try {
     }
     $bin = if ($Gui) { 'msfs-downscale-gui' } else { 'msfs-downscale' }
     $features = if ($Gui) { 'gui,bundled-texconv' } else { 'bundled-texconv' }
-    cargo build --locked --release --bin $bin --features $features --target x86_64-pc-windows-msvc --target-dir target | Out-Host
+    cargo build --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-feature=+crt-static']" --locked --release --bin $bin --features $features --target x86_64-pc-windows-msvc --target-dir target | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Windows package build failed' }
     $exe = Join-Path $repo "target\x86_64-pc-windows-msvc\release\$bin.exe"
     if (![IO.File]::Exists($exe)) { throw "Missing packaged executable: $exe" }
+    $toolset = [IO.File]::ReadAllText("$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt").Trim()
+    $imports = & "$vs\VC\Tools\MSVC\$toolset\bin\Hostx64\x64\dumpbin.exe" /nologo /dependents $exe
+    if ($LASTEXITCODE -ne 0 -or $imports -match '^\s*(vcruntime|msvcp|vcomp)\d+.*\.dll\s*$') {
+        throw 'Packaged executable must start without the Visual C++ Redistributable'
+    }
     $exe
 } finally {
     Pop-Location

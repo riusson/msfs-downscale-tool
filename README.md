@@ -14,6 +14,14 @@ Downscale standalone DDS and KTX2 textures in your local MSFS 2024 add-on packag
 
 **Replace installed textures** is optional. It changes installed files after confirmation and a verified backup. See [replacement and restore](docs/development.md#desktop-interface) before using it.
 
+## What the Windows executable does
+
+The **v1.0.0 download linked above** needs the x64 Microsoft Visual C++ Redistributable installed. **New builds from this branch** include the runtime inside the `.exe`. You do not need to download DLLs, run a runtime installer or put anything in Community to start the app.
+
+Opening the app or previewing a package does not start a converter. When a build needs to resize a texture or generate mipmaps, the app unpacks Microsoft’s `texconv.exe` and its four runtime DLLs into a temporary, private folder under your Windows Local AppData (or your local user profile if Local AppData is on a network drive). It verifies the files, runs the converter there, and removes the folder when the job ends. It does not install these files into Windows or your add-on. If cleanup fails, the error shows the remaining folder’s path. A forced shutdown can also leave temporary files behind.
+
+The texture pack you chose to create and the app’s logs are separate from these temporary files. You can read about the bundled Microsoft components offline under **Third-party notices** in the app.
+
 [Build from source](docs/development.md#rust-bootstrap-linux-and-windows) · [CLI usage](docs/development.md#resolution-cap-cli) · [Release audit](docs/release-checklist.md)
 
 The [MIT licence](LICENSE) covers this project's code and documentation. Third-party components retain their own licences.

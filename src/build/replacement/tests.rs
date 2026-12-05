@@ -1260,6 +1260,39 @@ fn listed_manifest_total_uses_exact_serialized_size() {
 }
 
 #[test]
+fn common_only_backup_can_still_be_restored_without_the_a320() {
+    let f = Fixture::new();
+    let texture = texture(133, 4096, 8, 2, &[]);
+    let base = f.package("fnx-aircraft-320", &[("note.txt", b"unchanged")]);
+    let common = f.package("fnx-aircraft-a32x-common", &[("panel.ktx2", &texture)]);
+    for (path, title) in [(&base, "Fenix A320"), (&common, "Fenix A32X Common")] {
+        fs::write(path.join("manifest.json"), json!({
+            "title": title, "creator": "Fenix Simulations", "content_type": "AIRCRAFT", "package_version": "1"
+        }).to_string()).unwrap();
+    }
+    let selection = Selection {
+        source: common.clone(),
+        output: f.0.join("backup"),
+        cap: 2048,
+    };
+    let state = f.0.join("state");
+    let plan = preview(&selection, || false).unwrap();
+    apply_with_state(
+        &selection,
+        &plan.id,
+        || false,
+        |_| {},
+        &state,
+        platform::available,
+    )
+    .unwrap();
+    fs::rename(base, f.0.join("removed")).unwrap();
+    assert!(preview(&selection, || false).is_err());
+    restore_with_state(&common, || false, &state).unwrap();
+    assert_eq!(fs::read(common.join("panel.ktx2")).unwrap(), texture);
+}
+
+#[test]
 fn retire_only_a_confirmed_uninstalled_optional_member() {
     let f = Fixture::new();
     let bytes = texture(133, 4096, 8, 2, &[]);
@@ -1281,7 +1314,7 @@ fn retire_only_a_confirmed_uninstalled_optional_member() {
     let review = |source: &Path, confirm: Option<&str>| {
         retire::retirement(source, &state, confirm, &|| Ok(()))
     };
-    assert!(review(&common, None).is_err());
+    assert!(review(&common, None).is_ok());
     let r = review(&base, None).unwrap();
     fs::rename(&removed, &expansion).unwrap();
     assert!(review(&base, Some(&r.id)).is_err());
@@ -1294,7 +1327,7 @@ fn retire_only_a_confirmed_uninstalled_optional_member() {
     }
     let r = review(&base, None).unwrap();
     review(&base, Some(&r.id)).unwrap();
-    restore_with_state(&base, || false, &state).unwrap();
+    restore_with_state(&common, || false, &state).unwrap();
     for dir in [base, common] {
         assert_eq!(fs::read(dir.join("panel.ktx2")).unwrap(), bytes);
     }

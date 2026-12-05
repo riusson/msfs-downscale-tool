@@ -121,14 +121,18 @@ fn fenix_selection_builds_and_verifies_exact_family_dependencies() {
             expanded
         );
         stale_id = plan_id(&preview).to_owned();
+        let expansion = f.0.join("fnx-aircraft-319-321");
+        let selected = if expanded { &expansion } else { &common };
+        let alternate = stdout(command("preview", selected, &bundle).output().unwrap(), 0);
+        assert_eq!(plan_id(&alternate), stale_id);
         stdout(
-            command("build", &base, &bundle)
+            command("build", selected, &bundle)
                 .args(["--expect-plan", &stale_id])
                 .output()
                 .unwrap(),
             0,
         );
-        stdout(command("verify", &base, &bundle).output().unwrap(), 0);
+        stdout(command("verify", &common, &bundle).output().unwrap(), 0);
         let manifest_path = bundle.join("manifest.json");
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
@@ -161,6 +165,15 @@ fn fenix_selection_builds_and_verifies_exact_family_dependencies() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&result.stderr).contains("plan ID differs"));
+    stdout(result, 3);
+    let result = command(
+        "preview",
+        &f.0.join("fnx-aircraft-319-321"),
+        &f.0.join("after-removal"),
+    )
+    .output()
+    .unwrap();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fnx-aircraft-319-321"));
     stdout(result, 3);
 }
 

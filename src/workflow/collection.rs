@@ -237,6 +237,11 @@ fn discover_inner(
                     found.identities.insert(root.clone(), directory_id(root)?);
                 }
                 found.sources.extend(resolved.iter().cloned());
+                // In a library the A320 remains the group's stable source and output name.
+                if path != library && inventory::secondary_fenix_member(&path) {
+                    found.skipped.push(duplicate(&path));
+                    return Ok(());
+                }
                 #[cfg(target_os = "linux")]
                 let writable = resolved
                     .iter()
