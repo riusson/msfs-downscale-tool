@@ -46,8 +46,17 @@ pub(super) fn writable_retention_parent(dir: &Dir, package: &Path) -> io::Result
     use rustix::fs::{
         Access, AtFlags, Mode, OFlags, StatVfsMountFlags, accessat, fstatvfs, openat,
     };
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let parent = Dir::from_std_file(openat(dir, "..", flags, Mode::empty())?.into());
+    let path = retention_path(package);
+    // Apply syncs the parent even when the retention directory already exists.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = context(
+        openat(dir, "..", flags, Mode::empty()).map_err(Into::into),
+        &format!(
+            "cannot open parent of retention directory {}",
+            path.display()
+        ),
+    )?;
+    let parent = Dir::from_std_file(fd.into());
     if platform::volume_id(&parent)? != platform::volume_id(dir)? {
         return Err(io::Error::new(
             io::ErrorKind::CrossesDevices,
@@ -67,7 +76,6 @@ pub(super) fn writable_retention_parent(dir: &Dir, package: &Path) -> io::Result
         ));
     }
     // Apply opens this sibling beneath the held parent without crossing mounts.
-    let path = retention_path(package);
     let child = context(
         optional(directory(&parent, RETENTION)),
         &path.display().to_string(),

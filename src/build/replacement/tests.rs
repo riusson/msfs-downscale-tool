@@ -106,7 +106,7 @@ fn retention_parent_requires_the_package_and_parent_to_share_a_mount() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn retention_permissions_are_checked_where_the_next_directory_will_be_created() {
+fn retention_permissions_cover_parent_sync_and_directory_creation() {
     use std::os::unix::fs::PermissionsExt;
     if rustix::process::geteuid().is_root() {
         eprintln!("SKIP: directory permission test requires an ordinary user");
@@ -126,12 +126,17 @@ fn retention_permissions_are_checked_where_the_next_directory_will_be_created() 
     let chmod =
         |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
 
-    for mode in [None, Some(0o500), Some(0o600)] {
-        if let Some(mode) = mode {
+    for (parent_mode, child_mode) in [
+        (0o500, None),
+        (0o500, Some(0o500)),
+        (0o500, Some(0o600)),
+        (0o100, Some(0o700)),
+    ] {
+        if let Some(mode) = child_mode {
             fs::create_dir(&leaf).unwrap();
             chmod(&leaf, mode);
         }
-        chmod(&installed, 0o500);
+        chmod(&installed, parent_mode);
         let reviewed = preview(&s, || false);
         let applied = apply();
         chmod(&installed, 0o700);
@@ -143,8 +148,8 @@ fn retention_permissions_are_checked_where_the_next_directory_will_be_created() 
             );
         }
         assert!(!s.output.exists() && !state.join(format!("{id}.json")).exists());
-        assert_eq!(leaf.exists(), mode.is_some());
-        if mode.is_some() {
+        assert_eq!(leaf.exists(), child_mode.is_some());
+        if child_mode.is_some() {
             fs::remove_dir(&leaf).unwrap();
         }
     }
