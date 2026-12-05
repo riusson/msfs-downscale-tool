@@ -7,8 +7,11 @@ use crate::validation::verify_completed_with_cancel;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod collection;
+
 pub const CAPS: [u32; 4] = [4096, 2048, 1024, 512];
 
+#[derive(Clone)]
 pub struct Selection {
     pub source: PathBuf,
     pub output: PathBuf,

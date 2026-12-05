@@ -3,6 +3,10 @@
 use super::*;
 use files::file_identity;
 
+#[cfg(all(test, windows))]
+#[path = "windows_swap_test.rs"]
+mod windows_swap_test;
+
 const NEW: &str = "replacement";
 #[cfg(windows)]
 const OLD: &str = "displaced";
@@ -24,32 +28,102 @@ struct Pending {
 }
 
 #[cfg(target_os = "linux")]
+const RETENTION: &str = ".msfs-downscale-retained";
+
+#[cfg(target_os = "linux")]
 pub(super) fn retention_path(root: &Path) -> PathBuf {
-    root.with_file_name(".msfs-downscale-retained")
+    root.with_file_name(RETENTION)
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn retention(root: &Root) -> io::Result<Dir> {
-    let path = retention_path(&root.existing);
-    let parent = Root::open(
-        path.parent()
-            .ok_or_else(|| invalid("missing retention parent"))?,
-        false,
-    )
-    .map_err(local)?;
-    platform::check_writable_ancestry(&parent)?;
-    check_publish_volume(&parent.dir, &root.dir)?;
-    let dir = platform::create_or_open_child(&parent.dir, ".msfs-downscale-retained".as_ref())?;
-    let stat = rustix::fs::fstat(&dir)?;
+pub(super) fn retention_parent(root: &Root) -> io::Result<Dir> {
+    root.check_location().map_err(local)?;
+    writable_retention_parent(&root.dir, &root.existing)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn writable_retention_parent(dir: &Dir, package: &Path) -> io::Result<Dir> {
+    use rustix::fs::{
+        Access, AtFlags, Mode, OFlags, StatVfsMountFlags, accessat, fstatvfs, openat,
+    };
+    let path = retention_path(package);
+    // Apply syncs the parent even when the retention directory already exists.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = context(
+        openat(dir, "..", flags, Mode::empty()).map_err(Into::into),
+        &format!(
+            "cannot open parent of retention directory {}",
+            path.display()
+        ),
+    )?;
+    let parent = Dir::from_std_file(fd.into());
+    if platform::volume_id(&parent)? != platform::volume_id(dir)? {
+        return Err(io::Error::new(
+            io::ErrorKind::CrossesDevices,
+            format!(
+                "{}: installed replacement requires the package and its retention directory to share a mount; select the backing package folder",
+                package.display()
+            ),
+        ));
+    }
+    if fstatvfs(dir)?.f_flag.contains(StatVfsMountFlags::RDONLY) {
+        return Err(io::Error::new(
+            io::ErrorKind::ReadOnlyFilesystem,
+            format!(
+                "{}: installed replacement requires a writable mount; this view is read-only",
+                package.display()
+            ),
+        ));
+    }
+    // Apply opens this sibling beneath the held parent without crossing mounts.
+    let child = context(
+        optional(directory(&parent, RETENTION)),
+        &path.display().to_string(),
+    )?;
+    let (target, operation) = if let Some(child) = &child {
+        check_retention_owner(child, &path)?;
+        (child, "write to")
+    } else {
+        (&parent, "create")
+    };
+    context(
+        accessat(
+            target,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .map_err(Into::into),
+        &format!("cannot {operation} retention directory {}", path.display()),
+    )?;
+    Ok(parent)
+}
+
+#[cfg(target_os = "linux")]
+fn check_retention_owner(dir: &Dir, path: &Path) -> io::Result<()> {
+    let stat = rustix::fs::fstat(dir)?;
     if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
         return Err(invalid(format!(
             "retention directory must be private and user-owned: {}",
             path.display()
         )));
     }
-    sync_dir(&parent.dir)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn retention(root: &Root) -> io::Result<Dir> {
+    let parent = retention_parent(root)?;
+    let path = retention_path(&root.existing);
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| invalid("missing retention parent"))?;
+    platform::check_writable_ancestry(parent_path, &parent)?;
+    let dir = platform::create_or_open_child(&parent, RETENTION.as_ref())?;
+    check_retention_owner(&dir, &path)?;
+    sync_dir(&parent)?;
     // create_or_open_child returns O_PATH; enumeration needs a readable handle.
-    let readable = directory(&parent.dir, ".msfs-downscale-retained")?;
+    let readable = directory(&parent, RETENTION)?;
     if identity(&readable)? != identity(&dir)? {
         return Err(invalid("retention directory moved"));
     }
@@ -148,11 +222,17 @@ fn optional<T>(value: io::Result<T>) -> io::Result<Option<T>> {
 
 pub(super) struct Journal<'a> {
     pub state: &'a Dir,
+    pub state_path: &'a Path,
     pub name: String,
 }
 
 impl Journal<'_> {
+    pub(super) fn check_state(&self) -> io::Result<()> {
+        check_unmarked_directory(self.state, self.state_path)
+    }
+
     fn clear(&self) -> io::Result<()> {
+        self.check_state()?;
         self.state.remove_file(&self.name)?;
         sync_dir(self.state)
     }
@@ -200,6 +280,7 @@ impl Journal<'_> {
         after: &Content,
         check: &Check<'_>,
     ) -> io::Result<()> {
+        self.check_state()?;
         inventory::validate_virtual_path(&pending.installed_path).map_err(local)?;
         inventory::validate_virtual_path(&pending.scratch).map_err(local)?;
         if pending.scratch.contains('/') {
@@ -211,6 +292,8 @@ impl Journal<'_> {
             .rsplit_once('/')
             .unwrap_or(("", &pending.installed_path));
         let parent = directory(&root.dir, parent_path)?;
+        #[cfg(target_os = "linux")]
+        platform::check_writable_ancestry(&root.existing.join(parent_path), &parent)?;
         #[cfg(target_os = "linux")]
         let external = if pending.external {
             Some(retention(root)?)
@@ -294,6 +377,7 @@ impl Journal<'_> {
                 files::single_link(&regular(&scratch, saved)?)?;
                 #[cfg(windows)]
                 {
+                    self.check_state()?;
                     platform::rename_new(&scratch, saved.as_ref(), &parent, name.as_ref())?;
                     verified.retain(|n| n != saved);
                 }
@@ -305,6 +389,7 @@ impl Journal<'_> {
             }
             sync_dir(&parent)?;
             check()?;
+            self.check_state()?;
             if let Some(saved) = displaced.as_ref().filter(|n| verified.contains(n)) {
                 let count = files::link_count(&regular(&scratch, saved)?)?;
                 // Older Linux recovery code itself made one named retention link.
@@ -332,6 +417,7 @@ impl Journal<'_> {
                 let keep = retention(root)?;
                 if !pending.external {
                     let name = &pending.scratch;
+                    self.check_state()?;
                     match workspace.hard_link(Path::new(name).join(NEW), &keep, name) {
                         Ok(()) => (),
                         Err(e)
@@ -340,12 +426,14 @@ impl Journal<'_> {
                         Err(e) => return Err(e),
                     }
                 }
+                self.check_state()?;
                 write_record(&keep, &format!("{}.json", pending.scratch), pending)?;
                 if pending.external {
                     return Ok(true);
                 }
             }
             for name in verified {
+                self.check_state()?;
                 scratch.remove_file(name)?;
             }
             sync_dir(&scratch)?;
@@ -361,6 +449,7 @@ impl Journal<'_> {
         )?;
         drop(scratch);
         if !retained {
+            self.check_state()?;
             workspace.remove_dir(&pending.scratch)?;
             sync_dir(workspace)?;
         }
@@ -375,6 +464,7 @@ impl Journal<'_> {
         check: &Check<'_>,
         check_backup: impl FnOnce() -> io::Result<Option<File>>,
     ) -> io::Result<()> {
+        self.check_state()?;
         let (parent_path, name) = job
             .installed_path
             .rsplit_once('/')
@@ -382,9 +472,7 @@ impl Journal<'_> {
         job.root.check_location().map_err(local)?;
         let parent = directory(&job.root.dir, parent_path)?;
         #[cfg(target_os = "linux")]
-        platform::check_writable_ancestry(
-            &Root::open(&job.root.existing.join(parent_path), false).map_err(local)?,
-        )?;
+        platform::check_writable_ancestry(&job.root.existing.join(parent_path), &parent)?;
         #[cfg(target_os = "linux")]
         let workspace = retention(job.root)?;
         #[cfg(not(target_os = "linux"))]
@@ -408,6 +496,7 @@ impl Journal<'_> {
         };
         sync_dir(&scratch)?;
         sync_dir(&workspace)?;
+        self.check_state()?;
         write_record(self.state, &self.name, &pending)?;
         // From here on only verified recovery may delete contents of this directory.
         #[cfg(windows)]
@@ -426,6 +515,7 @@ impl Journal<'_> {
             return Err(invalid("installed file changed before replacement"));
         }
         pending.preparing = false;
+        self.check_state()?;
         write_record(self.state, &self.name, &pending)?;
         check()?;
         // On Windows this handle also denies writes and deletion through the exchange.
@@ -436,6 +526,7 @@ impl Journal<'_> {
             return Err(invalid("installed or recovery directory changed"));
         }
         files::single_link(&regular(&parent, name)?)?;
+        self.check_state()?;
         exchange(&parent, name, &scratch)?;
         drop(backup_file);
         sync_dir(&scratch)?;

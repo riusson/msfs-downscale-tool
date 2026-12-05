@@ -1,0 +1,242 @@
+use super::job::{Review, preview_package};
+use msfs_downscale::build::replacement;
+use msfs_downscale::workflow::{
+    Selection,
+    collection::{self, Collection},
+};
+use std::io;
+
+pub struct Batch {
+    collection: Collection,
+    replace: bool,
+    jobs: Vec<(Selection, String)>,
+    labels: Vec<String>,
+    skipped: Vec<String>,
+}
+
+pub fn preview(
+    library: &Selection,
+    replace: bool,
+    cancelled: &dyn Fn() -> bool,
+    progress: &dyn Fn(&str),
+) -> io::Result<Review> {
+    progress("Finding packages in the collection…");
+    let collection = collection::discover_for_preview(&library.source, cancelled)?;
+    let groups = collection.selection_views(library);
+    let mut batch = Batch {
+        skipped: collection
+            .skipped
+            .iter()
+            .map(|s| format!("Skipped — {s}"))
+            .collect(),
+        collection,
+        replace,
+        jobs: vec![],
+        labels: vec![],
+    };
+    let mut details = Vec::new();
+    let mut summaries = vec![];
+    let check_cancel = || {
+        if cancelled() {
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "preview cancelled",
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+    let guard = batch.collection.guard(library)?;
+    let mut check_paths = guard.preview_paths(replace);
+    for group in groups {
+        let mut views = group.into_iter();
+        let mut group_details = vec![];
+        for selection in views.by_ref() {
+            let label = selection.source.display().to_string();
+            progress(&format!("Previewing {label}…"));
+            check_cancel()?;
+            let result = check_paths(&selection)
+                .and_then(|_| preview_package(&selection, replace, cancelled));
+            check_cancel()?;
+            let review = match result {
+                Ok(review) => review,
+                Err(error) => {
+                    batch.skipped.push(format!("Skipped — {label}: {error}"));
+                    continue;
+                }
+            };
+            let label = format!("{label} [{}]", review.packages.join(", "));
+            group_details = review.rows;
+            group_details.extend(review.blockers);
+            if let Some(reason) = review.blocker {
+                batch.skipped.push(format!("Skipped — {label}: {reason}"));
+                continue;
+            }
+            summaries.push(format!(
+                "{label}\n{}\nDestination: {}",
+                review.summary,
+                selection.output.display()
+            ));
+            batch.labels.push(label);
+            batch.jobs.push((selection, review.id));
+            break;
+        }
+        details.extend(group_details);
+        batch.skipped.extend(views.map(|view| {
+            format!(
+                "Skipped — {}: duplicate package view",
+                view.source.display()
+            )
+        }));
+    }
+    drop(check_paths);
+    summaries.extend(batch.skipped.iter().cloned());
+    Ok(Review {
+        id: String::new(),
+        blocker: batch.jobs.is_empty().then(|| "No eligible packages".into()),
+        blockers: vec![],
+        packages: vec![],
+        summary: format!(
+            "{} eligible add-on groups.\n{}",
+            batch.jobs.len(),
+            summaries.join("\n")
+        ),
+        rows: details,
+        batch: Some(Box::new(batch)),
+    })
+}
+
+impl Batch {
+    pub fn run(
+        self,
+        library: &Selection,
+        cancelled: &dyn Fn() -> bool,
+        progress: &dyn Fn(&str),
+    ) -> String {
+        let result = (|| {
+            progress("Rechecking the reviewed collection and destinations…");
+            let current = collection::discover_for_preview(&library.source, cancelled)?;
+            if current != self.collection {
+                return Err(io::Error::other("collection changed; preview again"));
+            }
+            let guard = current.guard(library)?;
+            let notify = |i: usize, stage: &str| {
+                progress(&format!(
+                    "{} / {}: {} — {stage}",
+                    i + 1,
+                    self.jobs.len(),
+                    self.labels[i]
+                ))
+            };
+            if self.replace {
+                let mut check_paths = guard.preview_paths(true);
+                for (i, (selection, _)) in self.jobs.iter().enumerate() {
+                    notify(i, "Checking the reviewed replacement and destination…");
+                    if cancelled() {
+                        return Ok(vec!["Cancelled — not started".into(); self.jobs.len()]);
+                    }
+                    if let Err(error) = check_paths(selection) {
+                        let mut reports = vec![
+                            "Skipped — another group failed preflight".into();
+                            self.jobs.len()
+                        ];
+                        reports[i] = format!("Failed — {error}");
+                        return Ok(reports);
+                    }
+                }
+                return replacement::apply_collection(&guard, &self.jobs, cancelled, notify);
+            }
+            Ok(self
+                .jobs
+                .iter()
+                .enumerate()
+                .map(|(i, (selection, id))| {
+                    if cancelled() {
+                        return "Cancelled".into();
+                    }
+                    notify(i, "Building the reviewed inactive pack…");
+                    match guard.build(selection, id, |_| cancelled()) {
+                        Ok(_) => {
+                            format!("Completed — inactive pack: {}", selection.output.display())
+                        }
+                        Err(error) if cancelled() => format!("Cancelled — {error}"),
+                        Err(error) => format!("Failed — {error}"),
+                    }
+                })
+                .collect())
+        })();
+        let reports = result.unwrap_or_else(|e| {
+            let status = if cancelled() { "Cancelled" } else { "Skipped" };
+            vec![format!("{status} — collection could not start: {e}"); self.jobs.len()]
+        });
+        let mut lines: Vec<_> = self
+            .labels
+            .iter()
+            .zip(reports)
+            .map(|(label, report)| format!("{label}: {report}"))
+            .collect();
+        lines.extend(self.skipped);
+        if self.replace {
+            lines.push(
+                "To restore a group, choose its original package folder, then Restore originals."
+                    .into(),
+            );
+        }
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::Cell, fs};
+
+    #[test]
+    fn replacement_preflight_reports_the_group_and_can_cancel_before_backups() {
+        let fixture = crate::package::Fixture::new();
+        let texture = crate::ktx2::texture(133, 4096, 8, 2, &[]);
+        for package in ["library/alpha", "library/bravo"] {
+            fixture.package(package, &[("panel.ktx2", &texture)]);
+        }
+        let library = Selection {
+            source: fixture.0.join("library"),
+            output: fixture.0.join("backups"),
+            cap: 2048,
+        };
+        let review = || {
+            preview(&library, true, &|| false, &|_| {})
+                .unwrap()
+                .batch
+                .unwrap()
+        };
+        let batch = review();
+        let cancelled = Cell::new(false);
+        let report = batch.run(&library, &|| cancelled.get(), &|phase| {
+            if phase.starts_with("2 / 2") {
+                cancelled.set(true);
+            }
+        });
+        assert_eq!(report.matches(": Cancelled").count(), 2, "{report}");
+        assert!(!library.output.exists());
+
+        let batch = review();
+        let first = batch.jobs[0].0.output.clone();
+        fs::create_dir_all(&library.output).unwrap();
+        crate::tests::directory_link(&fixture.0.join("absent"), &batch.jobs[1].0.output, false);
+        let report = batch.run(&library, &|| false, &|_| {});
+        assert!(
+            report
+                .lines()
+                .any(|l| l.contains("alpha") && l.contains(": Skipped")),
+            "{report}"
+        );
+        assert!(
+            report.lines().any(|l| l.contains("bravo")
+                && l.contains(": Failed")
+                && l.contains("already exists")),
+            "{report}"
+        );
+        assert!(!first.exists());
+    }
+}

@@ -4,10 +4,10 @@ use std::{ffi::OsStr, io};
 // A Linux directory handle pins the inode, not its location. Check from the
 // filesystem root down so each checked parent protects its child's name.
 #[cfg(target_os = "linux")]
-pub(super) fn check_writable_ancestry(root: &Root) -> io::Result<()> {
+pub(super) fn check_writable_ancestry(existing: &std::path::Path, dir: &Dir) -> io::Result<()> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let ancestors = || crate::inventory::linux::Mounts::read()?.writable_ancestors(&root.existing);
+    let ancestors = || crate::inventory::linux::Mounts::read()?.writable_ancestors(existing);
     let paths = ancestors().map_err(super::local)?;
     for path in &paths {
         let mut held = openat(CWD, "/", flags, Mode::empty())?;
@@ -16,10 +16,10 @@ pub(super) fn check_writable_ancestry(root: &Root) -> io::Result<()> {
             held = openat(&held, component, flags, Mode::empty())?;
             check_writable_owner(&held)?;
         }
-        if path == &root.existing {
-            let dir = Dir::from_std_file(held.into());
-            if volume_id(&dir)? != volume_id(&root.dir)?
-                || rustix::fs::fstat(&dir)?.st_ino != rustix::fs::fstat(&root.dir)?.st_ino
+        if path == existing {
+            let checked = Dir::from_std_file(held.into());
+            if volume_id(&checked)? != volume_id(dir)?
+                || rustix::fs::fstat(&checked)?.st_ino != rustix::fs::fstat(dir)?.st_ino
             {
                 return Err(io::Error::other(
                     "writable directory changed during validation",
@@ -111,10 +111,17 @@ pub(super) fn volume_id(dir: &Dir) -> io::Result<(u32, u32, u64)> {
     Ok((stat.stx_dev_major, stat.stx_dev_minor, stat.stx_mnt_id))
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-pub(super) fn volume_id(dir: &Dir) -> io::Result<rustix::fs::Dev> {
+// Bind mounts have separate rename boundaries but draw from the same free space.
+#[cfg(unix)]
+pub(super) fn capacity_id(dir: &Dir) -> io::Result<rustix::fs::Dev> {
     Ok(rustix::fs::fstat(dir)?.st_dev)
 }
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) use capacity_id as volume_id;
+
+#[cfg(windows)]
+pub(super) use volume_id as capacity_id;
 
 #[cfg(windows)]
 pub(super) fn volume_id(dir: &Dir) -> io::Result<std::ffi::OsString> {

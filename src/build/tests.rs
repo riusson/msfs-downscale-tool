@@ -11,6 +11,26 @@ use crate::synthetic_package::Fixture;
 const TEXTURE: &str = "Textures/été.ktx2";
 const SIDECAR: &str = "Textures/été.KTX2.JSON";
 
+fn build(
+    sources: &[PathBuf],
+    approved: (u32, &str),
+    destination: &Path,
+    work: &Path,
+    load: impl FnOnce() -> io::Result<ConverterInput>,
+    checkpoint: impl Fn(BuildPhase) -> bool,
+    available: impl Fn(&Dir) -> io::Result<u64>,
+) -> io::Result<BuildReport> {
+    build_with_protected_sources(
+        (sources, None),
+        approved,
+        destination,
+        work,
+        load,
+        checkpoint,
+        available,
+    )
+}
+
 fn base(f: &Fixture) -> PathBuf {
     f.package(
         "synthetic-base",
@@ -885,7 +905,7 @@ fn root_creation_never_follows_a_redirect_after_disjointness_validation() {
     let work = alias.join("work");
     let logs = safe.join("state/logs");
     let (_, writable) =
-        prepare_roots(std::slice::from_ref(&source), &output, &work, &logs).unwrap();
+        prepare_roots(std::slice::from_ref(&source), &output, &work, &logs, None).unwrap();
     // Retarget an existing ancestor and install a link at a formerly absent component.
     #[cfg(unix)]
     fs::remove_file(&alias).unwrap();
@@ -940,6 +960,7 @@ fn all_writable_paths_reject_a_renameable_ancestor_before_creating_anything() {
             &paths[0],
             &paths[1],
             &paths[2],
+            None,
         )
         .err()
         .unwrap();
@@ -949,7 +970,9 @@ fn all_writable_paths_reject_a_renameable_ancestor_before_creating_anything() {
 
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
     let root = Root::open(&shared.join("missing/nested"), true).unwrap();
-    platform::check_writable_ancestry(&root).unwrap();
+    platform::check_writable_ancestry(&root.existing, &root.dir).unwrap();
+    let other = Root::open(&movable, true).unwrap();
+    assert!(platform::check_writable_ancestry(&root.existing, &other.dir).is_err());
     // A concurrent creator supplied an unsafe component after preflight.
     fs::create_dir(shared.join("missing")).unwrap();
     fs::set_permissions(shared.join("missing"), fs::Permissions::from_mode(0o777)).unwrap();

@@ -11,6 +11,7 @@ This is a **code-only tool**: no aircraft textures, paintkits, extracted configu
 ## Planned behaviour
 
 1. Select the add-on folder containing `manifest.json` and `layout.json`.
+   In the desktop app you can also select **Community or add-on library** to preview a collection at one cap. It follows linked packages, searches category folders, and lists skipped packages and reasons.
 2. Inventory package versions, static textures, formats, dimensions, mip chains and sidecars.
 3. Choose a resolution cap. Preview changed files, exclusions, processing method and estimated file sizes. If the package metadata does not establish where to put replacements, show the inventory and explain why an overlay cannot be built.
 4. By default, build a separate overlay in a folder named for the package and resolution cap. Alternatively, the desktop's **Replace installed textures** option backs up the entire folder of every affected package before changing installed files. See [replacement and restoration](docs/development.md#desktop-interface). Choose a backup or overlay location outside simulator-managed folders.
