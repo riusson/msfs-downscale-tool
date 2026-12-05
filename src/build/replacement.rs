@@ -133,7 +133,7 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
             if row.action == TextureAction::Blocked {
                 preview
                     .blockers
-                    .push(format!("{id}/{path}: {}", row.reason));
+                    .push(format!("{id}/{path}: {}", row.display_reason()));
             }
             if !row.action.writes_texture() {
                 continue;
@@ -142,7 +142,7 @@ fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Res
             check_target(path)?;
             preview
                 .rows
-                .push(format!("Replace {id}/{path} — {}", row.reason));
+                .push(format!("Replace {id}/{path} — {}", row.display_reason()));
             if let Some(sidecar) = &inventory.packages[id].files[path].sidecar {
                 preview.rows.push(format!("Preserve {id}/{sidecar}"));
             }

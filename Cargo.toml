@@ -8,6 +8,7 @@ default-run = "msfs-downscale"
 
 [features]
 bundled-texconv = []
+linux-encoder = []
 gui = ["dep:eframe", "dep:rfd", "dep:ashpd", "dep:futures-lite"]
 
 [[bin]]
@@ -24,6 +25,9 @@ rfd = { version = "0.15", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[dev-dependencies]
+bcdec_rs = "=0.2.1"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

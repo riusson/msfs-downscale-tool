@@ -6,14 +6,19 @@ use crate::models::{Dimensions, TextureAction};
 use cap_tempfile::{TempDir, cap_std::fs::Dir};
 use std::{fs::File, io, path::Path};
 
+#[cfg(all(target_os = "linux", feature = "linux-encoder"))]
+mod linux;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::private_temp_dir;
 
 pub(crate) const PIN: &str = "dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06";
+pub(crate) const LINUX_ID: &str = "linux-directxtex-rs-1.3.0/worker-0.1.0";
 
 pub(crate) enum ConverterInput {
+    #[cfg(all(target_os = "linux", feature = "linux-encoder"))]
+    Linux,
     #[cfg(windows)]
     Installed(File),
     #[cfg(all(windows, feature = "bundled-texconv"))]
@@ -44,6 +49,8 @@ impl ResizeSource {
 }
 
 pub(crate) enum Converter {
+    #[cfg(all(target_os = "linux", feature = "linux-encoder"))]
+    Linux(File),
     #[cfg(windows)]
     DirectXTex {
         executable: windows::Executable,
@@ -56,7 +63,22 @@ pub(crate) enum Converter {
 
 impl ConverterInput {
     pub fn detect(path: Option<&Path>) -> io::Result<Self> {
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            if path.is_some() {
+                return Err(io::Error::other(
+                    "--texconv is a Windows override; omit it and use the Linux encoder build (scripts/build-linux.sh)",
+                ));
+            }
+            #[cfg(feature = "linux-encoder")]
+            return Ok(Self::Linux);
+            #[cfg(not(feature = "linux-encoder"))]
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this build has no Linux CPU encoder; build the CLI and GUI with scripts/build-linux.sh",
+            ));
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = path;
             Err(io::Error::new(
@@ -92,6 +114,11 @@ impl ConverterInput {
         _space: impl FnOnce(&Dir, u64) -> io::Result<()>,
     ) -> io::Result<Converter> {
         match self {
+            #[cfg(all(target_os = "linux", feature = "linux-encoder"))]
+            Self::Linux => {
+                _space(_work, 0)?;
+                linux::prepare().map(Converter::Linux)
+            }
             #[cfg(test)]
             Self::Fake(fake) => {
                 _space(_work, 0)?;
@@ -129,6 +156,8 @@ impl Converter {
 
     pub(crate) fn close(self) -> io::Result<()> {
         match self {
+            #[cfg(all(target_os = "linux", feature = "linux-encoder"))]
+            Self::Linux(_) => Ok(()),
             #[cfg(test)]
             Self::Fake(_) => Ok(()),
             #[cfg(windows)]
@@ -144,6 +173,8 @@ impl Converter {
 
     pub fn id(&self) -> &'static str {
         match *self {
+            #[cfg(all(target_os = "linux", feature = "linux-encoder"))]
+            Self::Linux(_) => LINUX_ID,
             #[cfg(test)]
             Self::Fake(_) => "synthetic-test-backend",
             #[cfg(windows)]
@@ -238,6 +269,8 @@ impl Converter {
     ) -> io::Result<()> {
         let _ = (dir, surface.name, check);
         match *self {
+            #[cfg(all(target_os = "linux", feature = "linux-encoder"))]
+            Self::Linux(ref image) => linux::run(image, dir, surface, check),
             #[cfg(test)]
             Self::Fake(fake) => fake(dir, surface),
             #[cfg(windows)]
@@ -326,7 +359,7 @@ pub(crate) fn digest(mut input: impl io::Read) -> io::Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, all(target_os = "linux", feature = "linux-encoder")))]
 fn run_command(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
@@ -367,7 +400,10 @@ fn run_command(
                 break Err(e);
             }
             if start.elapsed() >= timeout {
-                break Err(io::Error::new(io::ErrorKind::TimedOut, "texconv timed out"));
+                break Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "converter timed out",
+                ));
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -388,7 +424,7 @@ fn run_command(
         let status = result?;
         if !status.success() {
             return Err(io::Error::other(format!(
-                "texconv {status}: {stdout} {stderr}"
+                "converter {status}: {stdout} {stderr}"
             )));
         }
         Ok(())

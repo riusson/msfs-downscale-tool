@@ -1,0 +1,9 @@
+[package]
+name = "msfs-linux-encoder"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+directxtex = "=1.3.0"

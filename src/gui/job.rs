@@ -94,16 +94,21 @@ impl From<Preview> for Review {
                         ..
                     } => {
                         needs_converter = true;
+                        let encoder = if cfg!(target_os = "linux") {
+                            "Linux CPU encoder"
+                        } else {
+                            "texconv"
+                        };
                         if retain_top {
                             format!(
-                                "Retain {} × {} and generate {} smaller mips",
+                                "Retain {} × {} and generate {} smaller mips with {encoder}",
                                 target.width,
                                 target.height,
                                 mip_count - 1
                             )
                         } else {
                             format!(
-                                "Resize to {} × {} with texconv ({mip_count} mips)",
+                                "Resize to {} × {} with {encoder} ({mip_count} mips)",
                                 target.width, target.height
                             )
                         }
@@ -119,7 +124,7 @@ impl From<Preview> for Review {
                     }
                     TextureAction::Blocked => "Blocked".into(),
                 };
-                let mut line = format!("{action}   ·   {id}/{path}   —   {}", row.reason);
+                let mut line = format!("{action}   ·   {id}/{path}   —   {}", row.display_reason());
                 if let Some(size) = row.payload_estimate {
                     use std::fmt::Write;
                     let _ = write!(
@@ -136,7 +141,10 @@ impl From<Preview> for Review {
             }
         }
         if needs_converter && let Err(error) = msfs_downscale::build::converter_formats(None) {
+            #[cfg(windows)]
             let reason = format!("Use the packaged Windows GUI to resize these textures. {error}");
+            #[cfg(not(windows))]
+            let reason = error.to_string();
             blocker.get_or_insert_with(|| reason.clone());
             blocked_rows.push(reason);
         }

@@ -83,7 +83,10 @@ fn replacement_stages_and_verifies_a_generated_chain_without_editing_its_sidecar
     assert!(package.writes.contains_key("panel.dds"));
     assert!(!package.writes.contains_key("panel.dds.json"));
     assert_eq!(fs::read(s.source.join("panel.dds.json")).unwrap(), sidecar);
-    #[cfg(all(windows, feature = "bundled-texconv"))]
+    #[cfg(any(
+        all(windows, feature = "bundled-texconv"),
+        all(target_os = "linux", feature = "linux-encoder")
+    ))]
     {
         let preview = preview(&s, || false).unwrap();
         assert!(preview.blockers.is_empty(), "{:?}", preview.blockers);

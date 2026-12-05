@@ -9,6 +9,7 @@ venv/
 build/
 !/src/build/
 /target/
+/linux-encoder/target/
 dist/
 coverage.xml
 .coverage

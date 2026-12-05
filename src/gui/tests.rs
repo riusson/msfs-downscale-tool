@@ -31,6 +31,8 @@ fn desktop_job_states_follow_the_reviewed_files() {
         &[
             ("a-kept.ktx2", &ktx2::texture(133, 1024, 8, 1, &[])),
             ("panel.ktx2", &ktx2::texture(133, 4096, 8, 1, &[])),
+            ("chain.ktx2", &ktx2::texture(139, 3072, 8, 2, &[])),
+            ("chain.ktx2.json", br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
             ("scenery/tile.dds", &dds::dx10(78, 1, 4096, 8, 1)),
         ],
     );
@@ -78,8 +80,15 @@ fn desktop_job_states_follow_the_reviewed_files() {
         );
     }
     assert!(resize.summary.contains("Unchanged: 1"));
+    #[cfg(target_os = "linux")]
+    assert!(resize.rows.iter().any(|r| {
+        r.contains("Retain 1536 × 4 and generate 10 smaller mips with Linux CPU encoder")
+    }));
     assert!(!output.exists());
-    #[cfg(all(windows, feature = "bundled-texconv"))]
+    #[cfg(any(
+        all(windows, feature = "bundled-texconv"),
+        all(target_os = "linux", feature = "linux-encoder")
+    ))]
     {
         assert!(resize.blocker.is_none());
         let id = resize.id.clone();
@@ -97,12 +106,17 @@ fn desktop_job_states_follow_the_reviewed_files() {
         assert_eq!(&tile[128..132], &78u32.to_le_bytes()); // BC3_UNORM_SRGB
         fs::rename(&output, parent.join("verified-resize")).unwrap();
     }
-    #[cfg(not(all(windows, feature = "bundled-texconv")))]
+    #[cfg(not(any(
+        all(windows, feature = "bundled-texconv"),
+        all(target_os = "linux", feature = "linux-encoder")
+    )))]
     assert!(
         resize
             .blockers
             .iter()
-            .any(|r| r.contains("packaged Windows GUI"))
+            .any(|r| r.contains("packaged Windows GUI")
+                || r.contains("scripts/build-linux.sh")
+                || r.contains("build this plan on Windows"))
     );
 
     f.package(
