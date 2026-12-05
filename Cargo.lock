@@ -1865,6 +1865,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "eframe",
+ "find-msvc-tools",
  "futures-lite",
  "rfd",
  "rustix 1.1.6",

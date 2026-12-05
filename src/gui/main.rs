@@ -416,8 +416,11 @@ impl eframe::App for Desktop {
 }
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("branding/app.png"))
+        .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_title(concat!("MSFS Downscale Tool v", env!("CARGO_PKG_VERSION")))
             .with_inner_size([830.0, 820.0])
             .with_min_inner_size([360.0, 320.0]),
