@@ -106,6 +106,60 @@ fn retention_parent_requires_the_package_and_parent_to_share_a_mount() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn retention_permissions_are_checked_where_the_next_directory_will_be_created() {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        eprintln!("SKIP: directory permission test requires an ordinary user");
+        return;
+    }
+
+    let f = Fixture::new();
+    let mut s = selection(&f);
+    let installed = f.0.join("installed");
+    fs::create_dir(&installed).unwrap();
+    fs::rename(&s.source, installed.join("aircraft")).unwrap();
+    s.source = installed.join("aircraft");
+    let leaf = swap::retention_path(&s.source);
+    let state = f.0.join("state");
+    let id = preview(&s, || false).unwrap().id;
+    let apply = || apply_with_state(&s, &id, || false, |_| {}, &state, platform::available);
+    let chmod =
+        |path: &Path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+
+    for mode in [None, Some(0o500), Some(0o600)] {
+        if let Some(mode) = mode {
+            fs::create_dir(&leaf).unwrap();
+            chmod(&leaf, mode);
+        }
+        chmod(&installed, 0o500);
+        let reviewed = preview(&s, || false);
+        let applied = apply();
+        chmod(&installed, 0o700);
+        for error in [reviewed.err().unwrap(), applied.unwrap_err()] {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            assert!(
+                error.to_string().contains(leaf.to_str().unwrap()),
+                "{error}"
+            );
+        }
+        assert!(!s.output.exists() && !state.join(format!("{id}.json")).exists());
+        assert_eq!(leaf.exists(), mode.is_some());
+        if mode.is_some() {
+            fs::remove_dir(&leaf).unwrap();
+        }
+    }
+
+    fs::create_dir(&leaf).unwrap();
+    chmod(&leaf, 0o700);
+    chmod(&installed, 0o500);
+    let applied = apply();
+    chmod(&installed, 0o700);
+    applied.unwrap();
+    assert!(s.output.join("BACKUP-COMPLETE").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn retention_aliases_require_the_same_backing_directory() {
     let fixture = Fixture::new();
     let roots = inventory::source_roots(&[

@@ -43,7 +43,9 @@ pub(super) fn retention_parent(root: &Root) -> io::Result<Dir> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn writable_retention_parent(dir: &Dir, package: &Path) -> io::Result<Dir> {
-    use rustix::fs::{Mode, OFlags, StatVfsMountFlags, fstatvfs, openat};
+    use rustix::fs::{
+        Access, AtFlags, Mode, OFlags, StatVfsMountFlags, accessat, fstatvfs, openat,
+    };
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let parent = Dir::from_std_file(openat(dir, "..", flags, Mode::empty())?.into());
     if platform::volume_id(&parent)? != platform::volume_id(dir)? {
@@ -66,12 +68,26 @@ pub(super) fn writable_retention_parent(dir: &Dir, package: &Path) -> io::Result
     }
     // Apply opens this sibling beneath the held parent without crossing mounts.
     let path = retention_path(package);
-    if let Some(child) = context(
+    let child = context(
         optional(directory(&parent, RETENTION)),
         &path.display().to_string(),
-    )? {
-        check_retention_owner(&child, &path)?;
-    }
+    )?;
+    let (target, operation) = if let Some(child) = &child {
+        check_retention_owner(child, &path)?;
+        (child, "write to")
+    } else {
+        (&parent, "create")
+    };
+    context(
+        accessat(
+            target,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        )
+        .map_err(Into::into),
+        &format!("cannot {operation} retention directory {}", path.display()),
+    )?;
     Ok(parent)
 }
 
