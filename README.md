@@ -14,6 +14,8 @@ Downscale standalone DDS and KTX2 textures in your local MSFS 2024 add-on packag
 
 **Replace installed textures** is optional. It changes installed files after confirmation and a verified backup. See [replacement and restore](docs/development.md#desktop-interface) before using it.
 
+Check the rules of any service you use with modified files; using this tool does not guarantee that your account will remain in good standing.
+
 [Build from source](docs/development.md#rust-bootstrap-linux-and-windows) · [CLI usage](docs/development.md#resolution-cap-cli) · [Release audit](docs/release-checklist.md)
 
 The [MIT licence](LICENSE) covers this project's code and documentation. Third-party components retain their own licences.
