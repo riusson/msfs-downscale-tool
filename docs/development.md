@@ -19,6 +19,8 @@ cargo test --locked --workspace
 
 These plain Cargo builds omit the bundled converter. Help, preview and mip-only builds need no converter; a Windows development build can use `build --texconv PATH` with the pinned version for resizing. The first build needs access to the crates in `Cargo.lock` unless they are already cached. Tests use synthetic data.
 
+Run `cargo doc --locked --no-deps --lib --open` for the shared engine's API. Start with `workflow::Selection` for preview, build and verification. See [selected package inventory](inventory.md) for path rules and platform-specific scan requirements.
+
 Before merging a PR, follow [Local checks with Podman and WinBoat](arch-winboat.md) for GUI-enabled tests on both platforms and the additional native checks for packaging or converter changes.
 
 ## Desktop interface
@@ -159,9 +161,7 @@ Progress and diagnostics go to stderr; reports and the `Plan ID:` line go to std
 
 No paid aircraft, MSFS installation, Windows converter, Wine or proprietary fixtures are required for normal development. Generate filesystem fixtures in temporary directories from format specifications; never extract a real texture to make a fixture.
 
-The scaffold tests cover the serialized models and CLI arguments. Extend the portable suite as each feature lands: generate malformed containers and mip boundaries for the parser, colliding or escaping paths for inventory, and fabricated package layouts for the planner. Test cancellation, source mutation and failed staging with the builder. When the converter interface lands, use a deterministic fake for timeout/failure/cancellation on both platforms.
-
-Use POSIX and simulated Windows-path cases. Actual junction, case-insensitive volume, long-path and GUI tests belong on Windows. Keep the shared engine buildable on Linux; check for Windows tools only when requesting the corresponding capability.
+Use synthetic packages and a fake converter for portable tests. Run native junction, volume and converter checks on Windows.
 
 ## GitHub Actions coverage
 
@@ -169,7 +169,7 @@ Hosted checks run only on manual dispatch. Pushing a commit, opening a PR or mer
 
 [Rust CI](../.github/workflows/ci.yml) runs the documented Cargo commands on fresh GitHub-hosted Ubuntu and Windows MSVC runners. The portable checkout includes only the Cargo manifests, Rust sources and synthetic tests. The job fetches the locked crates before running Cargo offline. Tests must generate their own inputs without network access or account credentials. Do not add private installs, `vendor/` or user-supplied paths to the job. The read-only checkout credential is not persisted. Only the packaging job uploads the two files listed above; never include private paths or inventories in diagnostics.
 
-On Windows, CI copies the built CLI into a synthetic directory on the runner's temporary volume and launches it through a junction using a spaced Unicode path and different filename case. Linux explicitly skips this check. This demonstrates native path lookup; it does not test source/output containment. Add native containment cases with #2, including roots aliased through junctions. UNC shares, long paths and case-sensitive Windows directories are not exercised by the scaffold.
+On Windows, CI launches the CLI through a junction using a spaced Unicode path and different filename case. This checks native path lookup. See the [native inventory checks](inventory.md#native-windows-validation) for optional share and second-volume tests.
 
 A separate Windows job builds the packaged CLI and GUI with the pinned converter, checks decoded channels and alpha using synthetic textures, and runs preview, build and verification through the GUI worker. Portable fake-backend tests do not establish native conversion or simulator compatibility.
 
@@ -188,9 +188,3 @@ On the owner's Windows machine, use a livery shipped with the aircraft to check 
 For memory comparisons, match simulator version, aircraft version, graphics texture setting, resolution, location, camera, weather/time, traffic, livery, cabin and aircraft state. Include the simulator's native texture quality options as controls. Warm loading, repeat measurements and report variability. Capture process/scene GPU memory rather than interpreting disk savings as VRAM savings.
 
 Keep raw aircraft assets and detailed extracted reports private. Publish only reviewed non-asset results if appropriate. Our earlier single screenshot readings are exploratory observations and are not acceptance evidence for this tool.
-
-## Work sequencing
-
-Start with bootstrap/contracts. Then parsing/path safety, adapters and converter interfaces can proceed in separate PRs with synthetic tests. Planning precedes transactional building; output verification follows building. CLI integrates those components. GUI/Windows packaging follow a working CLI. Release readiness requires real Windows and manual simulator evidence plus unresolved permission/licence decisions to be addressed.
-
-The GitHub issue backlog supplies the authoritative task dependencies and acceptance criteria.

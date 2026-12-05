@@ -12,6 +12,7 @@ pub mod collection;
 
 pub const CAPS: [u32; 4] = [4096, 2048, 1024, 512];
 
+/// A selection to review, not a snapshot. Package discovery runs again when building.
 #[derive(Clone)]
 pub struct Selection {
     pub source: PathBuf,
@@ -67,6 +68,8 @@ impl Selection {
         ))
     }
 
+    /// Check the proposed paths and return texture decisions without writing a pack.
+    /// A successful scan can still contain blocked rows; see [`Preview::build_blocker`].
     pub fn preview(&self, work: &Path, cancelled: impl Fn() -> bool) -> io::Result<Preview> {
         let sources = self.sources()?;
         preflight_build(&sources, &self.output, work)
@@ -108,6 +111,8 @@ impl Selection {
         })
     }
 
+    /// Build only if the fresh plan matches the ID from the user's preview.
+    /// The checkpoint receives the current phase and returns `true` to cancel.
     pub fn build(
         &self,
         work: &Path,
@@ -126,6 +131,8 @@ impl Selection {
         )
     }
 
+    /// Reconstruct the expected plan from the sources and verify the existing pack,
+    /// including full source hashes. This does not activate the pack in the simulator.
     pub fn verify(&self, cancelled: impl Fn() -> bool) -> io::Result<BuildReport> {
         let sources = self.sources()?;
         validate_roots(&sources, std::slice::from_ref(&self.output))
