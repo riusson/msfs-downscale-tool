@@ -46,6 +46,7 @@ epaint 0.33.3 @egui-mit @lyon-mit
 epaint_default_fonts 0.33.3 @egui-mit
 error-code 3.4.0 LICENSE
 fdeflate 0.3.7 LICENSE-MIT
+find-msvc-tools 0.1.16 LICENSE-MIT
 flate2 1.1.11 LICENSE-MIT
 foldhash 0.1.5 LICENSE
 form_urlencoded 1.2.3 LICENSE-MIT

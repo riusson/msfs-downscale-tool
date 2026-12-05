@@ -29,7 +29,7 @@ Initial formats are plain 2D non-supercompressed KTX2: Vulkan 133 BC1 RGBA UNORM
 
 Keep original DFD and KVD bytes when retaining the original format. Existing mip payloads must remain byte-identical after trimming. No suitable mip in conservative mode means retain with a documented exception; aggressive mode requires a supported converter or an explicit blocking error. Never silently skip above-cap textures while advertising complete aggressive coverage.
 
-The prototypes preserve single-mip originals as single-mip when resizing so native no-mipmap flags remain consistent. Any revised mip policy must account for DFD/KVD and sidecar flags and be explicitly tested.
+If a downscale would leave one mip but the sidecar requires multiple levels, generate a full chain from the selected top. Copy the top's stored compressed bytes when it already fits. Otherwise preserve the existing mip policy; within-cap textures stay unchanged.
 
 ## Converter boundary
 

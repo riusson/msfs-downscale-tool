@@ -1,14 +1,18 @@
 //! The local package workflow used by both application entry points.
 use crate::build::{BuildPhase, build_with_progress, plan_id, preflight_build};
 use crate::inventory::{discover_packages, validate_roots};
-use crate::models::{BuildReport, Inventory, Plan, TextureAction};
-use crate::planning::{PlanError, preview_aggressive, verification_snapshot};
+use crate::models::{BuildReport, Dimensions, Inventory, Plan, TextureAction};
+use crate::planning::{PlanError, preview_with_dimensions, verification_snapshot};
 use crate::validation::verify_completed_with_cancel;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub mod collection;
+
 pub const CAPS: [u32; 4] = [4096, 2048, 1024, 512];
 
+#[derive(Clone)]
 pub struct Selection {
     pub source: PathBuf,
     pub output: PathBuf,
@@ -18,11 +22,15 @@ pub struct Selection {
 pub struct Preview {
     pub plan: Plan,
     pub inventory: Inventory,
+    pub dds_dimensions: DdsDimensions,
     pub changed: usize,
     pub blocked: usize,
     pub overlay_bytes: u128,
     pub id: String,
 }
+
+/// DDS sizes observed during planning, separate from persisted V1 fingerprints.
+pub type DdsDimensions = BTreeMap<String, BTreeMap<String, Dimensions>>;
 
 impl Preview {
     pub fn build_blocker(&self) -> Option<String> {
@@ -63,7 +71,14 @@ impl Selection {
         let sources = self.sources()?;
         preflight_build(&sources, &self.output, work)
             .map_err(|e| input(format!("check source/output/work paths: {e}")))?;
-        let (plan, inventory) = preview_aggressive(&sources, self.cap, &cancelled)
+        let mut dds_dimensions = DdsDimensions::new();
+        let (plan, inventory) =
+            preview_with_dimensions(&sources, self.cap, &cancelled, |id, path, size| {
+                dds_dimensions
+                    .entry(id.into())
+                    .or_default()
+                    .insert(path.into(), size);
+            })
             .map_err(|e| self.inspection_error(e))?;
         let mut changed = 0;
         let mut blocked = 0;
@@ -85,6 +100,7 @@ impl Selection {
         Ok(Preview {
             plan,
             inventory,
+            dds_dimensions,
             changed,
             blocked,
             overlay_bytes,

@@ -1,6 +1,8 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod batch;
 mod job;
+mod log;
 #[cfg(any(test, all(windows, feature = "bundled-texconv")))]
 mod notices;
 mod page;
@@ -23,6 +25,8 @@ mod tests;
 
 use eframe::egui::{self, Color32};
 use job::{Aircraft, Outcome, Review, Task};
+use log::SessionLog;
+use msfs_downscale::models::Progress;
 use msfs_downscale::workflow::Selection;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,13 +69,22 @@ fn follow_desktop_theme(ctx: egui::Context) {
 }
 
 enum Event {
-    Progress(&'static str),
+    Progress(String, Option<Progress>),
     Finished(std::io::Result<Outcome>),
 }
 
 struct Worker {
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    updates_installed_files: bool,
+    writes: Option<Progress>,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Textures,
+    Logs,
 }
 
 struct Desktop {
@@ -79,12 +92,16 @@ struct Desktop {
     notices: Option<notices::Notices>,
     source: PathBuf,
     aircraft: Option<Aircraft>,
+    collection: bool,
     output_parent: Option<PathBuf>,
     output: PathBuf,
     cap: u32,
     replace: bool,
     worker: Option<Worker>,
     review: Option<Review>,
+    tab: Tab,
+    textures: Vec<job::PackageTextures>,
+    log: SessionLog,
     retirement: Option<String>,
     status: String,
     verified: bool,
@@ -112,12 +129,16 @@ impl Desktop {
             notices: None,
             source: PathBuf::new(),
             aircraft: None,
+            collection: false,
             output_parent: None,
             output: PathBuf::new(),
             cap: 2048,
             replace: false,
             worker: None,
             review: None,
+            tab: Tab::Overview,
+            textures: vec![],
+            log: SessionLog::default(),
             retirement: None,
             status: String::new(),
             verified: false,
@@ -140,16 +161,29 @@ impl Desktop {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let ctx = ctx.clone();
-        self.invalidate();
-        self.status = "Checking package selection…".into();
+        let updates_installed_files = matches!(task, Task::Replace(_) | Task::Restore);
+        if matches!(
+            task,
+            Task::Preview | Task::PreviewCollection(_) | Task::PreviewReplacement | Task::Aircraft
+        ) {
+            self.textures.clear();
+        }
+        self.clear_confirmation();
+        self.status = task.label().into();
+        self.log.append(&format!(
+            "{} · {} · {}",
+            self.status,
+            self.source.display(),
+            cap_label(self.cap)
+        ));
         let spawn = std::thread::Builder::new()
             .name("overlay-job".into())
             .spawn(move || {
                 let result = task.run(
                     selection,
                     || flag.load(Ordering::Relaxed),
-                    |stage| {
-                        let _ = sender.send(Event::Progress(stage));
+                    |stage, writes| {
+                        let _ = sender.send(Event::Progress(stage.to_owned(), writes));
                         ctx.request_repaint();
                     },
                 );
@@ -157,31 +191,67 @@ impl Desktop {
                 ctx.request_repaint();
             });
         match spawn {
-            Ok(_) => self.worker = Some(Worker { events, cancel }),
-            Err(error) => self.status = format!("Could not start worker: {error}"),
+            Ok(_) => {
+                self.worker = Some(Worker {
+                    events,
+                    cancel,
+                    updates_installed_files,
+                    writes: None,
+                })
+            }
+            Err(error) => {
+                self.status = format!("Could not start worker: {error}");
+                self.log.append(&self.status);
+            }
         }
     }
 
     fn receive(&mut self) {
-        let Some(worker) = &self.worker else { return };
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
         loop {
             match worker.events.try_recv() {
-                Ok(Event::Progress(stage)) => self.status = stage.into(),
+                Ok(Event::Progress(stage, writes)) => {
+                    if stage != self.status {
+                        self.log.append(&stage);
+                    }
+                    self.status = stage;
+                    worker.writes = writes;
+                }
                 Ok(Event::Finished(result)) => {
                     match result {
                         Ok(Outcome::Aircraft(aircraft)) => {
                             self.aircraft = Some(aircraft);
                             self.update_destination();
+                            self.status = "Package selected. Ready to preview.".into();
                         }
-                        Ok(Outcome::Reviewed(review)) => {
+                        Ok(Outcome::Reviewed(mut review)) => {
                             self.status = if review.blocker.is_none() {
                                 "Preview ready. No files have been written.".into()
+                            } else if review.batch.is_some() {
+                                "No eligible packages. See the skip reasons below.".into()
                             } else if review.blockers.is_empty() {
                                 "No pack needed. No supported textures need reducing at this size."
                                     .into()
                             } else {
-                                "Cannot create this pack. Resolve the blockers below and preview again.".into()
+                                "Preview blocked. Review the reasons below before applying changes."
+                                    .into()
                             };
+                            for reason in &review.blockers {
+                                self.log.append(reason);
+                            }
+                            if let Some(batch) = &review.batch {
+                                self.log.append(&review.summary);
+                                for group in &batch.ready {
+                                    self.log.append(&group.label);
+                                    self.log.append(&group.details);
+                                }
+                                for reason in &batch.skipped {
+                                    self.log.append(&format!("Skipped — {reason}"));
+                                }
+                            }
+                            self.textures = std::mem::take(&mut review.textures);
                             self.review = Some(review);
                         }
                         Ok(Outcome::Verified { report, created }) => {
@@ -206,16 +276,18 @@ impl Desktop {
                             }
                         }
                         Ok(Outcome::FinishedReplacement(message)) => self.status = message,
+                        Ok(Outcome::BatchReport(message)) => self.status = message,
                         Ok(Outcome::Retirement(review)) => {
                             self.status = review.summary;
                             self.retirement = Some(review.id);
                         }
-                        Err(error) if self.replace => {
+                        Err(error) if worker.updates_installed_files => {
                             self.status = format!(
                                 "Could not finish: {error}. If replacement was interrupted, choose Restore originals."
                             );
                         }
-                        Err(_) if worker.cancel.load(Ordering::Relaxed) => {
+                        Err(error) if worker.cancel.load(Ordering::Relaxed) => {
+                            self.log.append(&error.to_string());
                             self.status = "Cancelled.".into()
                         }
                         Err(error) => self.status = format!("Could not finish: {error}"),
@@ -231,10 +303,16 @@ impl Desktop {
                 Err(TryRecvError::Empty) => return,
             }
         }
+        self.log.append(&self.status);
         self.worker = None;
     }
 
     fn invalidate(&mut self) {
+        self.textures.clear();
+        self.clear_confirmation();
+    }
+
+    fn clear_confirmation(&mut self) {
         self.retirement = None;
         self.review = None;
         self.verified = false;
@@ -243,10 +321,22 @@ impl Desktop {
         self.blockers_page = 0;
     }
 
+    fn request_cancel(&mut self) {
+        if let Some(worker) = &self.worker
+            && !worker.cancel.swap(true, Ordering::Relaxed)
+        {
+            self.log.append("Cancellation requested.");
+        }
+    }
+
     fn update_destination(&mut self) {
         self.invalidate();
         self.output.clear();
-        if let Some(name) = self.source.file_name() {
+        let name = self.source.file_name().or_else(|| {
+            (self.collection && self.output_parent.is_some())
+                .then_some(std::ffi::OsStr::new("add-ons"))
+        });
+        if let Some(name) = name {
             let mut folder = name.to_owned();
             if self.replace {
                 folder.push("-original-backup");
@@ -274,14 +364,43 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive();
         let busy = self.worker.is_some();
-        if ctx.input(|i| i.viewport().close_requested())
-            && let Some(worker) = &self.worker
-        {
-            worker.cancel.store(true, Ordering::Relaxed);
+        if ctx.input(|i| i.viewport().close_requested()) && busy {
+            self.request_cancel();
             self.close_after_job = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if self.close_after_job && !busy {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if let Some(worker) = &self.worker {
+            let writes = worker.writes;
+            let requested = worker.cancel.load(Ordering::Relaxed);
+            egui::TopBottomPanel::bottom("job-progress").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let label = if requested { "Cancelling…" } else { "Cancel" };
+                    if ui
+                        .add_enabled(!requested, egui::Button::new(label))
+                        .clicked()
+                    {
+                        self.request_cancel();
+                    }
+                    if writes.is_none() {
+                        ui.spinner();
+                    }
+                    let status = ui.add(egui::Label::new(&self.status).truncate());
+                    ui.ctx().accesskit_node_builder(status.id, |node| {
+                        node.set_live(egui::accesskit::Live::Polite)
+                    });
+                    status.on_hover_text(&self.status);
+                });
+                if let Some(writes) = writes {
+                    let completed = writes.completed_textures;
+                    let total = writes.total_textures;
+                    ui.add(
+                        egui::ProgressBar::new(completed as f32 / total.max(1) as f32)
+                            .text(format!("{completed} / {total} textures written")),
+                    );
+                }
+            });
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             #[cfg(all(windows, feature = "bundled-texconv"))]
@@ -291,16 +410,18 @@ impl eframe::App for Desktop {
                 }
                 return;
             }
-            egui::ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .show(ui, |ui| self.page(ui));
+            self.page(ui);
         });
     }
 }
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("branding/app.png"))
+        .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
+            .with_title(concat!("MSFS Downscale Tool v", env!("CARGO_PKG_VERSION")))
             .with_inner_size([830.0, 820.0])
             .with_min_inner_size([360.0, 320.0]),
         ..Default::default()

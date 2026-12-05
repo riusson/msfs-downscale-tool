@@ -11,6 +11,26 @@ use crate::synthetic_package::Fixture;
 const TEXTURE: &str = "Textures/été.ktx2";
 const SIDECAR: &str = "Textures/été.KTX2.JSON";
 
+fn build(
+    sources: &[PathBuf],
+    approved: (u32, &str),
+    destination: &Path,
+    work: &Path,
+    load: impl FnOnce() -> io::Result<ConverterInput>,
+    checkpoint: impl Fn(BuildPhase) -> bool,
+    available: impl Fn(&Dir) -> io::Result<u64>,
+) -> io::Result<BuildReport> {
+    build_with_protected_sources(
+        (sources, None),
+        approved,
+        destination,
+        work,
+        load,
+        checkpoint,
+        available,
+    )
+}
+
 fn base(f: &Fixture) -> PathBuf {
     f.package(
         "synthetic-base",
@@ -62,6 +82,76 @@ fn legacy_dds_resize_uses_dx10_scratch_and_preserves_fourcc() {
     assert_eq!(&out[128..], &[0x5a; 32]);
     for full in [false, true] {
         validation::verify_completed(&sources, &plan, &inventory, &dest, full).unwrap();
+    }
+}
+
+#[test]
+fn generated_chains_reject_missing_levels_and_verify_copied_tops_independently() {
+    let f = Fixture::new();
+    let flags = br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#;
+    let sources = [f.package(
+        "generated",
+        &[
+            (
+                "retained.dds",
+                &crate::synthetic_dds::texture(b"BC5S", 16, 8, 2),
+            ),
+            ("retained.dds.json", flags),
+            (TEXTURE, &ktx2::texture(142, 16, 8, 2, b"\x04\0\0\0k\0v\0")),
+            (SIDECAR, flags),
+            ("resized.dds", &crate::synthetic_dds::dx10(84, 0, 16, 8, 1)),
+            ("resized.dds.json", flags),
+            ("resized.ktx2", &ktx2::texture(142, 16, 8, 1, &[])),
+            ("resized.ktx2.json", flags),
+        ],
+    )];
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let dest = f.0.join("out");
+    let run = |fake| {
+        build(
+            &sources,
+            (8, &plan_id(&plan).unwrap()),
+            &dest,
+            &f.0.join("work"),
+            || Ok(ConverterInput::Fake(fake)),
+            |_| false,
+            platform::available,
+        )
+    };
+    let err = run(|dir, surface| {
+        let mut out = dir.create("source_resized.dds")?;
+        surface.write_header(&mut out)?;
+        out.write_all(&[0x5a; 32]) // only the top
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("mip payload extent"), "{err}");
+    assert!(!dest.exists());
+    let report = run(|dir, surface| {
+        assert_eq!(surface.lengths()?, [32, 16, 16, 16]);
+        let mut out = dir.create("source_resized.dds")?;
+        surface.write_header(&mut out)?;
+        out.write_all(&[0x5a; 80])
+    })
+    .unwrap();
+    assert_eq!(report.resized_sha256.len(), 4);
+    validation::verify_completed(&sources, &plan, &inventory, &dest, true).unwrap();
+    for path in ["retained.dds", TEXTURE] {
+        let file = dest.join(path);
+        let original = fs::read(&file).unwrap();
+        let (top, lower) = if path == TEXTURE {
+            (original.len() - 32, original.len() - 80)
+        } else {
+            (128, 160)
+        };
+        assert_eq!(&original[lower..lower + 48], &[0x5a; 48]);
+        assert_ne!(&original[top..top + 32], &[0x5a; 32]);
+        let mut bad = original.clone();
+        bad[top] ^= 1;
+        fs::write(&file, bad).unwrap();
+        let err =
+            validation::verify_completed(&sources, &plan, &inventory, &dest, false).unwrap_err();
+        assert!(err.to_string().contains("differs from source"), "{err}");
+        fs::write(file, original).unwrap();
     }
 }
 
@@ -885,7 +975,7 @@ fn root_creation_never_follows_a_redirect_after_disjointness_validation() {
     let work = alias.join("work");
     let logs = safe.join("state/logs");
     let (_, writable) =
-        prepare_roots(std::slice::from_ref(&source), &output, &work, &logs).unwrap();
+        prepare_roots(std::slice::from_ref(&source), &output, &work, &logs, None).unwrap();
     // Retarget an existing ancestor and install a link at a formerly absent component.
     #[cfg(unix)]
     fs::remove_file(&alias).unwrap();
@@ -940,6 +1030,7 @@ fn all_writable_paths_reject_a_renameable_ancestor_before_creating_anything() {
             &paths[0],
             &paths[1],
             &paths[2],
+            None,
         )
         .err()
         .unwrap();
@@ -949,7 +1040,9 @@ fn all_writable_paths_reject_a_renameable_ancestor_before_creating_anything() {
 
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
     let root = Root::open(&shared.join("missing/nested"), true).unwrap();
-    platform::check_writable_ancestry(&root).unwrap();
+    platform::check_writable_ancestry(&root.existing, &root.dir).unwrap();
+    let other = Root::open(&movable, true).unwrap();
+    assert!(platform::check_writable_ancestry(&root.existing, &other.dir).is_err());
     // A concurrent creator supplied an unsafe component after preflight.
     fs::create_dir(shared.join("missing")).unwrap();
     fs::set_permissions(shared.join("missing"), fs::Permissions::from_mode(0o777)).unwrap();

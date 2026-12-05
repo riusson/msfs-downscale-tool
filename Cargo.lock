@@ -1858,13 +1858,14 @@ dependencies = [
 
 [[package]]
 name = "msfs-downscale"
-version = "0.2.0"
+version = "1.0.0"
 dependencies = [
  "ashpd",
  "cap-tempfile",
  "clap",
  "ctrlc",
  "eframe",
+ "find-msvc-tools",
  "futures-lite",
  "rfd",
  "rustix 1.1.6",

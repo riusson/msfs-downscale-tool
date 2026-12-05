@@ -39,7 +39,7 @@ Aircraft-specific Conservative profiles ([#5](https://github.com/riusson/msfs-do
 
 ## Suggested agent prompt
 
-> Implement issue #N in this repository. Read AGENTS.md, README.md and docs/architecture.md first. Check the issue's prerequisites and current PRs. Work on codex/N-short-topic. Reuse the agreed shared contracts; study reference/ only as experimental behaviour. Add meaningful synthetic tests runnable on Linux. Keep real aircraft assets out of Git, logs and CI artifacts. Explain remaining Windows/native-converter/simulator validation. Open a small reviewable PR referencing Closes #N; do not merge or publish a release.
+> Implement issue #N in this repository. Read AGENTS.md, README.md and docs/architecture.md first. Check the issue's prerequisites and current PRs. Work on codex/N-short-topic. Reuse the agreed shared contracts. Add meaningful synthetic tests runnable on Linux. Keep real aircraft assets out of Git, logs and CI artifacts. Explain remaining Windows/native-converter/simulator validation. Open a small reviewable PR referencing Closes #N; do not merge or publish a release.
 
 ## Evidence required
 

@@ -1,5 +1,7 @@
 # MSFS Downscale Tool
 
+<img src="src/gui/branding/msfs-downscale.svg" width="128" height="128" alt="Three planes getting smaller as they fly across a plum tile">
+
 A **Rust desktop app for Windows and Linux** for downscaling standalone KTX2 and DDS textures in Microsoft Flight Simulator 2024 add-ons. Pick an installed package, choose a resolution cap, preview the changes and build a local texture pack. If you enable the pack in MSFS, disable it to return to the original textures.
 
 ## What we want to achieve
@@ -11,6 +13,7 @@ This is a **code-only tool**: no aircraft textures, paintkits, extracted configu
 ## Planned behaviour
 
 1. Select the add-on folder containing `manifest.json` and `layout.json`.
+   In the desktop app you can also select **Community or add-on library** to preview a collection at one cap. It follows linked packages, searches category folders, and lists skipped packages and reasons.
 2. Inventory package versions, static textures, formats, dimensions, mip chains and sidecars.
 3. Choose a resolution cap. Preview changed files, exclusions, processing method and estimated file sizes. If the package metadata does not establish where to put replacements, show the inventory and explain why an overlay cannot be built.
 4. By default, build a separate overlay in a folder named for the package and resolution cap. Alternatively, the desktop's **Replace installed textures** option backs up the entire folder of every affected package before changing installed files. See [replacement and restoration](docs/development.md#desktop-interface). Choose a backup or overlay location outside simulator-managed folders.
@@ -21,6 +24,7 @@ Resolution caps: **4K, 2K, 1K and 512**. No upscaling and no stretching rectangu
 
 - **Resolution cap** is the only v1 policy. Downscale every supported static texture whose longest side exceeds the cap. Leave smaller and exact-cap textures unchanged. Cockpit lettering gets the same cap as exterior paint and may become harder to read.
 - Prefer existing compressed mip levels without re-encoding.
+- When a downscale would leave only one mip and the sidecar requires mipmaps, generate the smaller levels through 1×1. A fitting stored top mip stays byte-identical.
 - If an above-cap texture lacks a suitable mip and its format and metadata support resizing, the packaged Windows GUI resizes it with its pinned DirectXTex converter. Linux can preview the resize and verify the resulting pack.
 - Live instrument displays, browser UI and menu thumbnails are outside the initial static-texture scope.
 
@@ -28,9 +32,9 @@ Smaller files and estimated texture payload reductions are **not measured reside
 
 ## Status
 
-**Windows x64:** Download `msfs-downscale-gui-v0.2.0-windows-x64.exe` from the [v0.2.0 release](https://github.com/riusson/msfs-downscale-tool/releases/tag/v0.2.0). No installer, terminal or separate converter is needed. See [runtime requirements, checksum and removal](docs/development.md#portable-windows-build).
+**Windows x64:** Download `msfs-downscale-gui-v1.0.0-windows-x64.exe` from the [v1.0.0 release](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0). No installer, terminal or separate converter is needed. See [runtime requirements, checksum and removal](docs/development.md#portable-windows-build).
 
-Run `cargo run --locked --features gui --bin msfs-downscale-gui` on Windows or a Linux Wayland desktop. Choose the add-on, preview which textures will change and where the pack will go, then create the inactive pack. The [desktop and CLI workflows](docs/development.md#desktop-interface) use existing mips without MSFS installed or a converter. Both automatically discover related Fenix packages. The default cap is 2K; your original files stay unchanged. The scripts in [reference/](reference/README.md) remain experimental.
+Run `cargo run --locked --features gui --bin msfs-downscale-gui` on Windows or a Linux Wayland desktop. Choose the add-on, preview which textures will change and where the pack will go, then create the inactive pack. The [desktop and CLI workflows](docs/development.md#desktop-interface) use existing mips without MSFS installed or a converter. Both automatically discover related Fenix packages. The default cap is 2K; your original files stay unchanged.
 
 The [first milestone](docs/roadmap.md) is a 2K A350 overlay built from existing mip levels. It is complete when MSFS loads a replacement texture and disabling the overlay restores the original.
 

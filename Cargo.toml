@@ -1,14 +1,15 @@
 [package]
 name = "msfs-downscale"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 license = "MIT"
 publish = false
 default-run = "msfs-downscale"
+build = "src/gui/build-icon.rs"
 
 [features]
 bundled-texconv = []
-gui = ["dep:eframe", "dep:rfd", "dep:ashpd", "dep:futures-lite"]
+gui = ["dep:eframe", "dep:rfd", "dep:ashpd", "dep:futures-lite", "dep:find-msvc-tools"]
 
 [[bin]]
 name = "msfs-downscale-gui"
@@ -34,6 +35,9 @@ rustix = { version = "1", features = ["mount"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.11", optional = true, default-features = false, features = ["async-std"] }
 futures-lite = { version = "2", optional = true }
+
+[build-dependencies]
+find-msvc-tools = { version = "0.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 uuid = { version = "1", features = ["v4"] }

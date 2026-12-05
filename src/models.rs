@@ -98,6 +98,16 @@ pub struct Plan {
     pub packages: BTreeMap<String, BTreeMap<String, Decision>>,
 }
 
+impl Plan {
+    pub fn texture_write_count(&self) -> u64 {
+        self.packages
+            .values()
+            .flat_map(|rows| rows.values())
+            .filter(|row| row.action.writes_texture())
+            .count() as u64
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Decision {
     pub reason: String,
@@ -135,6 +145,9 @@ pub enum TextureAction {
         source_level: u32,
         target: Dimensions,
         mip_count: u32,
+        /// Generate lower levels but copy the selected source mip as the output top.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retain_top: bool,
     },
     /// No build output is possible; the decision's reason explains why.
     Blocked,
@@ -142,7 +155,7 @@ pub enum TextureAction {
     Unsupported,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Progress {
     pub schema_version: SchemaVersion,
     pub completed_textures: u64,

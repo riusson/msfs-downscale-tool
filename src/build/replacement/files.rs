@@ -71,14 +71,14 @@ fn open_entry(parent: &Dir, name: &OsStr, directory: bool) -> io::Result<File> {
     {
         use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
         let flags = if directory {
-            OFlags::DIRECTORY
+            OFlags::RDONLY | OFlags::DIRECTORY
         } else {
-            OFlags::NONBLOCK
+            OFlags::PATH
         };
         let fd = openat2(
             parent,
             name,
-            OFlags::RDONLY | flags | OFlags::CLOEXEC,
+            flags | OFlags::CLOEXEC,
             Mode::empty(),
             ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH | ResolveFlags::NO_XDEV,
         )?;
@@ -117,12 +117,17 @@ pub(super) fn directory(root: &Dir, path: &str) -> io::Result<Dir> {
 
 pub(super) fn regular(dir: &Dir, name: &str) -> io::Result<File> {
     let file = open_entry(dir, name.as_ref(), false)?;
-    if !file.metadata()?.is_file() {
-        return Err(invalid(format!("not a regular file: {name}")));
+    #[cfg(target_os = "linux")]
+    return inventory::linux::read_regular(file, name).map_err(local);
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !file.metadata()?.is_file() {
+            return Err(invalid(format!("not a regular file: {name}")));
+        }
+        #[cfg(windows)]
+        check_streams(&file)?;
+        Ok(file)
     }
-    #[cfg(windows)]
-    check_streams(&file)?;
-    Ok(file)
 }
 
 #[cfg(windows)]

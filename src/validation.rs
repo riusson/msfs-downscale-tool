@@ -449,7 +449,10 @@ fn verify_bundle<T>(
     let mut dependencies = BTreeMap::new();
     let mut minimum = None;
     let mut hints = BTreeSet::new();
-    let current_priority = plan.rule_revision == crate::planning::RULE_REVISION;
+    let current_priority = matches!(
+        plan.rule_revision.as_str(),
+        crate::planning::RULE_REVISION | "aggressive-v4"
+    );
     let mut ids = BTreeSet::new();
     for root in sources {
         let id = root
@@ -620,7 +623,13 @@ pub(crate) fn compare(
             TextureAction::RetainMipTail {
                 first_level,
                 target,
-            } => src.verify_tail(&mut dst, first_level, target, check),
+            } => src.verify_retained(&mut dst, first_level, target, None, check),
+            TextureAction::Resize {
+                source_level,
+                target,
+                mip_count,
+                retain_top: true,
+            } => src.verify_retained(&mut dst, source_level, target, Some(mip_count), check),
             TextureAction::Resize {
                 target, mip_count, ..
             } => src.verify_resize(&dst, target, mip_count),
@@ -693,8 +702,8 @@ pub fn verify_completed(
     )
 }
 
-// Older packs excluded every present DDS. Reconstruct their plan from the
-// current source snapshot, never from paths or decisions supplied by the pack.
+// V4 couldn't fill a missing required chain; v2/v3 also excluded every DDS.
+// Reconstruct from the approved snapshot, never from pack-supplied decisions.
 fn prior_plan(
     bundle: &Dir,
     nested: bool,
@@ -702,7 +711,8 @@ fn prior_plan(
     inventory: &Inventory,
 ) -> io::Result<Option<Plan>> {
     let from_current = current.rule_revision == crate::planning::RULE_REVISION;
-    if !from_current && current.rule_revision != "aggressive-v3" {
+    let with_dds = from_current || current.rule_revision == "aggressive-v4";
+    if !with_dds && current.rule_revision != "aggressive-v3" {
         return Ok(None);
     }
     let identity = if nested {
@@ -722,7 +732,10 @@ fn prior_plan(
             serde_json::from_reader::<_, Revision>(r)
         })?
         .rule_revision;
-        if !matches!(revision.as_str(), "aggressive-v2" | "aggressive-v3") {
+        if !matches!(
+            revision.as_str(),
+            "aggressive-v2" | "aggressive-v3" | "aggressive-v4"
+        ) {
             return Ok(None);
         }
         revision
@@ -757,8 +770,37 @@ fn prior_plan(
         }
         description
     };
+    let needs_new_policy = |plan: &Plan| {
+        plan.packages
+            .values()
+            .flatten()
+            .any(|(_, row)| match row.action {
+                TextureAction::Resize {
+                    retain_top: true, ..
+                } => true,
+                TextureAction::Resize {
+                    source_level: 0,
+                    mip_count,
+                    ..
+                } => mip_count > 1,
+                _ => false,
+            })
+    };
     let mut previous = current.clone();
     if from_current {
+        // A completed v4 pack could not contain a sidecar-required generation.
+        // Every other decision (including its serialized fields and reason) is unchanged.
+        previous.rule_revision = "aggressive-v4".into();
+        let matches = if nested {
+            identity == previous.rule_revision
+        } else {
+            identity == crate::build::manifest_description(&previous)?
+        };
+        if matches && !needs_new_policy(&previous) {
+            return Ok(Some(previous));
+        }
+    }
+    if with_dds {
         for (id, rows) in &mut previous.packages {
             for (path, row) in rows {
                 if inventory
@@ -775,6 +817,9 @@ fn prior_plan(
                 }
             }
         }
+    }
+    if needs_new_policy(&previous) {
+        return Ok(None);
     }
     for version in ["aggressive-v3", "aggressive-v2"] {
         if version == "aggressive-v2"

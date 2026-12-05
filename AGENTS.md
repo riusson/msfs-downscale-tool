@@ -50,4 +50,4 @@ Run checks relevant to your changes and report what could not be tested. Never m
 
 ## Reference code
 
-`reference/` contains experimental Python scripts and original synthetic tests. Use them as behavioural references for Rust; do not carry their installation-specific defaults into production. No existing source-version rule constitutes ongoing compatibility approval.
+The [historical Python prototypes, rules and synthetic tests](https://github.com/riusson/msfs-downscale-tool/tree/7e8bf870f7847012c35ba7bbc3357b0136c937e7/reference) are archived for design reference. They are not supported tools; do not carry their installation-specific defaults into production. No historical source-version rule constitutes ongoing compatibility approval.
