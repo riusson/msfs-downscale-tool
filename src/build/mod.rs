@@ -6,7 +6,9 @@ use crate::converter::{Converter, ConverterInput, ResizeSource};
 use crate::formats::dds::Dds;
 use crate::formats::ktx2::Ktx2;
 use crate::inventory::{self, InventoryError, Root};
-use crate::models::{BuildReport, FileKind, Inventory, Plan, SourceFile, TextureAction};
+use crate::models::{
+    BuildReport, FileKind, Inventory, Plan, Progress, SCHEMA_VERSION, SourceFile, TextureAction,
+};
 use crate::planning::snapshot_from_roots;
 use crate::validation;
 use crate::workflow::collection::Guard;
@@ -576,7 +578,7 @@ pub(crate) fn build_in_collection(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum BuildPhase {
     CheckingPlan,
-    Staging,
+    Staging(Progress),
     Verifying,
     CheckingSourceStamp,
     BeforePublish,
@@ -657,7 +659,20 @@ fn build_with_protected_sources(
         converter =
             Some(load().map_err(|e| io::Error::new(e.kind(), format!("blocked: {path}: {e}")))?);
     }
-    check(BuildPhase::Staging)?;
+    let total_textures = fresh
+        .packages
+        .values()
+        .flat_map(|rows| rows.values())
+        .filter(|row| row.action.writes_texture())
+        .count() as u64;
+    let staging = |completed_textures| {
+        check(BuildPhase::Staging(Progress {
+            schema_version: SCHEMA_VERSION,
+            completed_textures,
+            total_textures,
+        }))
+    };
+    staging(0)?;
     recheck_roots()?;
     let _backup_guard = replacement::guard_overlay(protected_roots, &writable, true, protected)?;
     let work = materialize(&work_root)?;
@@ -709,7 +724,7 @@ fn build_with_protected_sources(
             &output,
             &stage,
             converter.as_ref(),
-            || check(BuildPhase::Staging),
+            staging,
         )?;
         manifest["total_package_size"] = total.to_string().into();
         if !resized.is_empty() {
@@ -821,7 +836,7 @@ fn write_textures(
     output: &Dir,
     stage: &Dir,
     converter: Option<&Converter>,
-    check: impl Fn() -> io::Result<()>,
+    check: impl Fn(u64) -> io::Result<()>,
 ) -> io::Result<(u64, BTreeMap<String, String>)> {
     let (layout, resized) =
         stage_textures(sources, fresh, inventory, output, stage, converter, check)?;
@@ -837,10 +852,11 @@ fn stage_textures<'a>(
     output: &Dir,
     stage: &Dir,
     converter: Option<&Converter>,
-    check: impl Fn() -> io::Result<()>,
+    checkpoint: impl Fn(u64) -> io::Result<()>,
 ) -> io::Result<(Vec<LayoutEntry<'a>>, BTreeMap<String, String>)> {
     let mut resized = BTreeMap::new();
     let mut layout = Vec::new();
+    let mut completed = 0;
     for source in sources {
         let id = source_id(source).map_err(local)?;
         let package = inventory
@@ -851,6 +867,7 @@ fn stage_textures<'a>(
             if !row.action.writes_texture() {
                 continue;
             }
+            let check = || checkpoint(completed);
             check()?;
             let item = stage_file(source, output, path, |input, file| match row.action {
                 TextureAction::RetainMipTail { first_level, .. } => {
@@ -880,6 +897,8 @@ fn stage_textures<'a>(
                     Ok(())
                 })?);
             }
+            completed += 1;
+            checkpoint(completed)?;
         }
     }
     layout.sort_unstable_by_key(|e| e.path);

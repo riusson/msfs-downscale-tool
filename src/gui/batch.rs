@@ -1,5 +1,6 @@
-use super::job::{Review, preview_package};
+use super::job::{Review, overlay_checkpoint, preview_package};
 use msfs_downscale::build::replacement;
+use msfs_downscale::models::Progress;
 use msfs_downscale::workflow::{
     Selection,
     collection::{self, Collection},
@@ -112,8 +113,9 @@ impl Batch {
         self,
         library: &Selection,
         cancelled: &dyn Fn() -> bool,
-        progress: &dyn Fn(&str),
+        report: &dyn Fn(&str, Option<Progress>),
     ) -> String {
+        let progress = |label: &str| report(label, None);
         let result = (|| {
             progress("Rechecking the reviewed collection and destinations…");
             let current = collection::discover_for_preview(&library.source, cancelled)?;
@@ -121,18 +123,25 @@ impl Batch {
                 return Err(io::Error::other("collection changed; preview again"));
             }
             let guard = current.guard(library)?;
-            let notify = |i: usize, stage: &str| {
-                progress(&format!(
-                    "{} / {}: {} — {stage}",
-                    i + 1,
-                    self.jobs.len(),
-                    self.labels[i]
-                ))
+            let notify = |i: usize, stage: &str, writes| {
+                report(
+                    &format!(
+                        "{} / {}: {stage} — {}",
+                        i + 1,
+                        self.jobs.len(),
+                        self.labels[i]
+                    ),
+                    writes,
+                )
             };
             if self.replace {
                 let mut check_paths = guard.preview_paths(true);
                 for (i, (selection, _)) in self.jobs.iter().enumerate() {
-                    notify(i, "Checking the reviewed replacement and destination…");
+                    notify(
+                        i,
+                        "Checking the reviewed replacement and destination…",
+                        None,
+                    );
                     if cancelled() {
                         return Ok(vec!["Cancelled — not started".into(); self.jobs.len()]);
                     }
@@ -145,7 +154,9 @@ impl Batch {
                         return Ok(reports);
                     }
                 }
-                return replacement::apply_collection(&guard, &self.jobs, cancelled, notify);
+                return replacement::apply_collection(&guard, &self.jobs, cancelled, |i, stage| {
+                    notify(i, stage, None)
+                });
             }
             Ok(self
                 .jobs
@@ -155,8 +166,12 @@ impl Batch {
                     if cancelled() {
                         return "Cancelled".into();
                     }
-                    notify(i, "Building the reviewed inactive pack…");
-                    match guard.build(selection, id, |_| cancelled()) {
+                    notify(i, "Building the reviewed inactive pack…", None);
+                    match guard.build(
+                        selection,
+                        id,
+                        overlay_checkpoint(cancelled, |stage, writes| notify(i, stage, writes)),
+                    ) {
                         Ok(_) => {
                             format!("Completed — inactive pack: {}", selection.output.display())
                         }
@@ -212,7 +227,7 @@ mod tests {
         };
         let batch = review();
         let cancelled = Cell::new(false);
-        let report = batch.run(&library, &|| cancelled.get(), &|phase| {
+        let report = batch.run(&library, &|| cancelled.get(), &|phase, _| {
             if phase.starts_with("2 / 2") {
                 cancelled.set(true);
             }
@@ -224,7 +239,7 @@ mod tests {
         let first = batch.jobs[0].0.output.clone();
         fs::create_dir_all(&library.output).unwrap();
         crate::tests::directory_link(&fixture.0.join("absent"), &batch.jobs[1].0.output, false);
-        let report = batch.run(&library, &|| false, &|_| {});
+        let report = batch.run(&library, &|| false, &|_, _| {});
         assert!(
             report
                 .lines()

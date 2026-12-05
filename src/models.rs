@@ -145,7 +145,7 @@ pub enum TextureAction {
     Unsupported,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Progress {
     pub schema_version: SchemaVersion,
     pub completed_textures: u64,

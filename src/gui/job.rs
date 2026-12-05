@@ -1,5 +1,5 @@
 use msfs_downscale::build::BuildPhase;
-use msfs_downscale::models::{BuildReport, TextureAction};
+use msfs_downscale::models::{BuildReport, Progress, TextureAction};
 use msfs_downscale::workflow::{Preview, Selection};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -200,13 +200,38 @@ pub fn preview_package(
     })
 }
 
+pub(super) fn overlay_checkpoint(
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(&str, Option<Progress>),
+) -> impl Fn(BuildPhase) -> bool {
+    let last = Cell::new(None);
+    move |phase| {
+        if last.replace(Some(phase)) != Some(phase) {
+            let (label, writes) = match phase {
+                BuildPhase::CheckingPlan => {
+                    ("Checking the reviewed plan against current sources…", None)
+                }
+                BuildPhase::Staging(writes) => {
+                    ("Writing the inactive overlay in staging…", Some(writes))
+                }
+                BuildPhase::Verifying => ("Verifying staged files and source hashes…", None),
+                BuildPhase::CheckingSourceStamp => ("Checking sources for changes…", None),
+                BuildPhase::BeforePublish => ("Publishing the verified bundle…", None),
+            };
+            progress(label, writes);
+        }
+        cancelled()
+    }
+}
+
 impl Task {
     pub fn run(
         self,
         selection: Selection,
         cancelled: impl Fn() -> bool,
-        progress: impl Fn(&str),
+        report: impl Fn(&str, Option<Progress>),
     ) -> io::Result<Outcome> {
+        let progress = |label: &str| report(label, None);
         let work = selection.output.with_file_name(".msfs-downscale-staging");
         match self {
             Self::PreviewCollection(replace) => {
@@ -214,7 +239,7 @@ impl Task {
                     .map(Outcome::Reviewed)
             }
             Self::RunCollection(batch) => Ok(Outcome::BatchReport(
-                batch.run(&selection, &cancelled, &progress),
+                batch.run(&selection, &cancelled, &report),
             )),
             Self::ReviewRetirement => {
                 msfs_downscale::build::replacement::review_retirement(&selection.source, cancelled)
@@ -277,30 +302,12 @@ impl Task {
                 }
                 Ok(Outcome::Reviewed(review))
             }
-            Self::Build(id) => {
-                let last = Cell::new(None);
-                selection
-                    .build(&work, &id, None, |phase| {
-                        if last.replace(Some(phase)) != Some(phase) {
-                            progress(match phase {
-                                BuildPhase::CheckingPlan => {
-                                    "Checking the reviewed plan against current sources…"
-                                }
-                                BuildPhase::Staging => "Writing the inactive overlay in staging…",
-                                BuildPhase::Verifying => {
-                                    "Verifying staged files and source hashes…"
-                                }
-                                BuildPhase::CheckingSourceStamp => "Checking sources for changes…",
-                                BuildPhase::BeforePublish => "Publishing the verified bundle…",
-                            });
-                        }
-                        cancelled()
-                    })
-                    .map(|report| Outcome::Verified {
-                        report,
-                        created: true,
-                    })
-            }
+            Self::Build(id) => selection
+                .build(&work, &id, None, overlay_checkpoint(cancelled, report))
+                .map(|report| Outcome::Verified {
+                    report,
+                    created: true,
+                }),
             Self::Verify => {
                 progress("Verifying the existing bundle against current sources and full hashes…");
                 selection.verify(cancelled).map(|report| Outcome::Verified {

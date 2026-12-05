@@ -24,6 +24,7 @@ mod tests;
 
 use eframe::egui::{self, Color32};
 use job::{Aircraft, Outcome, Review, Task};
+use msfs_downscale::models::Progress;
 use msfs_downscale::workflow::Selection;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,7 +67,7 @@ fn follow_desktop_theme(ctx: egui::Context) {
 }
 
 enum Event {
-    Progress(String),
+    Progress(String, Option<Progress>),
     Finished(std::io::Result<Outcome>),
 }
 
@@ -74,6 +75,7 @@ struct Worker {
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
     updates_installed_files: bool,
+    writes: Option<Progress>,
 }
 
 struct Desktop {
@@ -153,8 +155,8 @@ impl Desktop {
                 let result = task.run(
                     selection,
                     || flag.load(Ordering::Relaxed),
-                    |stage| {
-                        let _ = sender.send(Event::Progress(stage.to_owned()));
+                    |stage, writes| {
+                        let _ = sender.send(Event::Progress(stage.to_owned(), writes));
                         ctx.request_repaint();
                     },
                 );
@@ -167,6 +169,7 @@ impl Desktop {
                     events,
                     cancel,
                     updates_installed_files,
+                    writes: None,
                 })
             }
             Err(error) => self.status = format!("Could not start worker: {error}"),
@@ -174,10 +177,15 @@ impl Desktop {
     }
 
     fn receive(&mut self) {
-        let Some(worker) = &self.worker else { return };
+        let Some(worker) = &mut self.worker else {
+            return;
+        };
         loop {
             match worker.events.try_recv() {
-                Ok(Event::Progress(stage)) => self.status = stage,
+                Ok(Event::Progress(stage, writes)) => {
+                    self.status = stage;
+                    worker.writes = writes;
+                }
                 Ok(Event::Finished(result)) => {
                     match result {
                         Ok(Outcome::Aircraft(aircraft)) => {
@@ -300,6 +308,36 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if self.close_after_job && !busy {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if let Some(worker) = &self.worker {
+            egui::TopBottomPanel::bottom("job-progress").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let requested = worker.cancel.load(Ordering::Relaxed);
+                    let label = if requested { "Cancelling…" } else { "Cancel" };
+                    if ui
+                        .add_enabled(!requested, egui::Button::new(label))
+                        .clicked()
+                    {
+                        worker.cancel.store(true, Ordering::Relaxed);
+                    }
+                    if worker.writes.is_none() {
+                        ui.spinner();
+                    }
+                    let status = ui.add(egui::Label::new(&self.status).truncate());
+                    ui.ctx().accesskit_node_builder(status.id, |node| {
+                        node.set_live(egui::accesskit::Live::Polite)
+                    });
+                    status.on_hover_text(&self.status);
+                });
+                if let Some(writes) = worker.writes {
+                    let completed = writes.completed_textures;
+                    let total = writes.total_textures;
+                    ui.add(
+                        egui::ProgressBar::new(completed as f32 / total.max(1) as f32)
+                            .text(format!("{completed} / {total} textures written")),
+                    );
+                }
+            });
         }
         egui::CentralPanel::default().show(ctx, |ui| {
             #[cfg(all(windows, feature = "bundled-texconv"))]
