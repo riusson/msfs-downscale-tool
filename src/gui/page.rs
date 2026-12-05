@@ -1,7 +1,6 @@
 use super::{Desktop, Task, accent, cap_label};
 use eframe::egui::{self, Color32, RichText, Ui};
 use msfs_downscale::workflow::CAPS;
-use std::sync::atomic::Ordering;
 
 fn section(ui: &mut Ui, heading: &str, content: impl FnOnce(&mut Ui)) {
     ui.add_space(12.0);
@@ -136,7 +135,7 @@ impl Desktop {
                     self.output_parent = Some(dir);
                     self.update_destination();
                 }
-                if !self.status.is_empty() {
+                if !busy && !self.status.is_empty() {
                     ui.add_space(4.0);
                     let status = ui.strong(&self.status);
                     ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
@@ -154,15 +153,8 @@ impl Desktop {
                         ui.collapsing("Show file details", |ui| file_rows(ui, &review.rows, &mut self.details_page));
                     }
                 }
-                if let Some(worker) = &self.worker {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spinner();
-                        let requested = worker.cancel.load(Ordering::Relaxed);
-                        if primary(ui, !requested, if requested { "Cancelling…" } else { "Cancel" }) {
-                            worker.cancel.store(true, Ordering::Relaxed);
-                        }
-                    });
-                } else if self.verified {
+                if busy { return; }
+                if self.verified {
                     ui.strong("Enable this pack");
                     ui.label("Close MSFS. Keep the original add-on enabled and disable competing texture packs. Enable the overlay folder containing manifest.json, then restart MSFS.");
                     ui.strong("Return to original textures");

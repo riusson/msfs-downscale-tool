@@ -36,6 +36,12 @@ For a Windows GUI that can also resize textures, run `./scripts/package-windows.
 3. Select **Preview changes**. The GUI shows a new folder beside the selected aircraft, for example `inibuilds-aircraft-a350-downscaled-textures-2K`. Changing the aircraft or size updates the destination. If the parent folder is read-only or the pack already exists, use **Change save location…** to choose another parent. Review the counts, compressed payload estimate, blockers and destination. Expand **Show file details** to inspect individual decisions.
 4. Select **Create texture pack**. The builder checks that the source still matches the preview, verifies the files in staging, then publishes a new, inactive pack. It never writes to the original aircraft. The separate `.msfs-downscale-staging` folder beside the destination is not installable.
 
+The job phase and **Cancel** stay at the bottom of the window while you scroll.
+When creating an inactive pack, the bar counts completed texture writes for
+that pack. Sidecars and unchanged textures do not increment the count.
+Verification follows the last write; wait for **Pack created and verified**
+before using the output.
+
 To check a saved pack, choose the original aircraft and size, then **Verify an existing pack…** and select its folder. No MSFS installation or converter is needed for existing mips. See [manual activation and rollback](#resolution-cap-cli) below.
 
 **Collections:** Select **Choose Community or add-on library…**, then choose the cap and preview. Community includes its linked add-ons; a custom library also includes packages stored under category folders. Discovery stops at package roots and processes each related group once. Preview explains skips and shows file decisions and a separate destination per group. Choose a save location outside the collection and simulator-managed folders. **Create all reviewed inactive packs** does not change sources or Community links. The final report lists each group and the locations of completed packs; a failure in one overlay does not invalidate already completed packs.

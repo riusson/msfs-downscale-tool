@@ -99,12 +99,12 @@ fn fenix_batch_tries_the_next_view_and_confirms_only_the_reviewed_one() {
     mount_bind(&variant, &original).unwrap();
     for (batch, replace) in [(overlay, false), (replace, true)] {
         review(replace, "z");
-        let report = batch.run(&library, &|| false, &|_| {});
+        let report = batch.run(&library, &|| false, &|_, _| {});
         assert!(!report.contains("Completed —"), "{report}");
     }
     unmount(&original, UnmountFlags::empty()).unwrap();
     mount_bind(&variant, &nested).unwrap();
-    let report = review(true, "a").run(&library, &|| false, &|_| {});
+    let report = review(true, "a").run(&library, &|| false, &|_, _| {});
     assert_eq!(report.matches("Completed — backup:").count(), 1, "{report}");
     assert_ne!(fs::read(original.join("0.ktx2")).unwrap(), big);
     assert_eq!(fs::read(nested.join("0.ktx2")).unwrap(), big);
@@ -190,7 +190,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     let s = sel(&library, "redirected-state");
     let batch = review(&s, false);
     let redirected = Cell::new(false);
-    let report = batch.run(&s, &|| false, &|phase| {
+    let report = batch.run(&s, &|| false, &|phase, _| {
         if phase.contains("Building the reviewed inactive pack") && !redirected.replace(true) {
             directory_link(&category, &state, true);
         }
@@ -207,7 +207,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
 
     for (source, dest) in [(&community, "linked-packs"), (&library, "library-packs")] {
         let s = sel(source, dest);
-        let report = review(&s, false).run(&s, &|| false, &|_| {});
+        let report = review(&s, false).run(&s, &|| false, &|_, _| {});
         assert_eq!(
             report.matches("Completed — inactive pack").count(),
             2,
@@ -271,7 +271,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
         );
     }
     for confirmed in [overlay_review, replacement_review] {
-        let report = confirmed.run(&outside, &|| false, &|_| {});
+        let report = confirmed.run(&outside, &|| false, &|_, _| {});
         assert!(
             !report.contains("Completed") && report.contains("overlap"),
             "{report}"
@@ -279,7 +279,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
         assert_eq!(fs::read_dir(&category).unwrap().count(), 0);
     }
     let cancel = Cell::new(false);
-    let report = review(&s, false).run(&s, &|| cancel.get(), &|msg| {
+    let report = review(&s, false).run(&s, &|| cancel.get(), &|msg, _| {
         if msg.starts_with("2 / 2") {
             cancel.set(true);
         }
@@ -293,7 +293,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
 
     let s = sel(&community, "failed-backups");
     let injected = Cell::new(false);
-    let report = review(&s, true).run(&s, &|| false, &|msg| {
+    let report = review(&s, true).run(&s, &|| false, &|msg, _| {
         if msg.starts_with("2 / 2") && msg.contains("Verifying published full-folder backup") {
             for entry in fs::read_dir(&s.output).unwrap().flatten() {
                 let unlisted = entry.path().join("originals/bravo/unlisted.txt");
@@ -309,7 +309,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
         assert_eq!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
     }
     let s = sel(&community, "verified-backups");
-    let report = review(&s, true).run(&s, &|| false, &|_| {});
+    let report = review(&s, true).run(&s, &|| false, &|_, _| {});
     assert_eq!(report.matches("Completed — backup:").count(), 2, "{report}");
     for root in [&first, &second] {
         assert_ne!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
@@ -328,7 +328,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     }
     let s = sel(&community, "interrupted-replacement");
     let stop = Cell::new(false);
-    let report = review(&s, true).run(&s, &|| stop.get(), &|msg| {
+    let report = review(&s, true).run(&s, &|| stop.get(), &|msg, _| {
         if msg.starts_with("2 / 2")
             && msg.contains("Checking the published backup and installed targets")
         {
@@ -386,7 +386,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     }
     directory_link(&retained, &library.join("backup-alias"), true);
     let s = sel(&library, "after-restore");
-    let report = review(&s, true).run(&s, &|| false, &|_| {});
+    let report = review(&s, true).run(&s, &|| false, &|_, _| {});
     assert_eq!(report.matches("Completed — backup:").count(), 2, "{report}");
     assert!(report.contains("inside backup"), "{report}");
     assert_eq!(fs::read(retained.join("same.ktx2")).unwrap(), bytes);
@@ -410,7 +410,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
         review
             .batch
             .unwrap()
-            .run(&s, &|| false, &|_| {})
+            .run(&s, &|| false, &|_, _| {})
             .contains("Completed")
     );
     let found = msfs_downscale::workflow::collection::discover(&renamed, || false).unwrap();
@@ -423,7 +423,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
         review
             .batch
             .unwrap()
-            .run(&s, &|| false, &|_| {})
+            .run(&s, &|| false, &|_, _| {})
             .contains("Completed")
     );
     replacement::restore(&link, || false).unwrap();
@@ -432,7 +432,7 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     let s = sel(&renamed, "retarget-backups");
     let review = batch::preview(&s, true, &|| false, &|_| {}).unwrap();
     let retargeted = Cell::new(false);
-    let report = review.batch.unwrap().run(&s, &|| false, &|phase| {
+    let report = review.batch.unwrap().run(&s, &|| false, &|phase, _| {
         if phase.contains("Preflight passed") && !retargeted.replace(true) {
             #[cfg(windows)]
             fs::remove_dir(&link).unwrap();
@@ -496,6 +496,7 @@ fn cancelled_preview_does_not_prompt_to_restore_installed_files() {
             events,
             cancel: Arc::new(AtomicBool::new(true)),
             updates_installed_files,
+            writes: None,
         });
         sender
             .send(Event::Finished(Err(std::io::ErrorKind::Interrupted.into())))
@@ -596,6 +597,8 @@ fn desktop_job_states_follow_the_reviewed_files() {
         "Aircraft été/test-aircraft",
         &[
             ("panel.ktx2", &ktx2::texture(133, 4096, 8, 2, &[])),
+            ("panel.ktx2.json", b"{}"),
+            ("a-kept.ktx2", &ktx2::texture(133, 1024, 8, 1, &[])),
             ("scenery/tile.dds", &dds::texture(b"DXT1", 4096, 8, 2)),
         ],
     );
@@ -603,17 +606,32 @@ fn desktop_job_states_follow_the_reviewed_files() {
     let ready = desktop.review.as_ref().unwrap();
     assert!(ready.blocker.is_none());
     let id = ready.id.clone();
-    let cancel = Cell::new(false);
-    let result = Task::Build(id.clone()).run(
-        Selection {
-            source: source.clone(),
-            output: output.clone(),
-            cap: 2048,
-        },
-        || cancel.get(),
-        |stage| cancel.set(stage.starts_with("Verifying")),
-    );
-    assert!(result.is_err() && cancel.get() && !output.exists());
+    for stop_after_first_write in [true, false] {
+        let cancel = Cell::new(false);
+        let counts = std::cell::RefCell::new(Vec::new());
+        let result = Task::Build(id.clone()).run(
+            Selection {
+                source: source.clone(),
+                output: output.clone(),
+                cap: 2048,
+            },
+            || cancel.get(),
+            |stage, writes| {
+                if let Some(writes) = writes {
+                    assert_eq!(writes.total_textures, 2);
+                    counts.borrow_mut().push(writes.completed_textures);
+                    cancel.set(stop_after_first_write && writes.completed_textures == 1);
+                } else if stage.starts_with("Verifying") {
+                    assert_eq!(*counts.borrow(), [0, 1, 2]);
+                    cancel.set(true);
+                }
+            },
+        );
+        assert!(result.is_err() && cancel.get() && !output.exists());
+        if stop_after_first_write {
+            assert_eq!(counts.into_inner(), [0, 1]);
+        }
+    }
     fs::write(
         source.join("manifest.json"),
         br#"{"package_version":"2.0"}"#,

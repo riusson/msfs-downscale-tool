@@ -1030,7 +1030,7 @@ fn stage_package(
         output,
         output,
         converter,
-        check,
+        |_| check(),
     )?;
     let mut layout = read_json(root, "layout.json", &info.files["layout.json"])?;
     let rows = layout
