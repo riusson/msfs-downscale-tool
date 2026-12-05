@@ -181,6 +181,24 @@ fn fenix_selection_builds_and_verifies_exact_family_dependencies() {
 fn verifies_legacy_common_only_overlay_against_the_explicit_source() {
     use msfs_downscale::{build::build_aggressive, planning::preview_aggressive};
     let f = Fixture::new();
+    const CHILD: &str = "MSFS_TEST_LEGACY_OVERLAY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let state = f.0.join("app-state");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "verifies_legacy_common_only_overlay_against_the_explicit_source",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_STATE_HOME", &state)
+            .env("LOCALAPPDATA", &state)
+            .output()
+            .unwrap();
+        stdout(output, 0);
+        assert!(state.join("msfs-downscale/logs").is_dir());
+        return;
+    }
     let common = fenix_member(
         &f,
         "fnx-aircraft-a32x-common",

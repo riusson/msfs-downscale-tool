@@ -1316,12 +1316,24 @@ fn legacy_preparation_protects_siblings_even_without_the_base_package() {
         assert!(!destination.exists() && intent.exists() && workspace.exists());
         assert_eq!(fs::read(expansion.join("keep.txt")).unwrap(), b"untouched");
     }
+    let review = retire::retirement(&common, &state, None, &|| Ok(())).unwrap();
+    assert!(review.summary.contains("overlap"), "{}", review.summary);
+    let staged = workspace.join("package/originals/fnx-aircraft-a32x-common/panel.ktx2");
+    let original = fs::read(&staged).unwrap();
+    let pending = fs::read(&intent).unwrap();
+    retire::retirement(&common, &state, Some(&review.id), &|| Ok(())).unwrap();
+    let archived = state.join(format!("{}.archived-preparation", review.id));
+    assert_eq!(fs::read(archived).unwrap(), pending);
+    assert!(!intent.exists() && !destination.exists());
+    assert_eq!(fs::read(staged).unwrap(), original);
+    assert_eq!(fs::read(expansion.join("keep.txt")).unwrap(), b"untouched");
+
+    // Exercise a separate pending cleanup with the same staged files.
     record["destination"] = safe_destination;
     let staging = workspace.parent().unwrap();
     let nested = sibling.existing.join("old-staging");
     let preparing = intent.with_extension("preparing");
     fs::rename(staging, &nested).unwrap();
-    fs::rename(&intent, &preparing).unwrap();
     record["parent"] = json!(nested);
     fs::write(&preparing, record.to_string()).unwrap();
     let err = restore_with_state(&common, || false, &state).err().unwrap();

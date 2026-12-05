@@ -119,7 +119,7 @@ pub(super) fn retirement(
     with_recovery_state(source, state_path, |roots, discovered, state, active| {
         let Some((name, mut record)) = active else {
             return staging::archive_unverified_preparation(
-                source, roots, discovered, state, reviewed, check,
+                source, roots, discovered, state, state_path, reviewed, check,
             );
         };
         let name = name.as_str();

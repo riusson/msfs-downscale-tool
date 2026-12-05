@@ -65,7 +65,7 @@ pub(super) struct Cleanup {
 impl Cleanup {
     pub(super) fn verify_published(&self, roots: &[Root], check: &Check<'_>) -> io::Result<()> {
         self.record
-            .check_publication(roots, false, None, None, check)
+            .check_publication(roots, None, false, None, check)
     }
 
     pub(super) fn finish<T>(
@@ -256,8 +256,8 @@ impl Preparation {
     fn check_publication(
         &self,
         roots: &[Root],
-        pending_rename: bool,
-        recovery_state: Option<(&Dir, &Path)>,
+        pending_rename: Option<(&Dir, &Path)>,
+        recover: bool,
         protected: Option<&Guard<'_>>,
         check: &Check<'_>,
     ) -> io::Result<()> {
@@ -294,15 +294,14 @@ impl Preparation {
         if parent.existing != parent_path || identity(&parent.dir)? != dest.parent_id {
             return Err(invalid("backup destination parent was replaced"));
         }
-        if pending_rename && !dir_entry_exists(&parent.dir, Path::new(name))? {
+        if let Some((state, state_path)) = pending_rename
+            && !dir_entry_exists(&parent.dir, Path::new(name))?
+        {
             let work = self.open_work(roots, protected)?;
             let child = self.open_child(&work.dir)?;
             let package = directory(&child, "package")?;
             verify(&package)?;
             check_backup_destination(&dest.path)?;
-            let Some((state, state_path)) = recovery_state else {
-                return Ok(());
-            };
             let writable =
                 prepare_writable_roots(roots, &dest.path, &self.parent, state_path, protected)?;
             let writes = [
@@ -313,6 +312,9 @@ impl Preparation {
             #[cfg(target_os = "linux")]
             validate_retention(roots, &writes, protected)?;
             protect_backups(state, &writes, roots)?;
+            if !recover {
+                return Ok(());
+            }
             platform::publish(&child, package, &parent.dir, name.as_ref(), || {
                 check()?;
                 let [target, stage, records] = &writable;
@@ -331,7 +333,7 @@ impl Preparation {
         if identity(&directory(&parent.dir, name)?)? != self.backup_id {
             return Err(invalid("published backup moved during verification"));
         }
-        if recovery_state.is_some() {
+        if recover {
             sync_dir(&parent.dir)?;
         }
         Ok(())
@@ -423,6 +425,7 @@ pub(super) fn archive_unverified_preparation(
     roots: &[Root],
     discovered: &[Root],
     state: &Dir,
+    state_path: &Path,
     reviewed: Option<&str>,
     check: &Check<'_>,
 ) -> io::Result<Retirement> {
@@ -454,8 +457,10 @@ pub(super) fn archive_unverified_preparation(
         }
         let reason = match record.check_publication(
             discovered,
-            name.extension().is_some_and(|ext| ext == "publishing"),
-            None,
+            name.extension()
+                .is_some_and(|ext| ext == "publishing")
+                .then_some((state, state_path)),
+            false,
             None,
             check,
         ) {
@@ -685,8 +690,10 @@ pub(super) fn recover(
                 context(
                     record.check_publication(
                         discovered,
-                        name.extension().is_some_and(|ext| ext == "publishing"),
-                        Some((state, state_path)),
+                        name.extension()
+                            .is_some_and(|ext| ext == "publishing")
+                            .then_some((state, state_path)),
+                        true,
                         protected,
                         check,
                     ),
