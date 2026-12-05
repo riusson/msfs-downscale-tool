@@ -199,7 +199,7 @@ impl From<Preview> for Review {
             blockers: blocked_rows,
             packages,
             summary: format!(
-                "Textures reduced: {}     Unchanged: {kept}     Excluded: {excluded}     Blocked: {}\n{}Estimated texture payload: {} bytes (excluding metadata and sidecars).",
+                "Planned reductions: {}\nUnchanged: {kept}  ·  Excluded: {excluded}  ·  Blocked: {}\n{}Estimated texture payload: {} bytes (excluding metadata and sidecars).",
                 preview.changed,
                 preview.blocked,
                 if reasons.is_empty() {
@@ -240,7 +240,7 @@ pub fn preview_package(
         batch: None,
         id: p.id,
         summary: format!(
-            "Textures to replace: {}. Full backup: {} bytes. Staging: approximately {} bytes. Converter scratch: approximately {} bytes.{}",
+            "Textures to replace: {}\nFull backup: {} bytes\nStaging: approximately {} bytes\nConverter scratch: approximately {} bytes{}",
             plan.texture_write_count(),
             p.backup_bytes,
             p.staging_bytes,

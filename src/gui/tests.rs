@@ -82,15 +82,14 @@ fn fenix_batch_tries_the_next_view_and_confirms_only_the_reviewed_one() {
         let review = batch::preview(&library, replace, &|| false, &|_| {}).unwrap();
         let expected = library.source.join(category).join(names[0]);
         assert!(review.textures.iter().all(|p| p.skip_reason.is_none()));
+        let batch = review.batch.unwrap();
+        assert_eq!(batch.ready.len(), 1);
         assert!(
-            review.summary.starts_with(&format!(
-                "1 eligible add-on groups.\n{} [",
-                expected.display()
-            )),
-            "{}",
-            review.summary
+            batch.ready[0]
+                .label
+                .starts_with(&format!("{} [", expected.display()))
         );
-        review.batch.unwrap()
+        batch
     };
     let overlay = review(false, "a");
     let replace = review(true, "a");
@@ -176,14 +175,10 @@ fn desktop_collection_build_backup_barrier_and_restore() {
             "{}",
             r.summary
         );
-        assert!(
-            r.summary.contains("Skipped")
-                && r.summary.contains("bad")
-                && r.summary.contains("duplicate"),
-            "{}",
-            r.summary
-        );
-        assert!(!r.summary.contains("must-not-scan"));
+        let skipped = &r.batch.as_ref().unwrap().skipped;
+        assert!(skipped.iter().any(|s| s.contains("bad")));
+        assert!(skipped.iter().any(|s| s.contains("duplicate")));
+        assert!(!skipped.iter().any(|s| s.contains("must-not-scan")));
         assert!(r.textures.iter().any(|p| p.name.starts_with("bravo — ")
             && p.rows.iter().any(|r| r.starts_with("same.ktx2\n"))));
         r.batch.unwrap()
@@ -240,7 +235,15 @@ fn desktop_collection_build_backup_barrier_and_restore() {
             );
         }
         let again = batch::preview(&s, false, &|| false, &|_| {}).unwrap();
-        assert!(again.blocker.is_some() && again.summary.contains("already exists"));
+        assert!(
+            again.blocker.is_some()
+                && again
+                    .batch
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("already exists"))
+        );
         for root in [&first, &second] {
             assert_eq!(fs::read(root.join("same.ktx2")).unwrap(), bytes);
         }
@@ -261,7 +264,12 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     for replace in [false, true] {
         let r = batch::preview(&s, replace, &|| false, &|_| {}).unwrap();
         assert!(
-            r.blocker.is_some() && r.summary.contains("overlap"),
+            r.blocker.is_some()
+                && r.batch
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("overlap")),
             "{}",
             r.summary
         );
@@ -280,7 +288,12 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     for replace in [false, true] {
         let r = batch::preview(&outside, replace, &|| false, &|_| {}).unwrap();
         assert!(
-            r.blocker.is_some() && r.summary.contains("overlap"),
+            r.blocker.is_some()
+                && r.batch
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("overlap")),
             "{}",
             r.summary
         );
@@ -357,8 +370,11 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     assert!(
         remaining.summary.contains("1 eligible")
             && remaining
-                .summary
-                .contains("restore the existing replacement"),
+                .batch
+                .unwrap()
+                .skipped
+                .iter()
+                .any(|s| s.contains("restore the existing replacement")),
         "{}",
         remaining.summary
     );
@@ -394,7 +410,13 @@ fn desktop_collection_build_backup_barrier_and_restore() {
     for replace in [false, true] {
         let review = batch::preview(&staging, replace, &|| false, &|_| {}).unwrap();
         assert!(
-            review.blocker.is_some() && review.summary.contains("backup"),
+            review.blocker.is_some()
+                && review
+                    .batch
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|s| s.contains("backup")),
             "{}",
             review.summary
         );
@@ -541,6 +563,17 @@ fn collection_texture_pages_include_empty_packages_and_keep_duplicate_paths_sepa
     };
     for replace in [true, false] {
         let review = batch::preview(&library, replace, &|| false, &|_| {}).unwrap();
+        let batch = review.batch.as_ref().unwrap();
+        assert_eq!(
+            batch
+                .ready
+                .iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "bravo"]
+        );
+        assert_eq!(batch.skipped.len(), 2);
+        assert!(batch.skipped.iter().any(|s| s.contains("broken.dds")));
         assert_eq!(review.textures.len(), 4, "{}", review.summary);
         for id in ["alpha", "bravo", "empty", "blocked"] {
             let package = review

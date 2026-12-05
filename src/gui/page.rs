@@ -28,10 +28,16 @@ fn primary(ui: &mut Ui, enabled: bool, label: &str) -> bool {
 }
 
 fn file_rows(ui: &mut Ui, rows: &[String], page: &mut usize) {
+    paged_rows(ui, rows, page, |ui, row| {
+        ui.label(row);
+    });
+}
+
+fn paged_rows<T>(ui: &mut Ui, rows: &[T], page: &mut usize, row_ui: impl Fn(&mut Ui, &T)) {
     const PER_PAGE: usize = 12;
     let start = *page * PER_PAGE;
     for row in rows.iter().skip(start).take(PER_PAGE) {
-        ui.label(row);
+        row_ui(ui, row);
     }
     if rows.len() > PER_PAGE {
         ui.horizontal_wrapped(|ui| {
@@ -52,6 +58,51 @@ fn file_rows(ui: &mut Ui, rows: &[String], page: &mut usize) {
             {
                 *page += 1;
             }
+        });
+    }
+}
+
+fn result_heading(ui: &Ui, ready: bool) -> RichText {
+    if ready {
+        RichText::new("✓ Ready to downscale")
+            .strong()
+            .color(accent(ui.visuals().dark_mode))
+    } else {
+        RichText::new("— Not downscaled")
+            .strong()
+            .color(ui.visuals().strong_text_color())
+    }
+}
+
+fn collection_results(ui: &mut Ui, batch: &mut super::batch::Batch) {
+    if !batch.ready.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(result_heading(ui, true));
+            ui.label(format!("({})", batch.ready.len()));
+        });
+    }
+    paged_rows(ui, &batch.ready, &mut batch.ready_page, |ui, group| {
+        egui::CollapsingHeader::new(&group.name)
+            .id_salt(&group.label)
+            .show(ui, |ui| {
+                ui.label(&group.label);
+                ui.label(&group.details);
+            });
+    });
+    if !batch.skipped.is_empty() {
+        ui.add_space(6.0);
+        ui.separator();
+        egui::CollapsingHeader::new(
+            RichText::new(format!("— Not downscaled ({})", batch.skipped.len())).strong(),
+        )
+        .id_salt(("skipped-preview-entries", batch.ready.is_empty()))
+        .default_open(batch.ready.is_empty())
+        .show(ui, |ui| {
+            ui.label("These packages or paths will be left alone.");
+            paged_rows(ui, &batch.skipped, &mut batch.skipped_page, |ui, reason| {
+                ui.separator();
+                ui.label(reason);
+            });
         });
     }
 }
@@ -209,18 +260,31 @@ impl Desktop {
                     let status = ui.strong(&self.status);
                     ui.ctx().accesskit_node_builder(status.id, |node| node.set_live(egui::accesskit::Live::Polite));
                 }
-                if let Some(review) = &self.review {
-                    ui.label(&review.summary);
+                if let Some(review) = &mut self.review {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.heading("Preview results");
+                    if let Some(batch) = &mut review.batch {
+                        collection_results(ui, batch);
+                    } else {
+                        ui.label(result_heading(ui, review.blocker.is_none()));
+                        ui.add_space(4.0);
+                        for line in review.summary.lines() {
+                            ui.label(line);
+                        }
+                    }
                     let names: Vec<_> = review.packages.iter().map(|id| self.aircraft.as_ref()
                         .and_then(|a| a.packages.get(id)).unwrap_or(id).as_str()).collect();
                     if !names.is_empty() { ui.label(format!("Included in this preview: {}", names.join(", "))); }
                     if !review.blockers.is_empty() {
-                        ui.strong("Build blockers");
+                        ui.add_space(4.0);
+                        ui.strong("⚠ Build blockers");
                         file_rows(ui, &review.blockers, &mut self.blockers_page);
                     }
                     if !review.rows.is_empty() {
                         ui.collapsing("Reviewed file operations and exclusions", |ui| file_rows(ui, &review.rows, &mut self.details_page));
                     }
+                    ui.add_space(6.0);
                     if ui.button("Browse reviewed textures").clicked() { self.tab = Tab::Textures; }
                 }
                 if busy { return; }

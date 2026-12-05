@@ -241,8 +241,15 @@ impl Desktop {
                             for reason in &review.blockers {
                                 self.log.append(reason);
                             }
-                            if review.batch.is_some() {
+                            if let Some(batch) = &review.batch {
                                 self.log.append(&review.summary);
+                                for group in &batch.ready {
+                                    self.log.append(&group.label);
+                                    self.log.append(&group.details);
+                                }
+                                for reason in &batch.skipped {
+                                    self.log.append(&format!("Skipped — {reason}"));
+                                }
                             }
                             self.textures = std::mem::take(&mut review.textures);
                             self.review = Some(review);
