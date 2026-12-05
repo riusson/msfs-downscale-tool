@@ -557,11 +557,12 @@ impl<R: Read + Seek> Ktx2<R> {
     }
 
     /// Compare parsed levels by logical index, independently of writer offsets and padding.
-    pub(crate) fn verify_tail(
+    pub(crate) fn verify_retained(
         &mut self,
         output: &mut Ktx2<impl Read + Seek>,
         first: u32,
         target: Dimensions,
+        generated_chain: Option<u32>,
         check: &impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
         let tail = self
@@ -576,7 +577,11 @@ impl<R: Read + Seek> Ktx2<R> {
         {
             return Err(invalid("retained dimensions differ from plan or source"));
         }
-        if tail.len() != output.levels.len() {
+        if let Some(count) = generated_chain {
+            if tail.len() != 1 || output.texture.mip_count != count {
+                return Err(invalid("generated mip count differs from plan"));
+            }
+        } else if tail.len() != output.levels.len() {
             return Err(invalid("retained mip count differs from source tail"));
         }
         if self.dfd != output.dfd {

@@ -414,7 +414,7 @@ impl<R: Read + Seek> Dds<R> {
         check: &impl Fn() -> io::Result<()>,
     ) -> io::Result<()> {
         use crate::models::TextureAction;
-        let (target, count) = match *action {
+        let (target, count, retained_bytes) = match *action {
             TextureAction::RetainMipTail {
                 first_level,
                 target,
@@ -423,11 +423,28 @@ impl<R: Read + Seek> Dds<R> {
                 if target != self.level_size(first_level) {
                     return Err(invalid("DDS retained dimensions differ from source"));
                 }
-                (target, self.surface.count - first_level)
+                (
+                    target,
+                    self.surface.count - first_level,
+                    self.lengths[first_level as usize..].iter().sum(),
+                )
             }
             TextureAction::Resize {
-                target, mip_count, ..
-            } => (target, mip_count),
+                target,
+                mip_count,
+                source_level,
+                retain_top,
+            } => {
+                let mut retained = 0;
+                if retain_top {
+                    self.seek_level(source_level)?;
+                    if target != self.level_size(source_level) {
+                        return Err(invalid("DDS retained dimensions differ from source"));
+                    }
+                    retained = self.lengths[source_level as usize];
+                }
+                (target, mip_count, retained)
+            }
             _ => return Err(invalid("unexpected DDS replacement method")),
         };
         if self.output_header(Surface {
@@ -440,8 +457,8 @@ impl<R: Read + Seek> Dds<R> {
                 "DDS output format, dimensions, mip count or metadata differ",
             ));
         }
-        if matches!(action, TextureAction::RetainMipTail { .. }) {
-            let mut left = output.lengths.iter().sum::<u64>();
+        if retained_bytes > 0 {
+            let mut left = retained_bytes;
             let mut expected = [0; 8192];
             let mut actual = [0; 8192];
             while left != 0 {

@@ -91,12 +91,26 @@ impl From<Preview> for Review {
                     TextureAction::RetainMipTail { target, .. } => {
                         format!("Change to {} × {}", target.width, target.height)
                     }
-                    TextureAction::Resize { target, .. } => {
+                    TextureAction::Resize {
+                        target,
+                        mip_count,
+                        retain_top,
+                        ..
+                    } => {
                         needs_converter = true;
-                        format!(
-                            "Resize to {} × {} with texconv",
-                            target.width, target.height
-                        )
+                        if retain_top {
+                            format!(
+                                "Retain {} × {} and generate {} smaller mips",
+                                target.width,
+                                target.height,
+                                mip_count - 1
+                            )
+                        } else {
+                            format!(
+                                "Resize to {} × {} with texconv ({mip_count} mips)",
+                                target.width, target.height
+                            )
+                        }
                     }
                     TextureAction::Keep { .. } => {
                         kept += 1;

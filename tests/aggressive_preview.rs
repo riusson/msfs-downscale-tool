@@ -48,7 +48,7 @@ fn uncatalogued_package_applies_2k_cap_to_unknown_and_cockpit_textures() {
     assert_eq!(plan.schema_version, SchemaVersion::V1);
     assert_eq!(plan.mode, Mode::Aggressive);
     assert_eq!(plan.max_dimension, 2048);
-    assert_eq!(plan.rule_revision, "aggressive-v4");
+    assert_eq!(plan.rule_revision, "aggressive-v5");
     let rows = &plan.packages["unlisted-aircraft"];
     assert_eq!(rows.len(), 4);
     assert_eq!(rows["textures/000.ktx2"].action, retain(1, 2048, 2048));
@@ -81,17 +81,26 @@ fn last_retained_level_must_agree_with_preserved_metadata() {
             ("t.ktx2", &two),
             ("T.KTX2.JSON", flagged),
             ("opaque.ktx2", &ktx2::texture(133, 1024, 4, 2, embedded)),
-            ("bad.ktx2", &two),
-            ("bad.ktx2.json", br#"{"Flags":false}"#),
+            ("textures/bad.ktx2", &two),
+            ("textures/BAD.KTX2.JSON", br#"{"Flags":false}"#),
         ],
     )];
     let plan = plan_aggressive(&blocked, 512).unwrap();
+    assert!(matches!(
+        plan.packages["blocked"]["t.ktx2"].action,
+        TextureAction::Resize {
+            retain_top: true,
+            ..
+        }
+    ));
     let dest = f.0.join("bundle");
     let work = f.0.join("work");
     for (path, reason) in [
-        ("t.ktx2", "FL_BITMAP_MIPMAP"),
         ("opaque.ktx2", "ASOBO_flags"),
-        ("bad.ktx2", "invalid sidecar"),
+        (
+            "textures/bad.ktx2",
+            "textures/BAD.KTX2.JSON: cannot check single-level mip policy: invalid sidecar flags",
+        ),
     ] {
         let row = &plan.packages["blocked"][path];
         assert_eq!(row.action, TextureAction::Blocked);
@@ -117,6 +126,67 @@ fn last_retained_level_must_agree_with_preserved_metadata() {
             .written_textures,
         2
     );
+}
+
+#[test]
+fn required_mips_use_actual_fitting_dimensions_or_resize_at_every_cap() {
+    let flagged = br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#;
+    for cap in [4096u32, 2048, 1024, 512] {
+        let f = Installation::new();
+        let width = 3 * cap / 2;
+        let two = ktx2::texture(142, width, 24, 2, &[]);
+        let roots = [f.package(
+            "synthetic",
+            &[
+                ("retained.ktx2", &two),
+                ("retained.ktx2.json", flagged),
+                ("single.dds", &dds::dx10(84, 0, width, 24, 1)),
+                ("single.dds.json", flagged),
+                ("tail.ktx2", &ktx2::texture(142, width, 24, 3, &[])),
+                ("tail.ktx2.json", flagged),
+                ("keep.dds", &dds::dx10(84, 0, cap, 4, 1)),
+                ("keep.dds.json", flagged),
+                ("ambiguous.dds", &dds::texture(b"DXT5", width, 24, 2)),
+                ("ambiguous.dds.json", flagged),
+            ],
+        )];
+        let plan = plan_aggressive(&roots, cap).unwrap();
+        let rows = &plan.packages["synthetic"];
+        for (path, w, h, source_level, retain_top) in [
+            ("retained.ktx2", width / 2, 12, 1, true),
+            ("single.dds", cap, 16, 0, false),
+        ] {
+            let mip_count = w.ilog2() + 1;
+            assert_eq!(
+                rows[path].action,
+                TextureAction::Resize {
+                    target: Dimensions {
+                        width: w,
+                        height: h
+                    },
+                    source_level,
+                    retain_top,
+                    mip_count
+                }
+            );
+            let bytes: u64 = (0..mip_count)
+                .map(|i| u64::from((w >> i).max(1).div_ceil(4) * (h >> i).max(1).div_ceil(4) * 16))
+                .sum();
+            let estimate = rows[path].payload_estimate.as_ref().unwrap();
+            assert_eq!(estimate.result_payload_bytes, bytes);
+            assert_eq!(estimate.overlay_payload_bytes, bytes);
+            assert_eq!(
+                estimate.resize_input_bytes,
+                Some(u64::from(
+                    (width >> source_level) / 4 * (24 >> source_level) / 4 * 16
+                ))
+            );
+        }
+        assert_eq!(rows["tail.ktx2"].action, retain(1, width / 2, 12));
+        assert_eq!(rows["keep.dds"].action, keep(cap, 4));
+        assert_eq!(rows["ambiguous.dds"].action, TextureAction::Blocked);
+        assert!(rows["ambiguous.dds"].reason.contains("linear or sRGB"));
+    }
 }
 
 #[test]
@@ -260,6 +330,7 @@ fn dds_block_alignment_applies_only_to_the_top_level_of_changed_outputs() {
                 height: 4,
             },
             mip_count: 1,
+            retain_top: false,
         }
     );
     assert_eq!(rows["keep.dds"].action, keep(15, 11));
@@ -306,7 +377,8 @@ fn missing_mips_resize_corruption_blocks_and_unsupported_inputs_are_excluded() {
                     width: 7,
                     height: 4
                 },
-                mip_count
+                mip_count,
+                retain_top: false,
             }
         );
     }

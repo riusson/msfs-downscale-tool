@@ -619,6 +619,89 @@ fn single_apply_rechecks_state_before_lock_activation_and_installed_swap() {
 }
 
 #[test]
+fn replacement_stages_and_verifies_a_generated_chain_without_editing_its_sidecar() {
+    let f = Fixture::new();
+    let sidecar = br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#;
+    let s = Selection {
+        source: f.package(
+            "aircraft",
+            &[
+                (
+                    "panel.dds",
+                    &crate::synthetic_dds::texture(b"BC5S", 1536, 16, 2),
+                ),
+                ("panel.dds.json", sidecar),
+            ],
+        ),
+        output: f.0.join("backup"),
+        cap: 1024,
+    };
+    let state = f.0.join("state");
+    let (roots, _) = paths(&s, &state).unwrap();
+    let mut reviewed = review(&roots, &s.output, s.cap, &|| Ok(())).unwrap();
+    assert!(
+        reviewed
+            .preview
+            .rows
+            .iter()
+            .any(|r| r.contains("generate smaller levels"))
+    );
+    assert!(reviewed.preview.converter_bytes > 0);
+    let output = cap_tempfile::tempdir(cap_tempfile::ambient_authority()).unwrap();
+    let converter = Converter::Fake(|dir, surface| {
+        let mut out = dir.create("source_resized.dds")?;
+        surface.write_header(&mut out)?;
+        for bytes in surface.lengths()? {
+            out.write_all(&vec![0x5a; bytes as usize])?;
+        }
+        Ok(())
+    });
+    let package = reviewed.transaction.packages.get_mut("aircraft").unwrap();
+    stage_package(
+        &roots[0],
+        &reviewed.plan,
+        &reviewed.inventory,
+        &output,
+        Some(&converter),
+        &|| Ok(()),
+        package,
+    )
+    .unwrap();
+    let staged = output.read("panel.dds").unwrap();
+    let source = fs::read(s.source.join("panel.dds")).unwrap();
+    let top_bytes = 768 / 4 * 2 * 16;
+    assert_eq!(staged[28], 10);
+    assert_eq!(
+        &staged[128..128 + top_bytes],
+        &source[source.len() - top_bytes..]
+    );
+    assert_eq!(staged.last(), Some(&0x5a));
+    assert!(package.writes.contains_key("panel.dds"));
+    assert!(!package.writes.contains_key("panel.dds.json"));
+    assert_eq!(fs::read(s.source.join("panel.dds.json")).unwrap(), sidecar);
+    #[cfg(all(windows, feature = "bundled-texconv"))]
+    {
+        let preview = preview(&s, || false).unwrap();
+        assert!(preview.blockers.is_empty(), "{:?}", preview.blockers);
+        apply_with_state(
+            &s,
+            &preview.id,
+            || false,
+            |_| {},
+            &state,
+            platform::available,
+        )
+        .unwrap();
+        let installed = fs::read(s.source.join("panel.dds")).unwrap();
+        assert_eq!(&installed[..128 + top_bytes], &staged[..128 + top_bytes]);
+        assert_eq!(installed.len(), staged.len());
+        assert_eq!(fs::read(s.source.join("panel.dds.json")).unwrap(), sidecar);
+        restore_with_state(&s.source, || false, &state).unwrap();
+        assert_eq!(fs::read(s.source.join("panel.dds")).unwrap(), source);
+    }
+}
+
+#[test]
 fn backup_and_recovery_follow_the_reviewed_folders_and_file_hashes() {
     let f = Fixture::new();
     let mut s = selection(&f);

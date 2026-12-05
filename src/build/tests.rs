@@ -86,6 +86,76 @@ fn legacy_dds_resize_uses_dx10_scratch_and_preserves_fourcc() {
 }
 
 #[test]
+fn generated_chains_reject_missing_levels_and_verify_copied_tops_independently() {
+    let f = Fixture::new();
+    let flags = br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#;
+    let sources = [f.package(
+        "generated",
+        &[
+            (
+                "retained.dds",
+                &crate::synthetic_dds::texture(b"BC5S", 16, 8, 2),
+            ),
+            ("retained.dds.json", flags),
+            (TEXTURE, &ktx2::texture(142, 16, 8, 2, b"\x04\0\0\0k\0v\0")),
+            (SIDECAR, flags),
+            ("resized.dds", &crate::synthetic_dds::dx10(84, 0, 16, 8, 1)),
+            ("resized.dds.json", flags),
+            ("resized.ktx2", &ktx2::texture(142, 16, 8, 1, &[])),
+            ("resized.ktx2.json", flags),
+        ],
+    )];
+    let (plan, inventory) = crate::planning::preview_aggressive(&sources, 8, || false).unwrap();
+    let dest = f.0.join("out");
+    let run = |fake| {
+        build(
+            &sources,
+            (8, &plan_id(&plan).unwrap()),
+            &dest,
+            &f.0.join("work"),
+            || Ok(ConverterInput::Fake(fake)),
+            |_| false,
+            platform::available,
+        )
+    };
+    let err = run(|dir, surface| {
+        let mut out = dir.create("source_resized.dds")?;
+        surface.write_header(&mut out)?;
+        out.write_all(&[0x5a; 32]) // only the top
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("mip payload extent"), "{err}");
+    assert!(!dest.exists());
+    let report = run(|dir, surface| {
+        assert_eq!(surface.lengths()?, [32, 16, 16, 16]);
+        let mut out = dir.create("source_resized.dds")?;
+        surface.write_header(&mut out)?;
+        out.write_all(&[0x5a; 80])
+    })
+    .unwrap();
+    assert_eq!(report.resized_sha256.len(), 4);
+    validation::verify_completed(&sources, &plan, &inventory, &dest, true).unwrap();
+    for path in ["retained.dds", TEXTURE] {
+        let file = dest.join(path);
+        let original = fs::read(&file).unwrap();
+        let (top, lower) = if path == TEXTURE {
+            (original.len() - 32, original.len() - 80)
+        } else {
+            (128, 160)
+        };
+        assert_eq!(&original[lower..lower + 48], &[0x5a; 48]);
+        assert_ne!(&original[top..top + 32], &[0x5a; 32]);
+        let mut bad = original.clone();
+        bad[top] ^= 1;
+        fs::write(&file, bad).unwrap();
+        let err =
+            validation::verify_completed(&sources, &plan, &inventory, &dest, false).unwrap_err();
+        assert!(err.to_string().contains("differs from source"), "{err}");
+        fs::write(file, original).unwrap();
+    }
+}
+
+#[test]
 fn mixed_build_verifies_converted_hashes_and_rejects_bad_dds_before_publication() {
     use crate::formats::dds::Surface;
     use crate::models::ValidationStatus;

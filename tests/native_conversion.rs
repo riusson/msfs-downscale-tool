@@ -42,6 +42,31 @@ fn channel(block: &[u8], signed: bool) -> i32 {
     }
 }
 
+fn fill_bc5(blocks: &mut [u8], red: i8, green: i8) {
+    for block in blocks.chunks_exact_mut(16) {
+        block.fill(0);
+        block[..2].fill(red as u8);
+        block[8..10].fill(green as u8);
+    }
+}
+
+fn fill_bc5_levels(discarded: &mut [u8], retained: &mut [u8]) {
+    fill_bc5(discarded, 96, -96);
+    assert_eq!(retained.len(), 32); // 8×4: two equal-area blocks.
+    let (left, right) = retained.split_at_mut(16);
+    fill_bc5(left, -96, 80);
+    fill_bc5(right, -32, 16);
+}
+
+fn assert_bc5_average(smallest: &[u8]) {
+    let red = channel(smallest, true);
+    let green = channel(&smallest[8..], true);
+    assert!(
+        (red + 64).abs() <= 4 && (green - 48).abs() <= 4,
+        "expected the retained blocks' average (-64, 48), got ({red}, {green})"
+    );
+}
+
 fn rgb_bc3(block: &[u8]) -> [i32; 3] {
     let endpoint = |i| i32::from(u16::from_le_bytes([block[i], block[i + 1]]));
     [(11, 31), (5, 63), (0, 31)].map(|(shift, mask)| {
@@ -59,15 +84,11 @@ fn rgb_bc3(block: &[u8]) -> [i32; 3] {
 #[test]
 fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
     let f = package::Fixture::new();
-    let mut legacy = dds::texture(b"BC5S", 32, 16, 1);
+    let mut legacy = dds::texture(b"BC5S", 16, 8, 2);
     let mut dx10 = dds::dx10(84, 3, 32, 16, 1);
-    for payload in [&mut legacy[128..], &mut dx10[148..]] {
-        for block in payload.chunks_exact_mut(16) {
-            block.fill(0);
-            block[..2].fill((-64i8) as u8);
-            block[8..10].fill(48);
-        }
-    }
+    let (discarded, retained) = legacy[128..].split_at_mut(4 * 2 * 16);
+    fill_bc5_levels(discarded, retained);
+    fill_bc5(&mut dx10[148..], -64, 48);
     let mut srgb = dds::texture(b"DXT5", 32, 16, 1);
     dds::tag_nvtt(&mut srgb, 0x4000_0001);
     for block in srgb[128..].chunks_exact_mut(16) {
@@ -89,7 +110,9 @@ fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
         "synthetic-scenery",
         &[
             ("legacy.dds", &legacy),
+            ("legacy.dds.json", br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
             ("dx10.dds", &dx10),
+            ("dx10.dds.json", br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#),
             ("srgb.dds", &srgb),
             ("partial.dds", &partial),
         ],
@@ -104,6 +127,7 @@ fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
                 height: 4
             },
             mip_count: 4,
+            retain_top: false,
         }
     );
     let dest = f.0.join("overlay");
@@ -126,8 +150,14 @@ fn pinned_converter_preserves_signed_channels_srgb_and_source_headers_in_dds() {
         let out = fs::read(dest.join(path)).unwrap();
         assert_eq!(&out[84..88], &source[84..88]);
         assert_eq!(&out[128..header], &source[128..header]);
-        assert!((channel(&out[header..], true) + 64).abs() <= 3);
-        assert!((channel(&out[header + 8..], true) - 48).abs() <= 3);
+        assert_eq!(out[28], 4);
+        if path == "legacy.dds" {
+            assert_eq!(&out[header..header + 32], &source[source.len() - 32..]);
+        } else {
+            assert!((channel(&out[header..], true) + 64).abs() <= 3);
+            assert!((channel(&out[header + 8..], true) - 48).abs() <= 3);
+        }
+        assert_bc5_average(&out[out.len() - 16..]);
     }
     let out = fs::read(dest.join("partial.dds")).unwrap();
     assert_eq!(&out[12..16], &4u32.to_le_bytes()); // height
@@ -179,7 +209,8 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
         ("bc7", 145, 1, false),
     ] {
         let kvd = b"\x04\0\0\0k\0v\0";
-        let mut bytes = ktx2::texture(vk, 32, 16, count, kvd);
+        let (width, height) = if name == "bc5" { (16, 8) } else { (32, 16) };
+        let mut bytes = ktx2::texture(vk, width, height, count, kvd);
         let dfd = 80 + count as usize * 24;
         bytes[dfd + 15] = u8::from(premult);
         if name == "bc3-srgb" {
@@ -188,31 +219,34 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
         }
         let start = level(&bytes, (count - 1) as usize);
         let block_bytes = if matches!(vk, 133 | 139) { 8 } else { 16 };
-        for block in bytes[start..].chunks_exact_mut(block_bytes) {
-            block.fill(0);
-            match vk {
-                133 => block[4..].fill(0xff), // transparent selector
-                137 => {
-                    block[..2].fill(128);
-                    block[8..10].copy_from_slice(&0x4000u16.to_le_bytes()); // red = 66
-                    if name == "bc3-srgb" {
-                        block[8..10].fill(0xff);
-                        block[12..].fill(0x44); // alternate white and black
+        if vk == 142 {
+            let top = level(&bytes, 0);
+            let (prefix, discarded) = bytes.split_at_mut(top);
+            fill_bc5_levels(discarded, &mut prefix[start..]);
+        } else {
+            for block in bytes[start..].chunks_exact_mut(block_bytes) {
+                block.fill(0);
+                match vk {
+                    133 => block[4..].fill(0xff), // transparent selector
+                    137 => {
+                        block[..2].fill(128);
+                        block[8..10].copy_from_slice(&0x4000u16.to_le_bytes()); // red = 66
+                        if name == "bc3-srgb" {
+                            block[8..10].fill(0xff);
+                            block[12..].fill(0x44); // alternate white and black
+                        }
                     }
+                    139 => {
+                        block[1] = 255;
+                        let bits = (0..16).fold(0u64, |bits, i| bits | ((i % 2) << (3 * i)));
+                        block[2..].copy_from_slice(&bits.to_le_bytes()[..6]);
+                    }
+                    _ => block[0] = 0x40, // valid BC7 mode 6
                 }
-                139 => {
-                    block[1] = 255;
-                    let bits = (0..16).fold(0u64, |bits, i| bits | ((i % 2) << (3 * i)));
-                    block[2..].copy_from_slice(&bits.to_le_bytes()[..6]);
-                }
-                142 => {
-                    block[..2].fill((-64i8) as u8);
-                    block[8..10].fill(48);
-                }
-                _ => block[0] = 0x40, // valid BC7 mode 6
             }
         }
-        let sidecar: &[u8] = if count == 1 {
+        let requires_mips = count > 1 || name == "bc3";
+        let sidecar: &[u8] = if !requires_mips {
             br#"{"Flags":[]}"#
         } else {
             br#"{"Flags":["FL_BITMAP_MIPMAP"]}"#
@@ -235,7 +269,7 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
         let package = dest;
         assert_eq!(fs::read(package.join("t.ktx2.json")).unwrap(), sidecar);
         let out = fs::read(package.join("t.ktx2")).unwrap();
-        assert_eq!(out[40], if count == 1 { 1 } else { 4 });
+        assert_eq!(out[40], if requires_mips { 4 } else { 1 });
         let top = &out[level(&out, 0)..];
         match vk {
             133 => {
@@ -254,8 +288,8 @@ fn pinned_converter_preserves_channels_alpha_and_mip_policy() {
                 "linear average"
             ),
             142 => {
-                assert!((channel(top, true) + 64).abs() <= 3, "signed red");
-                assert!((channel(&top[8..], true) - 48).abs() <= 3, "signed green");
+                assert_eq!(top, &bytes[start..start + 32]);
+                assert_bc5_average(&out[level(&out, 3)..]);
             }
             _ => {}
         }
