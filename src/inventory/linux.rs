@@ -404,7 +404,10 @@ mod tests {
     };
     use rustix::mount::mount_bind;
 
-    const CHILD: &str = "MSFS_TEST_BACKUP_BIND_ROOT";
+    mod mount_namespace {
+        include!("../../tests/support/mount_namespace.rs");
+    }
+    use mount_namespace::{CHILD, run_in_bind_namespace, volume_fixture};
 
     #[test]
     fn collection_visits_distinct_category_mount_views() {
@@ -645,20 +648,73 @@ mod tests {
         run_in_bind_namespace(&fixture, "backup_ancestry_through_a_bind_mount");
     }
 
-    fn volume_fixture(test: &str) -> Option<Fixture> {
-        use rustix::mount::{MountFlags, mount, mount_bind_recursive};
-        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
-            run_in_bind_namespace(&Fixture::new(), test);
-            return None;
+    #[test]
+    fn replacement_rechecks_an_existing_retention_mount_before_backup() {
+        use crate::{build::replacement, synthetic_ktx2::texture};
+        use rustix::mount::{UnmountFlags, unmount};
+        use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
+
+        let Some(fixture) =
+            volume_fixture("replacement_rechecks_an_existing_retention_mount_before_backup")
+        else {
+            return;
         };
-        // A whole filesystem root lets the backing-ancestry check see every parent.
-        mount("tmpfs", &root, "tmpfs", MountFlags::empty(), None).unwrap();
-        fs::create_dir(root.join("proc")).unwrap();
-        mount_bind_recursive("/proc", root.join("proc")).unwrap();
-        rustix::process::chroot(&root).unwrap();
-        std::env::set_current_dir("/").unwrap();
-        fs::create_dir_all(std::env::temp_dir()).unwrap();
-        Some(Fixture::new())
+        let original = texture(133, 1024, 4, 2, &[]);
+        let package = fixture.package("installed/aircraft", &[("panel.ktx2", &original)]);
+        let link = fixture.0.join("library/aircraft");
+        fs::create_dir(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&package, &link).unwrap();
+        let job = Selection {
+            source: link,
+            output: fixture.0.join("backup"),
+            cap: 512,
+        };
+        let keep = package.with_file_name(".msfs-downscale-retained");
+        let review = || replacement::preview(&job, || false);
+        let id = review().unwrap().id;
+        assert!(!keep.exists());
+        fs::create_dir(&keep).unwrap();
+        fs::set_permissions(&keep, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(review().unwrap().id, id);
+
+        let sibling_keep = fixture.0.join("sibling/.msfs-downscale-retained");
+        fs::create_dir_all(&sibling_keep).unwrap();
+        fs::set_permissions(&sibling_keep, fs::Permissions::from_mode(0o700)).unwrap();
+        mount_bind(&sibling_keep, &keep).unwrap();
+        let preview = review();
+        let apply = replacement::apply(&job, &id, || false, |_| {});
+        unmount(&keep, UnmountFlags::empty()).unwrap();
+        let error = preview.err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::CrossesDevices, "{error}");
+        assert!(
+            error.to_string().contains(keep.to_str().unwrap()),
+            "{error}"
+        );
+        assert_eq!(apply.unwrap_err().kind(), ErrorKind::CrossesDevices);
+        assert!(!job.output.exists());
+
+        for phase in ["Staging and validating", "Preflight passed"] {
+            let apply = replacement::apply(
+                &job,
+                &id,
+                || false,
+                |progress| {
+                    if progress.starts_with(phase) {
+                        mount_bind(&sibling_keep, &keep).unwrap();
+                    }
+                },
+            );
+            unmount(&keep, UnmountFlags::empty()).unwrap();
+            let error = apply.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::CrossesDevices, "{error}");
+            assert_eq!(job.output.exists(), phase == "Preflight passed");
+        }
+        let state = crate::build::log_directory()
+            .unwrap()
+            .with_file_name("replacements");
+        assert!(!state.join(format!("{id}.json")).exists());
+        assert!(fs::read_dir(&sibling_keep).unwrap().next().is_none());
+        assert_eq!(fs::read(package.join("panel.ktx2")).unwrap(), original);
     }
 
     #[test]
@@ -780,32 +836,32 @@ mod tests {
         symlink(installed.join(base), z.join(base)).unwrap();
 
         // The common member is read-only everywhere, but does not need replacing.
-        let discover =
-            |replace| collection::discover_for_preview(&library, replace, || false).unwrap();
-        assert_eq!(discover(true).selections(&library)[0].source, z.join(base));
+        let discover = || collection::discover_for_preview(&library.source, || false).unwrap();
+        assert_eq!(discover().selections(&library)[0].source, z.join(base));
         fs::remove_file(a.join(common)).unwrap();
         symlink(installed.join(common), a.join(common)).unwrap();
         // Each view now has one writable member. Only z can change the A320.
-        assert_eq!(discover(false).selections(&library)[0].source, a.join(base));
-        let found = discover(true);
-        assert_eq!(found, discover(true));
-        let jobs = found.selections(&library);
-        let [job] = jobs.as_slice() else {
+        let found = discover();
+        assert_eq!(found, discover());
+        let groups = found.selection_views(&library);
+        let [views] = groups.as_slice() else {
             panic!("expected one family")
         };
+        assert_eq!(views[0].source, a.join(base));
+        let guard = found.guard(&library).unwrap();
+        let mut check = guard.preview_paths(true);
+        let (job, preview) = views
+            .iter()
+            .find_map(|job| {
+                check(job).ok()?;
+                let preview = replacement::preview(job, || false).ok()?;
+                preview.blockers.is_empty().then_some((job, preview))
+            })
+            .unwrap();
         assert_eq!(job.source, z.join(base));
-        assert!(
-            found
-                .skipped
-                .iter()
-                .any(|s| s.starts_with(&a.join(base).display().to_string())
-                    && s.contains("duplicate"))
-        );
-        let preview = replacement::preview(job, || false).unwrap();
         assert_eq!(preview.packages, [base]);
         let panel = installed.join(base).join("panel.ktx2");
         let original = fs::read(&panel).unwrap();
-        let guard = found.guard(&library).unwrap();
         let reports = replacement::apply_collection(
             &guard,
             &[(job.clone(), preview.id)],
@@ -820,27 +876,5 @@ mod tests {
             job.output
         );
         assert_eq!(fs::read(panel).unwrap(), original);
-    }
-
-    fn run_in_bind_namespace(fixture: &Fixture, test: &str) {
-        let output = std::process::Command::new("unshare")
-            .args(["-Urm", "--propagation=private"])
-            .arg(std::env::current_exe().unwrap())
-            .arg(test)
-            .env(CHILD, &fixture.0)
-            .env("XDG_STATE_HOME", fixture.0.join("state"))
-            .env("LC_ALL", "C")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.starts_with("unshare:") && stderr.contains("Operation not permitted") {
-            eprintln!("SKIP: private mount namespace unavailable: {stderr}");
-            return;
-        }
-        assert!(
-            output.status.success(),
-            "{}\n{stderr}",
-            String::from_utf8_lossy(&output.stdout)
-        );
     }
 }

@@ -58,6 +58,19 @@ struct Transaction {
     packages: BTreeMap<String, Package>,
 }
 
+impl Transaction {
+    fn check_locations(&self, roots: &[Root]) -> io::Result<()> {
+        for root in roots {
+            root.check_location().map_err(local)?;
+            #[cfg(target_os = "linux")]
+            if self.packages.contains_key(source_id(root).map_err(local)?) {
+                swap::writable_retention_parent(&root.dir, &root.existing)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn state_path() -> io::Result<PathBuf> {
     Ok(log_directory()?.with_file_name("replacements"))
 }
@@ -99,45 +112,14 @@ struct Review {
     transaction: Transaction,
 }
 
-fn replacement_snapshot(
-    roots: &[Root],
-    cap: u32,
-    check: &Check<'_>,
-) -> io::Result<(Plan, Inventory)> {
-    crate::planning::snapshot(
+fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Result<Review> {
+    let (plan, inventory) = crate::planning::snapshot(
         roots,
         cap,
         |path, _| check().map_err(|_| InventoryError::at("preview cancelled", path)),
         false,
     )
-    .map_err(|e| invalid(e.local_detail()))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn covers_affected_members(
-    source: &Path,
-    cap: u32,
-    cancelled: &impl Fn() -> bool,
-) -> io::Result<bool> {
-    let paths = inventory::discover_packages(source).map_err(local)?;
-    let roots = inventory::checked_sources(&paths, &[]).map_err(local)?;
-    let (plan, _) = replacement_snapshot(&roots, cap, &checked(cancelled))?;
-    let mut affected = false;
-    for root in &roots {
-        let rows = &plan.packages[source_id(root).map_err(local)?];
-        if rows.values().any(|r| r.action == TextureAction::Blocked) {
-            return Ok(false);
-        }
-        if rows.values().any(|r| r.action.writes_texture()) {
-            swap::retention_parent(root)?;
-            affected = true;
-        }
-    }
-    Ok(affected)
-}
-
-fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Result<Review> {
-    let (plan, inventory) = replacement_snapshot(roots, cap, check)?;
+    .map_err(|e| invalid(e.local_detail()))?;
     let mut transaction = Transaction {
         backup: backup.to_owned(),
         backup_identity: None,
@@ -574,9 +556,9 @@ struct Prepared {
 
 impl Prepared {
     fn check_originals(&self, check: &Check<'_>) -> io::Result<()> {
+        self.transaction.check_locations(&self.roots)?;
         for (id, pkg) in &self.transaction.packages {
             let root = installed_root(&self.roots, id, pkg)?;
-            root.check_location().map_err(local)?;
             context(ensure_tree(&root.dir, &pkg.originals, None, check), id)?;
         }
         Ok(())
@@ -928,7 +910,7 @@ fn prepare(
                                 available: platform::available(dir)?,
                             },
                             exe,
-                            platform::volume_id(dir)? == platform::volume_id(&work)?,
+                            platform::capacity_id(dir)? == platform::capacity_id(&work)?,
                         )
                     },
                 )?)
@@ -991,6 +973,7 @@ fn prepare(
             check()?;
             transaction.backup_identity = Some(identity(&backup)?);
             let check_paths = || {
+                transaction.check_locations(&roots)?;
                 for (dir, root) in [
                     (&work, &work_root),
                     (state, &state_root),
@@ -1004,9 +987,6 @@ fn prepare(
             staging::publish(state, Path::new(&prep_name), &check_paths, || {
                 platform::publish(pending, backup, &parent, name, || {
                     check()?;
-                    for root in &roots {
-                        root.check_location().map_err(local)?;
-                    }
                     check_paths()?;
                     check_backup_destination(&selection.output)
                 })?;
@@ -1331,25 +1311,7 @@ fn install(
         "manifest.json" => 1,
         _ => 0,
     });
-    // Restore can grow multiple files on the same volume before the last swap.
-    let mut growth = BTreeMap::new();
-    for job in &jobs {
-        let used = growth
-            .entry(platform::volume_id(&job.root.dir)?)
-            .or_insert(0_u64);
-        Space {
-            path: &job.root.existing.join(job.installed_path),
-            required: job.after.size.saturating_add(*used),
-            available: platform::available(&job.root.dir)?,
-        }
-        .check("atomic replacement")?;
-        let growth = if cfg!(target_os = "linux") {
-            job.after.size
-        } else {
-            job.after.size.saturating_sub(job.before.size)
-        };
-        *used = used.saturating_add(growth);
-    }
+    check_swap_space(&jobs)?;
     if let Some(installation) = &stage {
         (installation.progress)(
             "Preflight passed. Recording the replacement before installed writes…",
@@ -1358,6 +1320,7 @@ fn install(
         (installation.before_activation)()?;
         check_backup()?;
         journal.check_state()?;
+        record.check_locations(roots)?;
         write_record(state, record_name, record)?;
         (installation.progress)("Applying verified files. If interrupted, use Restore originals.");
     }
@@ -1414,6 +1377,28 @@ fn install(
     } else {
         check_backup()
     }
+}
+
+fn check_swap_space(jobs: &[Swap<'_>]) -> io::Result<()> {
+    let mut growth = BTreeMap::new();
+    for job in jobs {
+        let used = growth
+            .entry(platform::capacity_id(&job.root.dir)?)
+            .or_insert(0_u64);
+        Space {
+            path: &job.root.existing.join(job.installed_path),
+            required: job.after.size.saturating_add(*used),
+            available: platform::available(&job.root.dir)?,
+        }
+        .check("atomic replacement")?;
+        let growth = if cfg!(target_os = "linux") {
+            job.after.size
+        } else {
+            job.after.size.saturating_sub(job.before.size)
+        };
+        *used = used.saturating_add(growth);
+    }
+    Ok(())
 }
 
 pub fn restore(source: &Path, cancelled: impl Fn() -> bool) -> io::Result<PathBuf> {

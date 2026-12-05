@@ -111,10 +111,17 @@ pub(super) fn volume_id(dir: &Dir) -> io::Result<(u32, u32, u64)> {
     Ok((stat.stx_dev_major, stat.stx_dev_minor, stat.stx_mnt_id))
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-pub(super) fn volume_id(dir: &Dir) -> io::Result<rustix::fs::Dev> {
+// Bind mounts have separate rename boundaries but draw from the same free space.
+#[cfg(unix)]
+pub(super) fn capacity_id(dir: &Dir) -> io::Result<rustix::fs::Dev> {
     Ok(rustix::fs::fstat(dir)?.st_dev)
 }
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) use capacity_id as volume_id;
+
+#[cfg(windows)]
+pub(super) use volume_id as capacity_id;
 
 #[cfg(windows)]
 pub(super) fn volume_id(dir: &Dir) -> io::Result<std::ffi::OsString> {

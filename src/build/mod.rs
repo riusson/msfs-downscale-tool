@@ -686,7 +686,7 @@ fn build_with_protected_sources(
                     available: available(dir)?,
                 },
                 exe,
-                platform::volume_id(dir)? == platform::volume_id(&work)?,
+                platform::capacity_id(dir)? == platform::capacity_id(&work)?,
             )
         })?)
     } else {

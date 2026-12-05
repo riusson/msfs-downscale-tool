@@ -28,14 +28,17 @@ struct Pending {
 }
 
 #[cfg(target_os = "linux")]
+const RETENTION: &str = ".msfs-downscale-retained";
+
+#[cfg(target_os = "linux")]
 pub(super) fn retention_path(root: &Path) -> PathBuf {
-    root.with_file_name(".msfs-downscale-retained")
+    root.with_file_name(RETENTION)
 }
 
 #[cfg(target_os = "linux")]
 pub(super) fn retention_parent(root: &Root) -> io::Result<Dir> {
     root.check_location().map_err(local)?;
-    writable_retention_parent(&root.dir, &root.spelling)
+    writable_retention_parent(&root.dir, &root.existing)
 }
 
 #[cfg(target_os = "linux")]
@@ -61,7 +64,27 @@ pub(super) fn writable_retention_parent(dir: &Dir, package: &Path) -> io::Result
             ),
         ));
     }
+    // Apply opens this sibling beneath the held parent without crossing mounts.
+    let path = retention_path(package);
+    if let Some(child) = context(
+        optional(directory(&parent, RETENTION)),
+        &path.display().to_string(),
+    )? {
+        check_retention_owner(&child, &path)?;
+    }
     Ok(parent)
+}
+
+#[cfg(target_os = "linux")]
+fn check_retention_owner(dir: &Dir, path: &Path) -> io::Result<()> {
+    let stat = rustix::fs::fstat(dir)?;
+    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
+        return Err(invalid(format!(
+            "retention directory must be private and user-owned: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -72,17 +95,11 @@ pub(super) fn retention(root: &Root) -> io::Result<Dir> {
         .parent()
         .ok_or_else(|| invalid("missing retention parent"))?;
     platform::check_writable_ancestry(parent_path, &parent)?;
-    let dir = platform::create_or_open_child(&parent, ".msfs-downscale-retained".as_ref())?;
-    let stat = rustix::fs::fstat(&dir)?;
-    if stat.st_uid != rustix::process::geteuid().as_raw() || stat.st_mode & 0o077 != 0 {
-        return Err(invalid(format!(
-            "retention directory must be private and user-owned: {}",
-            path.display()
-        )));
-    }
+    let dir = platform::create_or_open_child(&parent, RETENTION.as_ref())?;
+    check_retention_owner(&dir, &path)?;
     sync_dir(&parent)?;
     // create_or_open_child returns O_PATH; enumeration needs a readable handle.
-    let readable = directory(&parent, ".msfs-downscale-retained")?;
+    let readable = directory(&parent, RETENTION)?;
     if identity(&readable)? != identity(&dir)? {
         return Err(invalid("retention directory moved"));
     }

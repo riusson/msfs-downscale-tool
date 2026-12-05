@@ -43,6 +43,54 @@ fn interrupt_before_backup_rename(s: &Selection, state_path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "linux")]
+mod mount_namespace {
+    include!("../../../tests/support/mount_namespace.rs");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn swap_preflight_adds_required_bytes_across_bind_mounts() {
+    let Some(fixture) =
+        mount_namespace::volume_fixture("swap_preflight_adds_required_bytes_across_bind_mounts")
+    else {
+        return;
+    };
+    let base = fixture.package("base", &[]);
+    fixture.package("common", &[]);
+    fs::create_dir("/view").unwrap();
+    rustix::mount::mount_bind(&fixture.0, "/view").unwrap();
+    let base = Root::open(&base, false).unwrap();
+    let common = Root::open(Path::new("/view/common"), false).unwrap();
+    assert_eq!(
+        check_publish_volume(&base.dir, &common.dir)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::CrossesDevices
+    );
+
+    let payload = Content {
+        size: platform::available(&base.dir).unwrap() / 2 + 1,
+        hash: String::new(),
+    };
+    let jobs = [&base, &common].map(|root| Swap {
+        package: "package",
+        staged_path: "texture",
+        installed_path: "texture",
+        root,
+        modified: SystemTime::UNIX_EPOCH,
+        before: &payload,
+        after: &payload,
+    });
+    for job in &jobs {
+        check_swap_space(std::slice::from_ref(job)).unwrap();
+    }
+    assert_eq!(
+        check_swap_space(&jobs).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn retention_parent_requires_the_package_and_parent_to_share_a_mount() {
     let f = Fixture::new();

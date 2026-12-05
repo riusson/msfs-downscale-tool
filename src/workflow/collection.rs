@@ -8,7 +8,9 @@ use std::fs;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Collection {
+    // Each group has one destination and one or more spellings to try in preference order.
     groups: BTreeMap<PathBuf, Vec<PathBuf>>,
+    members: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub skipped: Vec<String>,
     sources: BTreeSet<PathBuf>,
     retained: BTreeMap<PathBuf, DirectoryId>,
@@ -166,32 +168,31 @@ pub(crate) fn reject_backup_writes(writable: &[Root]) -> io::Result<()> {
 }
 
 pub fn discover(library: &Path, cancelled: impl Fn() -> bool) -> io::Result<Collection> {
-    discover_inner(library, None, cancelled)
+    discover_inner(library, false, cancelled)
 }
 
 pub fn discover_for_preview(
-    library: &Selection,
-    replace: bool,
+    library: &Path,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Collection> {
-    discover_inner(&library.source, replace.then_some(library.cap), cancelled)
+    discover_inner(library, true, cancelled)
 }
 
 struct Candidate {
     source: PathBuf,
     roots: Vec<PathBuf>,
     named: bool,
-    writable: BTreeSet<DirectoryId>,
-    skip_note: Option<String>,
+    writable: usize,
 }
 
 fn discover_inner(
     library: &Path,
-    _replacement_cap: Option<u32>,
+    keep_alternates: bool,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<Collection> {
     let mut found = Collection {
         groups: BTreeMap::new(),
+        members: BTreeMap::new(),
         skipped: vec![],
         sources: BTreeSet::new(),
         retained: BTreeMap::new(),
@@ -240,16 +241,14 @@ fn discover_inner(
                 let writable = resolved
                     .iter()
                     .filter(|root| crate::build::replacement::has_writable_retention_parent(root))
-                    .map(|root| found.identities[root])
-                    .collect();
+                    .count();
                 #[cfg(not(target_os = "linux"))]
-                let writable = BTreeSet::new();
+                let writable = 0;
                 candidates.push(Candidate {
                     source: path.clone(),
                     roots: resolved,
                     named: path.file_name() == actual.file_name(),
                     writable,
-                    skip_note: None,
                 });
                 return Ok(());
             }
@@ -311,7 +310,7 @@ fn discover_inner(
     candidates.sort_by_cached_key(|candidate| {
         (
             std::cmp::Reverse(candidate.roots.len()),
-            candidate.writable.len() != candidate.roots.len(),
+            candidate.writable != candidate.roots.len(),
             !candidate.named,
             candidate.source.clone(),
         )
@@ -360,42 +359,16 @@ fn discover_inner(
     }
     for mut views in groups.into_values() {
         check()?;
-        views.sort_by_key(|view| std::cmp::Reverse(view.writable.len()));
-        #[cfg(target_os = "linux")]
-        if let Some(cap) = _replacement_cap
-            && views
-                .iter()
-                .any(|view| !view.writable.is_subset(&views[0].writable))
-        {
-            // Only incomparable mount views need a cap-aware plan; their nested mounts can differ.
-            for index in 0..views.len() {
-                check()?;
-                let fits = crate::build::replacement::covers_affected_members(
-                    &views[index].source,
-                    cap,
-                    &cancelled,
-                );
-                check()?;
-                match fits {
-                    Ok(true) => {
-                        views.swap(0, index);
-                        break;
-                    }
-                    Ok(false) => (),
-                    Err(error) => {
-                        views[index].skip_note =
-                            Some(format!("{}; {error}", duplicate(&views[index].source)));
-                    }
-                }
+        views.sort_by_key(|view| std::cmp::Reverse(view.writable));
+        let group = found.groups.entry(views[0].source.clone()).or_default();
+        for view in views {
+            if group.is_empty() || keep_alternates {
+                group.push(view.source.clone());
+                found.members.insert(view.source, view.roots);
+            } else {
+                found.skipped.push(duplicate(&view.source));
             }
         }
-        let selected = views.swap_remove(0);
-        found.groups.insert(selected.source, selected.roots);
-        found.skipped.extend(
-            views
-                .into_iter()
-                .map(|view| view.skip_note.unwrap_or_else(|| duplicate(&view.source))),
-        );
     }
     found.skipped.sort();
     Ok(found)
@@ -444,6 +417,21 @@ impl Collection {
             .collect()
     }
 
+    pub fn selection_views(&self, library: &Selection) -> Vec<Vec<Selection>> {
+        self.selections(library)
+            .into_iter()
+            .map(|preferred| {
+                self.groups[&preferred.source]
+                    .iter()
+                    .map(|source| Selection {
+                        source: source.clone(),
+                        ..preferred.clone()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     fn retained_roots(&self) -> io::Result<Vec<Root>> {
         self.retained
             .iter()
@@ -487,7 +475,7 @@ impl Collection {
         }
         let retained = self.retained_roots()?;
         if !retained.is_empty() {
-            for paths in self.groups.values() {
+            for paths in self.members.values() {
                 check_candidate(&retained, paths)?;
             }
             inventory::check_writes(&retained, writable).map_err(local)?;
@@ -523,7 +511,7 @@ impl Collection {
             .iter()
             .map(fs::canonicalize)
             .collect::<io::Result<Vec<_>>>()?;
-        if self.groups.get(&selection.source) != Some(&current) {
+        if self.members.get(&selection.source) != Some(&current) {
             return Err(io::Error::other(
                 "package links or related packages changed; preview again",
             ));
@@ -626,7 +614,7 @@ impl Guard<'_> {
             if replace {
                 crate::build::replacement::check_collection_paths(
                     selection,
-                    &self.collection.groups[&selection.source],
+                    &self.collection.members[&selection.source],
                     &mut |retention| check(retention, false),
                 )?;
             }
@@ -677,7 +665,7 @@ mod tests {
             cap: 2048,
         };
         assert_eq!(found.groups.len(), 1);
-        assert_eq!(found.groups[&base].len(), 3);
+        assert_eq!(found.members[&base].len(), 3);
         assert_eq!(found.skipped.len(), 2);
         found.check_group(&selection).unwrap();
         fs::rename(&common, library.join("old-common")).unwrap();

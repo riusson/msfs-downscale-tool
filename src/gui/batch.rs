@@ -21,8 +21,8 @@ pub fn preview(
     progress: &dyn Fn(&str),
 ) -> io::Result<Review> {
     progress("Finding packages in the collection…");
-    let collection = collection::discover_for_preview(library, replace, cancelled)?;
-    let selections = collection.selections(library);
+    let collection = collection::discover_for_preview(&library.source, cancelled)?;
+    let groups = collection.selection_views(library);
     let mut batch = Batch {
         skipped: collection
             .skipped
@@ -49,26 +49,30 @@ pub fn preview(
     check_cancel()?;
     let guard = batch.collection.guard(library)?;
     let mut check_paths = guard.preview_paths(replace);
-    for selection in selections {
-        let label = selection.source.display().to_string();
-        progress(&format!("Previewing {label}…"));
-        check_cancel()?;
-        let result =
-            check_paths(&selection).and_then(|_| preview_package(&selection, replace, cancelled));
-        check_cancel()?;
-        let review = match result {
-            Ok(review) => review,
-            Err(error) => {
-                batch.skipped.push(format!("Skipped — {label}: {error}"));
+    for group in groups {
+        let mut views = group.into_iter();
+        let mut group_details = vec![];
+        for selection in views.by_ref() {
+            let label = selection.source.display().to_string();
+            progress(&format!("Previewing {label}…"));
+            check_cancel()?;
+            let result = check_paths(&selection)
+                .and_then(|_| preview_package(&selection, replace, cancelled));
+            check_cancel()?;
+            let review = match result {
+                Ok(review) => review,
+                Err(error) => {
+                    batch.skipped.push(format!("Skipped — {label}: {error}"));
+                    continue;
+                }
+            };
+            let label = format!("{label} [{}]", review.packages.join(", "));
+            group_details = review.rows;
+            group_details.extend(review.blockers);
+            if let Some(reason) = review.blocker {
+                batch.skipped.push(format!("Skipped — {label}: {reason}"));
                 continue;
             }
-        };
-        let label = format!("{label} [{}]", review.packages.join(", "));
-        details.extend(review.rows);
-        details.extend(review.blockers);
-        if let Some(reason) = review.blocker {
-            batch.skipped.push(format!("Skipped — {label}: {reason}"));
-        } else {
             summaries.push(format!(
                 "{label}\n{}\nDestination: {}",
                 review.summary,
@@ -76,7 +80,15 @@ pub fn preview(
             ));
             batch.labels.push(label);
             batch.jobs.push((selection, review.id));
+            break;
         }
+        details.extend(group_details);
+        batch.skipped.extend(views.map(|view| {
+            format!(
+                "Skipped — {}: duplicate package view",
+                view.source.display()
+            )
+        }));
     }
     drop(check_paths);
     summaries.extend(batch.skipped.iter().cloned());
@@ -104,7 +116,7 @@ impl Batch {
     ) -> String {
         let result = (|| {
             progress("Rechecking the reviewed collection and destinations…");
-            let current = collection::discover_for_preview(library, self.replace, cancelled)?;
+            let current = collection::discover_for_preview(&library.source, cancelled)?;
             if current != self.collection {
                 return Err(io::Error::other("collection changed; preview again"));
             }

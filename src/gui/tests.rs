@@ -7,6 +7,114 @@ use std::time::Duration;
 mod links;
 pub(super) use links::directory_link;
 
+#[cfg(target_os = "linux")]
+#[path = "../../tests/support/mount_namespace.rs"]
+mod mount_namespace;
+#[cfg(target_os = "linux")]
+use package::Fixture;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fenix_batch_tries_the_next_view_and_confirms_only_the_reviewed_one() {
+    use msfs_downscale::build::replacement;
+    use rustix::mount::{MountFlags, UnmountFlags, mount_bind, mount_remount, unmount};
+    use std::{os::unix::fs::symlink, path::Path};
+
+    let Some(f) = mount_namespace::volume_fixture(
+        "fenix_batch_tries_the_next_view_and_confirms_only_the_reviewed_one",
+    ) else {
+        return;
+    };
+    let library = Selection {
+        source: f.0.join("library"),
+        output: f.0.join("jobs"),
+        cap: 2048,
+    };
+    let names = [
+        "fnx-aircraft-320",
+        "fnx-aircraft-a32x-common",
+        "fnx-aircraft-319-321",
+    ];
+    let big = ktx2::texture(133, 4096, 8, 2, &[]);
+    let small = ktx2::texture(133, 512, 8, 2, &[]);
+    for (i, (name, title)) in names
+        .iter()
+        .zip(["Fenix A320", "Fenix A32X Common", "Fenix A319 A321"])
+        .enumerate()
+    {
+        let package = f.package(
+            &format!("back/{i}/{name}"),
+            &[(
+                &format!("textures/{i}.ktx2"),
+                if i == 0 { &big } else { &small },
+            )],
+        );
+        let manifest = serde_json::json!({"title":title,"creator":"Fenix Simulations","content_type":"AIRCRAFT","package_version":"1"});
+        fs::write(package.join("manifest.json"), manifest.to_string()).unwrap();
+    }
+    let backing = f.0.join("back");
+    let ro = Path::new("/readonly");
+    let rw = Path::new("/writable");
+    for view in [ro, rw] {
+        fs::create_dir(view).unwrap();
+        mount_bind(&backing, view).unwrap();
+    }
+    mount_remount(ro, MountFlags::BIND | MountFlags::RDONLY, "").unwrap();
+    let variant = f.0.join("alternate-textures");
+    fs::create_dir(&variant).unwrap();
+    fs::write(variant.join("0.ktx2"), &big).unwrap();
+    let nested = rw.join("0").join(names[0]).join("textures");
+    mount_bind(&variant, &nested).unwrap();
+    for category in ["a", "z"] {
+        let view = library.source.join(category);
+        fs::create_dir_all(&view).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            let root = match (category, i) {
+                ("a", 0) => &backing,
+                ("z", 0 | 1) => rw,
+                _ => ro,
+            };
+            symlink(root.join(format!("{i}/{name}")), view.join(name)).unwrap();
+        }
+    }
+    let selected = library.source.join("a").join(names[0]);
+    let review = |replace, category: &str| {
+        let review = batch::preview(&library, replace, &|| false, &|_| {}).unwrap();
+        let expected = library.source.join(category).join(names[0]);
+        assert!(
+            review.summary.starts_with(&format!(
+                "1 eligible add-on groups.\n{} [",
+                expected.display()
+            )),
+            "{}",
+            review.summary
+        );
+        review.batch.unwrap()
+    };
+    let overlay = review(false, "a");
+    let replace = review(true, "a");
+    // Make only z usable after review; confirmation cannot silently switch views.
+    unmount(&nested, UnmountFlags::empty()).unwrap();
+    let original = backing.join("0").join(names[0]).join("textures");
+    mount_bind(&variant, &original).unwrap();
+    for (batch, replace) in [(overlay, false), (replace, true)] {
+        review(replace, "z");
+        let report = batch.run(&library, &|| false, &|_| {});
+        assert!(!report.contains("Completed —"), "{report}");
+    }
+    unmount(&original, UnmountFlags::empty()).unwrap();
+    mount_bind(&variant, &nested).unwrap();
+    let report = review(true, "a").run(&library, &|| false, &|_| {});
+    assert_eq!(report.matches("Completed — backup:").count(), 1, "{report}");
+    assert_ne!(fs::read(original.join("0.ktx2")).unwrap(), big);
+    assert_eq!(fs::read(nested.join("0.ktx2")).unwrap(), big);
+    replacement::restore(&selected, || false).unwrap();
+    assert_eq!(fs::read(original.join("0.ktx2")).unwrap(), big);
+    for path in [nested.as_path(), rw, ro] {
+        unmount(path, UnmountFlags::empty()).unwrap();
+    }
+}
+
 #[test]
 fn desktop_collection_build_backup_barrier_and_restore() {
     // Keep active transactions isolated from other GUI tests and the user's state.
