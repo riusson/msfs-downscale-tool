@@ -36,6 +36,7 @@ pub fn preview(
         labels: vec![],
     };
     let mut details = Vec::new();
+    let mut textures = Vec::new();
     let mut summaries = vec![];
     let check_cancel = || {
         if cancelled() {
@@ -53,6 +54,7 @@ pub fn preview(
     for group in groups {
         let mut views = group.into_iter();
         let mut group_details = vec![];
+        let mut group_textures = vec![];
         for selection in views.by_ref() {
             let label = selection.source.display().to_string();
             progress(&format!("Previewing {label}…"));
@@ -67,6 +69,10 @@ pub fn preview(
                     continue;
                 }
             };
+            group_textures = review.textures;
+            for package in &mut group_textures {
+                package.name = format!("{} — {label}", package.name);
+            }
             let label = format!("{label} [{}]", review.packages.join(", "));
             group_details = review.rows;
             group_details.extend(review.blockers);
@@ -84,6 +90,7 @@ pub fn preview(
             break;
         }
         details.extend(group_details);
+        textures.extend(group_textures);
         batch.skipped.extend(views.map(|view| {
             format!(
                 "Skipped — {}: duplicate package view",
@@ -104,6 +111,7 @@ pub fn preview(
             summaries.join("\n")
         ),
         rows: details,
+        textures,
         batch: Some(Box::new(batch)),
     })
 }
@@ -154,9 +162,9 @@ impl Batch {
                         return Ok(reports);
                     }
                 }
-                return replacement::apply_collection(&guard, &self.jobs, cancelled, |i, stage| {
-                    notify(i, stage, None)
-                });
+                return replacement::apply_collection_with_progress(
+                    &guard, &self.jobs, cancelled, notify,
+                );
             }
             Ok(self
                 .jobs

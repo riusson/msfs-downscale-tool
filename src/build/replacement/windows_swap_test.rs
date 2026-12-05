@@ -18,7 +18,8 @@ fn newly_marked_state_preserves_displaced_file_until_recovery_retry() {
         fs::read(&intent)
             .is_ok_and(|bytes| !serde_json::from_slice::<Pending>(&bytes).unwrap().preparing)
     };
-    let error = apply_with_state(&s, &id, ready, |_| {}, &state, platform::available).unwrap_err();
+    let error =
+        apply_with_state(&s, &id, ready, |_, _| {}, &state, platform::available).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     let record = fs::read(&intent).unwrap();
     let pending: Pending = serde_json::from_slice(&record).unwrap();

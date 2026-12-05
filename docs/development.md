@@ -33,14 +33,15 @@ For a Windows GUI that can also resize textures, run `./scripts/package-windows.
 
 1. Select **Choose package folder…** and choose the folder containing `manifest.json` and `layout.json`. The page shows the add-on name, its path and the packages included automatically.
 2. Choose a texture size. At **2K**, the longest side is limited to 2,048 pixels. Smaller textures stay as they are; lower settings can make cockpit labels harder to read.
-3. Select **Preview changes**. The GUI shows a new folder beside the selected aircraft, for example `inibuilds-aircraft-a350-downscaled-textures-2K`. Changing the aircraft or size updates the destination. If the parent folder is read-only or the pack already exists, use **Change save location…** to choose another parent. Review the counts, compressed payload estimate, blockers and destination. Expand **Show file details** to inspect individual decisions.
+3. Select **Preview changes** on **Overview**. The GUI shows a new folder beside the selected aircraft, for example `inibuilds-aircraft-a350-downscaled-textures-2K`. Changing the aircraft or size updates the destination. If the parent folder is read-only or the pack already exists, use **Change save location…** to choose another parent. Review the counts, compressed payload estimate, blockers and destination. In **Textures**, expand a package to page through its reviewed paths, dimensions and decisions.
 4. Select **Create texture pack**. The builder checks that the source still matches the preview, verifies the files in staging, then publishes a new, inactive pack. It never writes to the original aircraft. The separate `.msfs-downscale-staging` folder beside the destination is not installable.
 
-The job phase and **Cancel** stay at the bottom of the window while you scroll.
-When creating an inactive pack, the bar counts completed texture writes for
-that pack. Sidecars and unchanged textures do not increment the count.
+The job phase and **Cancel** stay at the bottom of the window on every tab.
+During staging, the bar counts completed texture writes for the current pack or replacement group. Sidecars and unchanged textures do not increment the count.
 Verification follows the last write; wait for **Pack created and verified**
 before using the output.
+
+**Logs** keeps the last 512 lines in this session, including failures and cancellations across retries. Scroll back to read older entries, or return to the bottom to follow new ones. **Copy log** copies the retained text.
 
 To check a saved pack, choose the original aircraft and size, then **Verify an existing pack…** and select its folder. No MSFS installation or converter is needed for existing mips. See [manual activation and rollback](#resolution-cap-cli) below.
 
@@ -70,7 +71,7 @@ Apply checks the full backup before activation and before reporting success, and
 
 Keep the published backup at its recorded location. If staging moves after an installed write, **Restore originals** can still restore from the verified backup. A separate cleanup warning identifies the workspace; return it to its original location and use **Restore originals** again to retry cleanup. Replacement refuses to swap files with multiple hard links because exchanging one name would separate it from its aliases.
 
-**Show file details** identifies textures that need resizing or mip generation. When building the pack, the Windows GUI runs the converter in a private local workspace and records its identity. When verifying a saved pack, the GUI and CLI compare resized texture checksums with the digest in the manifest (or the hashes in a legacy bundle’s build report). A match confirms that the files agree with that record; the converter identity remains unknown. Verification does not rerun the converter or require separate build logs.
+**Textures** identifies textures that need resizing or mip generation. When building the pack, the Windows GUI runs the converter in a private local workspace and records its identity. When verifying a saved pack, the GUI and CLI compare resized texture checksums with the digest in the manifest (or the hashes in a legacy bundle’s build report). A match confirms that the files agree with that record; the converter identity remains unknown. Verification does not rerun the converter or require separate build logs.
 
 The selected output folder is the MSFS package: it contains the textures, their sidecars, `manifest.json` and `layout.json`. Both the GUI and CLI save `plan.json` and `build-report.json` in a separate directory for each build under `%LOCALAPPDATA%\msfs-downscale\logs` on Windows or `$XDG_STATE_HOME/msfs-downscale/logs` on Linux (default: `~/.local/state/msfs-downscale/logs`). You can move the pack or remove the logs without losing the ability to verify it.
 
@@ -146,7 +147,7 @@ If no stored mip fits, resizing uses the smallest stored mip, scales the longest
 
 Preview writes nothing. It lists changes, kept textures, exclusions, blockers, and estimated compressed mip bytes. That estimate excludes sidecars, headers, padding and package metadata. Build checks the reviewed plan ID during its own source scan, then stages and independently verifies the files before publishing a new bundle.
 
-If files listed in `layout.json` are missing locally, preview lists them as exclusions under **Show file details**. You can still build from the available textures. A texture whose declared sidecar is missing stays in the base package. If you install the missing content later, preview again before building.
+If files listed in `layout.json` are missing locally, preview lists missing textures in **Textures** and other missing files under **Reviewed file operations and exclusions** on Overview. You can still build from the available textures. A texture whose declared sidecar is missing stays in the base package. If you install the missing content later, preview again before building.
 
 Verify checks the current plan against the plan ID in the manifest, then checks retained mip bytes, package files and full source hashes. The overlay manifest must declare `"content_type": "MISC"`. If the sources have changed, review a fresh preview and build to a new output directory. To verify an older nested bundle, select its outer folder. Verification does not modify either directory.
 

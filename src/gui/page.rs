@@ -1,4 +1,4 @@
-use super::{Desktop, Task, accent, cap_label};
+use super::{Desktop, Tab, Task, accent, cap_label};
 use eframe::egui::{self, Color32, RichText, Ui};
 use msfs_downscale::workflow::CAPS;
 
@@ -58,37 +58,123 @@ fn file_rows(ui: &mut Ui, rows: &[String], page: &mut usize) {
 
 impl Desktop {
     pub(super) fn page(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in [
+                (Tab::Overview, "Overview"),
+                (Tab::Textures, "Textures"),
+                (Tab::Logs, "Logs"),
+            ] {
+                ui.selectable_value(&mut self.tab, tab, label);
+            }
+        });
+        ui.separator();
+        if self.tab == Tab::Logs {
+            ui.horizontal_wrapped(|ui| {
+                ui.heading("Session history");
+                if ui
+                    .add_enabled(!self.log.0.is_empty(), egui::Button::new("Copy log"))
+                    .clicked()
+                {
+                    ui.ctx().copy_text(
+                        self.log
+                            .0
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+            });
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(self.tab)
+            .stick_to_bottom(self.tab == Tab::Logs)
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                match self.tab {
+                    Tab::Overview => self.overview(ui),
+                    Tab::Textures => {
+                        ui.heading("Reviewed textures");
+                        if self.textures.is_empty() {
+                            ui.label(
+                                "Use Preview changes on Overview to inspect textures by package.",
+                            );
+                        }
+                        for package in &mut self.textures {
+                            egui::CollapsingHeader::new(format!(
+                                "{} · {} textures",
+                                package.name,
+                                package.rows.len()
+                            ))
+                            .id_salt(&package.name)
+                            .show(ui, |ui| {
+                                if package.rows.is_empty() {
+                                    ui.label("No texture entries in this package.");
+                                }
+                                file_rows(ui, &package.rows, &mut package.page);
+                            });
+                        }
+                    }
+                    Tab::Logs => {
+                        if self.log.0.is_empty() {
+                            ui.label("Job phases and results will appear here.");
+                        }
+                        for entry in &self.log.0 {
+                            ui.add(egui::Label::new(entry).selectable(true));
+                        }
+                    }
+                }
+                if let Some(widget) = ui
+                    .memory(|m| m.focused())
+                    .and_then(|id| ui.ctx().read_response(id))
+                    && widget.has_focus()
+                    && widget.gained_focus()
+                    && widget.rect.top() >= ui.min_rect().top()
+                {
+                    widget.scroll_to_me(None);
+                }
+            });
+        if let Some(widget) = ui
+            .memory(|m| m.focused())
+            .and_then(|id| ui.ctx().read_response(id))
+            && widget.has_focus()
+        {
+            ui.painter().rect_stroke(
+                widget.rect.expand(2.0),
+                5,
+                (2.0, accent(ui.visuals().dark_mode)),
+                egui::StrokeKind::Outside,
+            );
+        }
+    }
+
+    fn overview(&mut self, ui: &mut Ui) {
         egui::Frame::NONE.inner_margin(14).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading(RichText::new("MSFS texture pack").size(28.0).strong());
-            ui.label("Choose how to use downscaled textures in MSFS 2024.");
-            ui.collapsing("MSFS Downscale Tool licence", |ui| {
-                ui.label(include_str!("../../LICENSE"));
-            });
-            #[cfg(all(windows, feature = "bundled-texconv"))]
-            if ui.link("Third-party notices").clicked() {
-                self.notices = Some(super::notices::Notices::new(super::THIRD_PARTY_NOTICES));
-            }
+            ui.heading(RichText::new("Texture downscaling").size(28.0).strong());
             let busy = self.worker.is_some();
-            section(ui, "Add-on", |ui| {
-                ui.strong("Which package?");
-                ui.label("Choose the installed add-on folder containing manifest.json and layout.json.");
-                if ui.add_enabled(!busy, egui::Button::new("Choose package folder…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().set_title("Choose package folder").pick_folder() {
-                    self.source = path;
-                    self.collection = false;
-                    self.aircraft = None;
-                    self.output_parent = None;
-                    self.output.clear();
-                    self.start(ui.ctx(), Task::Aircraft);
-                }
-                if ui.add_enabled(!busy, egui::Button::new("Choose Community or add-on library…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().set_title("Choose Community or a custom add-on library").pick_folder() {
-                    self.source = path;
-                    self.collection = true;
-                    self.aircraft = None;
-                    self.output_parent = None;
-                    self.update_destination();
+            section(ui, "Package or library", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Choose package folder…")).clicked()
+                        && let Some(path) = rfd::FileDialog::new().set_title("Choose package folder").pick_folder() {
+                        self.source = path;
+                        self.collection = false;
+                        self.aircraft = None;
+                        self.output_parent = None;
+                        self.output.clear();
+                        self.start(ui.ctx(), Task::Aircraft);
+                    }
+                    if ui.add_enabled(!busy, egui::Button::new("Choose Community or add-on library…")).clicked()
+                        && let Some(path) = rfd::FileDialog::new().set_title("Choose Community or a custom add-on library").pick_folder() {
+                        self.source = path;
+                        self.collection = true;
+                        self.aircraft = None;
+                        self.output_parent = None;
+                        self.update_destination();
+                    }
+                });
+                if self.source.as_os_str().is_empty() {
+                    ui.label("Choose the installed add-on folder containing manifest.json and layout.json, or preview a whole library.");
                 }
                 if self.collection {
                     ui.label("Preview includes packages in category folders and linked directories.");
@@ -102,30 +188,28 @@ impl Desktop {
                     ui.label(format!("Automatically included: {}", aircraft.packages.values().cloned().collect::<Vec<_>>().join(", ")));
                 }
             });
-            section(ui, "Texture size", |ui| {
-                ui.strong("How much detail?");
+            section(ui, "Resolution cap", |ui| {
                 ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
                     for cap in CAPS {
                         if ui.radio_value(&mut self.cap, cap, cap_label(cap)).changed() { self.update_destination(); }
                     }
                 }));
-                let name = cap_label(self.cap);
-                let pixels = match self.cap {
-                    4096 => "4,096", 2048 => "2,048", 1024 => "1,024", _ => "512",
-                };
-                ui.label(format!("At {name}, textures are limited to {pixels} pixels on their longest side. Smaller textures stay as they are."));
+                ui.label(format!("Limit the longest side to {} pixels. Keep smaller textures unchanged.", self.cap));
                 ui.label("Lower settings can make cockpit labels harder to read.");
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.strong("Where should the downscaled textures go?");
+            });
+            section(ui, "Destination and preview", |ui| {
+                ui.add_enabled_ui(!busy, |ui| ui.horizontal_wrapped(|ui| {
                     let pack = ui.radio_value(&mut self.replace, false, "Create a separate texture pack");
                     let replace = ui.radio_value(&mut self.replace, true, "Replace installed textures");
                     if pack.changed() || replace.changed() {
                         self.update_destination();
                     }
+                }));
+                ui.label(if self.replace {
+                    "Changes installed files after confirmation and a verified full backup."
+                } else {
+                    "Creates an inactive pack. The installed files stay unchanged."
                 });
-            });
-            section(ui, "Preview", |ui| {
-                ui.strong("What will change?");
                 if !self.output.as_os_str().is_empty() {
                     let label = if self.replace {"Full backup location"} else {"Pack location"};
                     ui.label(format!("{label}: {}", self.output.display()));
@@ -150,8 +234,9 @@ impl Desktop {
                         file_rows(ui, &review.blockers, &mut self.blockers_page);
                     }
                     if !review.rows.is_empty() {
-                        ui.collapsing("Show file details", |ui| file_rows(ui, &review.rows, &mut self.details_page));
+                        ui.collapsing("Reviewed file operations and exclusions", |ui| file_rows(ui, &review.rows, &mut self.details_page));
                     }
+                    if ui.button("Browse reviewed textures").clicked() { self.tab = Tab::Textures; }
                 }
                 if busy { return; }
                 if self.verified {
@@ -174,16 +259,8 @@ impl Desktop {
                         if primary(ui, true, "Confirm backup and replace installed textures") {
                             self.start(ui.ctx(), Task::Replace(review.id.clone()));
                         }
-                    } else {
-                    let create = ui.horizontal_wrapped(|ui| {
-                        let clicked = primary(ui, true, "Create texture pack");
-                        ui.vertical(|ui| {
-                            ui.label("Your original add-on files stay unchanged.");
-                            ui.label("The pack stays inactive until you enable it.");
-                        });
-                        clicked
-                    }).inner;
-                    if create { self.start(ui.ctx(), Task::Build(review.id.clone())); }
+                    } else if primary(ui, true, "Create texture pack") {
+                        self.start(ui.ctx(), Task::Build(review.id.clone()));
                     }
                 } else if primary(ui, (self.collection || self.aircraft.is_some()) && !self.output.as_os_str().is_empty(), "Preview changes") {
                     self.start(ui.ctx(), if self.collection {Task::PreviewCollection(self.replace)} else if self.replace {Task::PreviewReplacement} else {Task::Preview});
@@ -211,14 +288,16 @@ impl Desktop {
                 if ui.add_enabled(!busy && self.aircraft.is_some(), egui::Button::new("Verify an existing pack…")).clicked()
                     && let Some(path) = rfd::FileDialog::new().set_title("Choose existing pack to verify").pick_folder() {
                     self.output = path;
+                    self.invalidate();
                     self.start(ui.ctx(), Task::Verify);
                 }
             });
-            // Keyboard focus must stay in view when text zoom makes the page taller.
-            if let Some(widget) = ui.memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id))
-                && widget.has_focus() {
-                if widget.gained_focus() { widget.scroll_to_me(None); }
-                ui.painter().rect_stroke(widget.rect.expand(2.0), 5, (2.0, accent(ui.visuals().dark_mode)), egui::StrokeKind::Outside);
+            ui.collapsing("MSFS Downscale Tool licence", |ui| {
+                ui.label(include_str!("../../LICENSE"));
+            });
+            #[cfg(all(windows, feature = "bundled-texconv"))]
+            if ui.link("Third-party notices").clicked() {
+                self.notices = Some(super::notices::Notices::new(super::THIRD_PARTY_NOTICES));
             }
         });
     }

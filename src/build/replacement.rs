@@ -112,12 +112,19 @@ struct Review {
     transaction: Transaction,
 }
 
-fn review(roots: &[Root], backup: &Path, cap: u32, check: &Check<'_>) -> io::Result<Review> {
+fn review(
+    roots: &[Root],
+    backup: &Path,
+    cap: u32,
+    check: &Check<'_>,
+    observe_dds: impl FnMut(&str, &str, crate::models::Dimensions),
+) -> io::Result<Review> {
     let (plan, inventory) = crate::planning::snapshot(
         roots,
         cap,
         |path, _| check().map_err(|_| InventoryError::at("preview cancelled", path)),
         false,
+        observe_dds,
     )
     .map_err(|e| invalid(e.local_detail()))?;
     let mut transaction = Transaction {
@@ -362,6 +369,14 @@ pub fn preview(
     selection: &Selection,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<ReplacementPreview> {
+    Ok(preview_with_plan(selection, cancelled, |_, _, _| {})?.0)
+}
+
+pub fn preview_with_plan(
+    selection: &Selection,
+    cancelled: impl Fn() -> bool,
+    observe_dds: impl FnMut(&str, &str, crate::models::Dimensions),
+) -> io::Result<(ReplacementPreview, Plan, Inventory)> {
     let (roots, [parent, _, _]) = paths(selection, &state_path()?)?;
     let backup = parent.existing.join(parent.missing).join(
         selection
@@ -369,7 +384,14 @@ pub fn preview(
             .file_name()
             .ok_or_else(|| invalid("missing backup name"))?,
     );
-    Ok(review(&roots, &backup, selection.cap, &checked(&cancelled))?.preview)
+    let review = review(
+        &roots,
+        &backup,
+        selection.cap,
+        &checked(&cancelled),
+        observe_dds,
+    )?;
+    Ok((review.preview, review.plan, review.inventory))
 }
 
 // Each user's active records and OS lock live outside the selectable backup.
@@ -511,6 +533,19 @@ pub fn apply(
     cancelled: impl Fn() -> bool,
     progress: impl Fn(&'static str),
 ) -> io::Result<()> {
+    apply_with_progress(selection, reviewed, cancelled, |phase, writes| {
+        if writes.is_none() {
+            progress(phase);
+        }
+    })
+}
+
+pub fn apply_with_progress(
+    selection: &Selection,
+    reviewed: &str,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(&'static str, Option<Progress>),
+) -> io::Result<()> {
     apply_with_state(
         selection,
         reviewed,
@@ -525,7 +560,7 @@ fn apply_with_state(
     selection: &Selection,
     reviewed: &str,
     cancelled: impl Fn() -> bool,
-    progress: impl Fn(&'static str),
+    progress: impl Fn(&'static str, Option<Progress>),
     state_path: &Path,
     available: impl Fn(&Dir) -> io::Result<u64>,
 ) -> io::Result<()> {
@@ -542,7 +577,7 @@ fn apply_with_state(
         available,
         None,
     )?;
-    prepared.finish(&state, &check, &progress, &|_| Ok(()))
+    prepared.finish(&state, &check, &|phase| progress(phase, None), &|_| Ok(()))
 }
 
 struct Prepared {
@@ -666,6 +701,19 @@ pub fn apply_collection(
     cancelled: impl Fn() -> bool,
     progress: impl Fn(usize, &str),
 ) -> io::Result<Vec<String>> {
+    apply_collection_with_progress(guard, jobs, cancelled, |i, phase, writes| {
+        if writes.is_none() {
+            progress(i, phase);
+        }
+    })
+}
+
+pub fn apply_collection_with_progress(
+    guard: &crate::workflow::collection::Guard<'_>,
+    jobs: &[(Selection, String)],
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(usize, &str, Option<Progress>),
+) -> io::Result<Vec<String>> {
     let check = checked(&cancelled);
     check()?;
     let state_path = state_path()?;
@@ -701,7 +749,7 @@ pub fn apply_collection(
                     (selection, id),
                     held,
                     &check,
-                    &|msg| progress(i, msg),
+                    &|msg, writes| progress(i, msg, writes),
                     (&state_path, &state),
                     platform::available,
                     Some(guard),
@@ -742,6 +790,7 @@ pub fn apply_collection(
                         progress(
                             *n,
                             "Verifying published full-folder backup before batch installation…",
+                            None,
                         );
                         guard
                             .collection
@@ -764,7 +813,7 @@ pub fn apply_collection(
             };
             match ready {
                 Ok(()) => group
-                    .finish(&state, &check, &|msg| progress(i, msg), &barrier)
+                    .finish(&state, &check, &|msg| progress(i, msg, None), &barrier)
                     .map(|_| {
                         reports[i] = Some(format!(
                             "Completed — backup: {}",
@@ -800,7 +849,7 @@ fn prepare(
     (selection, reviewed): (&Selection, &str),
     (roots, [parent, work, state_root]): (Vec<Root>, [Root; 3]),
     check: &Check<'_>,
-    progress: &dyn Fn(&'static str),
+    progress: &dyn Fn(&'static str, Option<Progress>),
     (state_path, state): (&Path, &Dir),
     available: impl Fn(&Dir) -> io::Result<u64>,
     protected: Option<&Guard<'_>>,
@@ -829,7 +878,7 @@ fn prepare(
         plan,
         inventory,
         mut transaction,
-    } = review(&roots, &backup_path, selection.cap, check)?;
+    } = review(&roots, &backup_path, selection.cap, check, |_, _, _| {})?;
     if preview.id != reviewed {
         return Err(invalid(
             "replacement selection or source changed; preview again",
@@ -848,7 +897,10 @@ fn prepare(
         available: available(&parent)?,
     }
     .check("full backups and staging")?;
-    progress("Backing up every file in the affected package folders…");
+    progress(
+        "Backing up every file in the affected package folders…",
+        None,
+    );
     let prep_name = format!("{}.preparing", preview.id);
     let ((published, stage), cleanup) = staging::prepare(
         (state, state_path),
@@ -877,7 +929,7 @@ fn prepare(
                 }
             }
             drop(copies);
-            progress("Verifying all full-folder backups…");
+            progress("Verifying all full-folder backups…", None);
             for (id, pkg) in &transaction.packages {
                 context(
                     ensure_tree(&originals.open_dir(id)?, &pkg.originals, None, &check),
@@ -888,7 +940,7 @@ fn prepare(
             sync_dir(&originals)?;
             drop(originals);
             sync_dir(&backup)?;
-            progress("Staging and validating the replacement files…");
+            progress("Staging and validating the replacement files…", None);
             let stage = pending.open_dir("textures")?;
             let output_space = Space {
                 path: &backup_path,
@@ -918,19 +970,37 @@ fn prepare(
                 None
             };
             let staged = (|| {
+                let total_textures = plan.texture_write_count();
+                let mut completed = 0;
                 for root in &roots {
                     let id = source_id(root).map_err(local)?;
                     if let Some(pkg) = transaction.packages.get_mut(id) {
                         stage.create_dir(id)?;
+                        let last = std::cell::Cell::new(None);
                         stage_package(
                             root,
-                            &plan,
-                            &inventory,
+                            (&plan, &inventory),
                             &stage.open_dir(id)?,
                             converter.as_ref(),
                             &check,
                             pkg,
+                            |count| match count {
+                                Some(n) if last.replace(Some(n)) != Some(n) => progress(
+                                    "Writing replacement textures in staging…",
+                                    Some(Progress {
+                                        schema_version: SCHEMA_VERSION,
+                                        completed_textures: completed + n,
+                                        total_textures,
+                                    }),
+                                ),
+                                None => progress(
+                                    "Verifying staged textures and package metadata…",
+                                    None,
+                                ),
+                                _ => (),
+                            },
                         )?;
+                        completed += last.get().unwrap_or_default();
                     }
                 }
                 Ok::<_, io::Error>(())
@@ -1014,12 +1084,12 @@ fn prepare(
 
 fn stage_package(
     root: &Root,
-    plan: &Plan,
-    inventory: &Inventory,
+    (plan, inventory): (&Plan, &Inventory),
     output: &Dir,
     converter: Option<&Converter>,
     check: &Check<'_>,
     package: &mut Package,
+    report: impl Fn(Option<u64>),
 ) -> io::Result<()> {
     let id = source_id(root).map_err(local)?;
     let info = &inventory.packages[id];
@@ -1030,8 +1100,12 @@ fn stage_package(
         output,
         output,
         converter,
-        |_| check(),
+        |count| {
+            report(Some(count));
+            check()
+        },
     )?;
+    report(None);
     let mut layout = read_json(root, "layout.json", &info.files["layout.json"])?;
     let rows = layout
         .get_mut("content")

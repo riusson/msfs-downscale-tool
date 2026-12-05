@@ -3,6 +3,28 @@ use crate::synthetic_ktx2::texture;
 use crate::synthetic_package::Fixture;
 use std::{cell::Cell, fs};
 
+fn apply_with_state(
+    selection: &Selection,
+    reviewed: &str,
+    cancelled: impl Fn() -> bool,
+    progress: impl Fn(&'static str),
+    state: &Path,
+    available: impl Fn(&Dir) -> io::Result<u64>,
+) -> io::Result<()> {
+    super::apply_with_state(
+        selection,
+        reviewed,
+        cancelled,
+        |phase, writes| {
+            if writes.is_none() {
+                progress(phase);
+            }
+        },
+        state,
+        available,
+    )
+}
+
 fn selection(f: &Fixture) -> Selection {
     let bytes = texture(133, 4096, 8, 2, &[]);
     let source = f.package(
@@ -638,7 +660,7 @@ fn replacement_stages_and_verifies_a_generated_chain_without_editing_its_sidecar
     };
     let state = f.0.join("state");
     let (roots, _) = paths(&s, &state).unwrap();
-    let mut reviewed = review(&roots, &s.output, s.cap, &|| Ok(())).unwrap();
+    let mut reviewed = review(&roots, &s.output, s.cap, &|| Ok(()), |_, _, _| {}).unwrap();
     assert!(
         reviewed
             .preview
@@ -659,12 +681,12 @@ fn replacement_stages_and_verifies_a_generated_chain_without_editing_its_sidecar
     let package = reviewed.transaction.packages.get_mut("aircraft").unwrap();
     stage_package(
         &roots[0],
-        &reviewed.plan,
-        &reviewed.inventory,
+        (&reviewed.plan, &reviewed.inventory),
         &output,
         Some(&converter),
         &|| Ok(()),
         package,
+        |_| {},
     )
     .unwrap();
     let staged = output.read("panel.dds").unwrap();

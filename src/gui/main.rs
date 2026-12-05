@@ -26,6 +26,7 @@ use eframe::egui::{self, Color32};
 use job::{Aircraft, Outcome, Review, Task};
 use msfs_downscale::models::Progress;
 use msfs_downscale::workflow::Selection;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +79,34 @@ struct Worker {
     writes: Option<Progress>,
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum Tab {
+    Overview,
+    Textures,
+    Logs,
+}
+
+#[derive(Default)]
+struct SessionLog(VecDeque<String>);
+
+impl SessionLog {
+    const LIMIT: usize = 512;
+
+    fn append(&mut self, message: &str) {
+        for line in message.lines() {
+            if self.0.len() == Self::LIMIT {
+                self.0.pop_front();
+            }
+            let end = line.floor_char_boundary(4096);
+            self.0.push_back(if end < line.len() {
+                format!("{}…", &line[..end])
+            } else {
+                line.to_owned()
+            });
+        }
+    }
+}
+
 struct Desktop {
     #[cfg(all(windows, feature = "bundled-texconv"))]
     notices: Option<notices::Notices>,
@@ -90,6 +119,9 @@ struct Desktop {
     replace: bool,
     worker: Option<Worker>,
     review: Option<Review>,
+    tab: Tab,
+    textures: Vec<job::PackageTextures>,
+    log: SessionLog,
     retirement: Option<String>,
     status: String,
     verified: bool,
@@ -124,6 +156,9 @@ impl Desktop {
             replace: false,
             worker: None,
             review: None,
+            tab: Tab::Overview,
+            textures: vec![],
+            log: SessionLog::default(),
             retirement: None,
             status: String::new(),
             verified: false,
@@ -147,8 +182,20 @@ impl Desktop {
         let flag = cancel.clone();
         let ctx = ctx.clone();
         let updates_installed_files = matches!(task, Task::Replace(_) | Task::Restore);
-        self.invalidate();
-        self.status = "Checking package selection…".into();
+        if matches!(
+            task,
+            Task::Preview | Task::PreviewCollection(_) | Task::PreviewReplacement | Task::Aircraft
+        ) {
+            self.textures.clear();
+        }
+        self.clear_confirmation();
+        self.status = task.label().into();
+        self.log.append(&format!(
+            "{} · {} · {}",
+            self.status,
+            self.source.display(),
+            cap_label(self.cap)
+        ));
         let spawn = std::thread::Builder::new()
             .name("overlay-job".into())
             .spawn(move || {
@@ -172,7 +219,10 @@ impl Desktop {
                     writes: None,
                 })
             }
-            Err(error) => self.status = format!("Could not start worker: {error}"),
+            Err(error) => {
+                self.status = format!("Could not start worker: {error}");
+                self.log.append(&self.status);
+            }
         }
     }
 
@@ -183,6 +233,9 @@ impl Desktop {
         loop {
             match worker.events.try_recv() {
                 Ok(Event::Progress(stage, writes)) => {
+                    if stage != self.status {
+                        self.log.append(&stage);
+                    }
                     self.status = stage;
                     worker.writes = writes;
                 }
@@ -191,8 +244,9 @@ impl Desktop {
                         Ok(Outcome::Aircraft(aircraft)) => {
                             self.aircraft = Some(aircraft);
                             self.update_destination();
+                            self.status = "Package selected. Ready to preview.".into();
                         }
-                        Ok(Outcome::Reviewed(review)) => {
+                        Ok(Outcome::Reviewed(mut review)) => {
                             self.status = if review.blocker.is_none() {
                                 "Preview ready. No files have been written.".into()
                             } else if review.batch.is_some() {
@@ -201,8 +255,16 @@ impl Desktop {
                                 "No pack needed. No supported textures need reducing at this size."
                                     .into()
                             } else {
-                                "Cannot create this pack. Resolve the blockers below and preview again.".into()
+                                "Preview blocked. Review the reasons below before applying changes."
+                                    .into()
                             };
+                            for reason in &review.blockers {
+                                self.log.append(reason);
+                            }
+                            if review.batch.is_some() {
+                                self.log.append(&review.summary);
+                            }
+                            self.textures = std::mem::take(&mut review.textures);
                             self.review = Some(review);
                         }
                         Ok(Outcome::Verified { report, created }) => {
@@ -237,7 +299,8 @@ impl Desktop {
                                 "Could not finish: {error}. If replacement was interrupted, choose Restore originals."
                             );
                         }
-                        Err(_) if worker.cancel.load(Ordering::Relaxed) => {
+                        Err(error) if worker.cancel.load(Ordering::Relaxed) => {
+                            self.log.append(&error.to_string());
                             self.status = "Cancelled.".into()
                         }
                         Err(error) => self.status = format!("Could not finish: {error}"),
@@ -253,16 +316,30 @@ impl Desktop {
                 Err(TryRecvError::Empty) => return,
             }
         }
+        self.log.append(&self.status);
         self.worker = None;
     }
 
     fn invalidate(&mut self) {
+        self.textures.clear();
+        self.clear_confirmation();
+    }
+
+    fn clear_confirmation(&mut self) {
         self.retirement = None;
         self.review = None;
         self.verified = false;
         self.status.clear();
         self.details_page = 0;
         self.blockers_page = 0;
+    }
+
+    fn request_cancel(&mut self) {
+        if let Some(worker) = &self.worker
+            && !worker.cancel.swap(true, Ordering::Relaxed)
+        {
+            self.log.append("Cancellation requested.");
+        }
     }
 
     fn update_destination(&mut self) {
@@ -300,27 +377,26 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.receive();
         let busy = self.worker.is_some();
-        if ctx.input(|i| i.viewport().close_requested())
-            && let Some(worker) = &self.worker
-        {
-            worker.cancel.store(true, Ordering::Relaxed);
+        if ctx.input(|i| i.viewport().close_requested()) && busy {
+            self.request_cancel();
             self.close_after_job = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         } else if self.close_after_job && !busy {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if let Some(worker) = &self.worker {
+            let writes = worker.writes;
+            let requested = worker.cancel.load(Ordering::Relaxed);
             egui::TopBottomPanel::bottom("job-progress").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let requested = worker.cancel.load(Ordering::Relaxed);
                     let label = if requested { "Cancelling…" } else { "Cancel" };
                     if ui
                         .add_enabled(!requested, egui::Button::new(label))
                         .clicked()
                     {
-                        worker.cancel.store(true, Ordering::Relaxed);
+                        self.request_cancel();
                     }
-                    if worker.writes.is_none() {
+                    if writes.is_none() {
                         ui.spinner();
                     }
                     let status = ui.add(egui::Label::new(&self.status).truncate());
@@ -329,7 +405,7 @@ impl eframe::App for Desktop {
                     });
                     status.on_hover_text(&self.status);
                 });
-                if let Some(writes) = worker.writes {
+                if let Some(writes) = writes {
                     let completed = writes.completed_textures;
                     let total = writes.total_textures;
                     ui.add(
@@ -347,9 +423,7 @@ impl eframe::App for Desktop {
                 }
                 return;
             }
-            egui::ScrollArea::vertical()
-                .auto_shrink([false; 2])
-                .show(ui, |ui| self.page(ui));
+            self.page(ui);
         });
     }
 }
