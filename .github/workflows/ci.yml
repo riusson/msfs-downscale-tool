@@ -26,12 +26,8 @@ jobs:
         run: cargo +stable test --locked --features gui --bin msfs-downscale-gui tests::desktop_collection_build_backup_barrier_and_restore -- --exact
 
   portable:
-    name: Cargo (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022]
+    name: Cargo (windows-2022)
+    runs-on: windows-2022
     env:
       RUSTUP_TOOLCHAIN: stable
       CARGO_NET_OFFLINE: "true"
@@ -59,7 +55,6 @@ jobs:
       - run: cargo run --locked -- --version
 
       - name: Launch CLI through a Windows junction and case alias
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $package = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'Synthetic package')
@@ -67,14 +62,6 @@ jobs:
           $alias = New-Item -ItemType Junction -Path (Join-Path $env:RUNNER_TEMP 'Alias été') -Target $package.FullName
           & (Join-Path $alias.FullName 'tool.exe') --version
           exit $LASTEXITCODE
-
-      - name: Native coverage outside this job
-        shell: bash
-        run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            echo "SKIP: native Windows junction and case lookup require a Windows filesystem."
-          fi
-          echo "Native texconv is tested separately on Windows."
 
   windows-conversion:
     runs-on: windows-2022

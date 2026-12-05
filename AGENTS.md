@@ -2,7 +2,7 @@
 
 ## Product and environment
 
-The Windows desktop app and CLI share a Rust engine for downscaling local MSFS 2024 add-on textures. Validate the selected package layout; the resolution-cap planner needs no aircraft catalog. Keep the engine, CLI and synthetic tests runnable on Linux without MSFS or Windows executables.
+The Windows desktop app and CLI share a Rust engine for downscaling local MSFS 2024 add-on textures. Windows is the only supported platform and the only CI target. Validate the selected package layout; the resolution-cap planner needs no aircraft catalog.
 
 Read the [README](README.md) and the [engine overview](src/lib.rs) before implementation. The [GitHub issues](https://github.com/riusson/msfs-downscale-tool/issues) define scope, prerequisites and acceptance criteria. Pick one issue per branch/PR. Name branches by change type, for example `docs/73-engine-docs`, `fix/restore-path`, or `feat/batch-preview`. Do not merge other agents' work or publish releases without authorization.
 
@@ -40,7 +40,7 @@ Atomic completion means failed/cancelled outputs are not presented as installabl
 
 ## Testing
 
-Linux CI must use synthetic textures/configurations and fake converters, without Wine, paid aircraft, network or credentials. Test corruption, cap boundaries, signed formats, metadata, path escape, cancellation, source mutation and package consistency where relevant. Do not add superficial tests merely to mirror implementation.
+Engine and CLI tests must use synthetic textures/configurations and fake converters without requiring MSFS, paid aircraft, network access or credentials. Test corruption, cap boundaries, signed formats, metadata, path escape, cancellation, source mutation and package consistency where relevant. Do not add superficial tests merely to mirror implementation.
 
 Windows CI tests the actual pinned converter only with synthetic assets and respects its licence; simulator visuals and resident VRAM require a human Windows check. Clearly distinguish mocked, native and in-simulator evidence.
 
