@@ -64,7 +64,7 @@ fn paged_rows<T>(ui: &mut Ui, rows: &[T], page: &mut usize, row_ui: impl Fn(&mut
 
 fn result_heading(ui: &Ui, ready: bool) -> RichText {
     if ready {
-        RichText::new("✓ Ready to downscale")
+        RichText::new("Ready to downscale")
             .strong()
             .color(accent(ui.visuals().dark_mode))
     } else {
