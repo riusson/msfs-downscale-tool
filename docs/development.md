@@ -107,7 +107,7 @@ The default cap is 2048 px. To choose another, pass the same `--cap` to `preview
 
 Set `source` below to the **package directory containing `manifest.json` and `layout.json`**. Use a new output bundle and a separate work directory on the same local filesystem, outside the source and simulator-managed folders. Keep the aircraft installation unchanged while running these commands.
 
-For Fenix, set `source` to `fnx-aircraft-320`. The CLI looks beside that folder for the required `fnx-aircraft-a32x-common` and optional `fnx-aircraft-319-321`. Preview lists their declared versions. A present but invalid member blocks the build; if you install or remove the expansion, run preview again. All detected family members are overlay dependencies, even when their textures are already within the cap.
+For Fenix, select `fnx-aircraft-320`, `fnx-aircraft-a32x-common` or the installed `fnx-aircraft-319-321` expansion. The GUI and CLI scan beside the selected folder and preview the same family: the required A320 and common packages, plus the expansion if present. Separately installed liveries are not included. A present but invalid member blocks the build; if you install or remove the expansion, run preview again. All detected family members are overlay dependencies, even when their textures are already within the cap.
 
 Linux (Bash, plain development build from the repository root):
 

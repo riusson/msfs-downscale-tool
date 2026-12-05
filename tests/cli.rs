@@ -121,14 +121,18 @@ fn fenix_selection_builds_and_verifies_exact_family_dependencies() {
             expanded
         );
         stale_id = plan_id(&preview).to_owned();
+        let expansion = f.0.join("fnx-aircraft-319-321");
+        let selected = if expanded { &expansion } else { &common };
+        let alternate = stdout(command("preview", selected, &bundle).output().unwrap(), 0);
+        assert_eq!(plan_id(&alternate), stale_id);
         stdout(
-            command("build", &base, &bundle)
+            command("build", selected, &bundle)
                 .args(["--expect-plan", &stale_id])
                 .output()
                 .unwrap(),
             0,
         );
-        stdout(command("verify", &base, &bundle).output().unwrap(), 0);
+        stdout(command("verify", &common, &bundle).output().unwrap(), 0);
         let manifest_path = bundle.join("manifest.json");
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
@@ -162,6 +166,110 @@ fn fenix_selection_builds_and_verifies_exact_family_dependencies() {
         .unwrap();
     assert!(String::from_utf8_lossy(&result.stderr).contains("plan ID differs"));
     stdout(result, 3);
+    let result = command(
+        "preview",
+        &f.0.join("fnx-aircraft-319-321"),
+        &f.0.join("after-removal"),
+    )
+    .output()
+    .unwrap();
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fnx-aircraft-319-321"));
+    stdout(result, 3);
+}
+
+#[test]
+fn verifies_legacy_common_only_overlay_against_the_explicit_source() {
+    use msfs_downscale::{build::build_aggressive, planning::preview_aggressive};
+    let f = Fixture::new();
+    const CHILD: &str = "MSFS_TEST_LEGACY_OVERLAY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let state = f.0.join("app-state");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "verifies_legacy_common_only_overlay_against_the_explicit_source",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("XDG_STATE_HOME", &state)
+            .env("LOCALAPPDATA", &state)
+            .output()
+            .unwrap();
+        stdout(output, 0);
+        assert!(state.join("msfs-downscale/logs").is_dir());
+        return;
+    }
+    let common = fenix_member(
+        &f,
+        "fnx-aircraft-a32x-common",
+        "Synthetic A32X Common",
+        "2.0",
+        "seat.ktx2",
+        4096,
+    );
+    let bundle = f.0.join("old-overlay");
+    let sources = std::slice::from_ref(&common);
+    // Use the pre-family source set, without going through today's discovery.
+    let (plan, _) = preview_aggressive(sources, 2048, || false).unwrap();
+    let report = build_aggressive(sources, &plan, &bundle, &f.0.join("work"), || false).unwrap();
+    let verify = || command("verify", &common, &bundle).output().unwrap();
+    stdout(verify(), 0);
+    fenix_member(
+        &f,
+        "fnx-aircraft-320",
+        "Synthetic A320",
+        "1.0",
+        "wing.ktx2",
+        1024,
+    );
+    stdout(verify(), 0);
+    // Same output textures, but a family plan must not verify as a standalone plan.
+    let family = f.0.join("family-overlay");
+    let preview = stdout(command("preview", &common, &family).output().unwrap(), 0);
+    stdout(
+        command("build", &common, &family)
+            .args(["--expect-plan", plan_id(&preview)])
+            .output()
+            .unwrap(),
+        0,
+    );
+    let manifest = family.join("manifest.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    metadata["dependencies"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|dep| dep["name"] == "fnx-aircraft-a32x-common");
+    fs::write(manifest, metadata.to_string()).unwrap();
+    stdout(command("verify", &common, &family).output().unwrap(), 4);
+    let nested = f.0.join("legacy-bundle");
+    fs::create_dir(&nested).unwrap();
+    let package = nested.join(format!(
+        "msfs-downscale-2048-{}",
+        &plan.source_fingerprint[..16]
+    ));
+    fs::rename(&bundle, &package).unwrap();
+    fs::write(nested.join("plan.json"), serde_json::to_vec(&plan).unwrap()).unwrap();
+    fs::write(
+        nested.join("build-report.json"),
+        serde_json::to_vec(&report).unwrap(),
+    )
+    .unwrap();
+    fs::write(nested.join("README.txt"), b"").unwrap();
+    stdout(command("verify", &common, &nested).output().unwrap(), 0);
+    fs::rename(package, &bundle).unwrap();
+    let output = bundle.join("seat.ktx2");
+    let original = fs::read(&output).unwrap();
+    let mut changed = original.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(&output, changed).unwrap();
+    stdout(verify(), 4);
+    fs::write(&output, original).unwrap();
+    let source = common.join("seat.ktx2");
+    let mut changed = fs::read(&source).unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    fs::write(source, changed).unwrap();
+    stdout(verify(), 4);
 }
 
 #[test]

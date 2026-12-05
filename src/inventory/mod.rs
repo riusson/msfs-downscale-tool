@@ -1,7 +1,9 @@
 //! Local, read-only inventory of explicitly selected MSFS package layouts.
 mod discovery;
 pub use discovery::discover_packages;
-pub(crate) use discovery::{is_optional_member, optional_family};
+pub(crate) use discovery::{
+    discover_available, is_optional_member, optional_family, secondary_fenix_member,
+};
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 mod mapping;
@@ -231,7 +233,7 @@ fn has_file_ancestor<T>(key: &str, files: &BTreeMap<String, T>) -> bool {
 }
 
 const CHUNK: usize = 64 * 1024;
-const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
+pub(crate) const METADATA_LIMIT: u64 = 64 * 1024 * 1024;
 const TITLE_LIMIT_CHARS: usize = 256;
 
 fn display_title<'de, D: serde::Deserializer<'de>>(

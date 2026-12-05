@@ -86,6 +86,14 @@ def generate():
         groups[body.strip()].append(title)
 
     add("Microsoft DirectXTex may2026 (texconv)", text(ROOT / "target/directxtex-may2026/LICENSE"))
+    add("Microsoft Visual C++ Runtime (x64)", "Copyright Microsoft Corporation. "
+        "Distributed under the Microsoft Visual Studio licence terms.\n\n"
+        "The app does not install a system runtime. Only when conversion is needed, it extracts "
+        "texconv.exe, vcruntime140.dll, vcruntime140_1.dll, msvcp140.dll and vcomp140.dll "
+        "to a temporary private folder under Local AppData (or the local user profile). "
+        "It checks the files before running the converter and removes the folder when the job "
+        "ends. A cleanup error identifies the remaining folder.\n\n"
+        "https://visualstudio.microsoft.com/license-terms/")
     fonts = sources["epaint_default_fonts", "0.33.3"] / "fonts"
     for name, file, credit in [
         ("Hack Regular", "Hack-Regular.txt", ""),

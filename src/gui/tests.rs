@@ -510,6 +510,8 @@ fn desktop_collection_build_backup_barrier_and_restore() {
 fn packaged_notices_include_the_converter_library_and_font_credits() {
     for credit in [
         "Copyright (c) Microsoft Corporation",
+        "Microsoft Visual C++ Runtime (x64)",
+        "vcomp140.dll",
         "Copyright notices for The Rust Standard Library",
         "Copyright 2013 Google Inc.",
         "Copyright 2011 Canonical Ltd.",

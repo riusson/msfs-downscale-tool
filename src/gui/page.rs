@@ -334,7 +334,7 @@ impl Desktop {
                     return;
                 }
                 ui.label("Already have a pack? Choose its original add-on and texture size, then select the pack to check.");
-                if ui.add_enabled(!busy && self.aircraft.is_some(), egui::Button::new("Verify an existing pack…")).clicked()
+                if ui.add_enabled(!busy && !self.source.as_os_str().is_empty(), egui::Button::new("Verify an existing pack…")).clicked()
                     && let Some(path) = rfd::FileDialog::new().set_title("Choose existing pack to verify").pick_folder() {
                     self.output = path;
                     self.invalidate();

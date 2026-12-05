@@ -30,7 +30,7 @@ fn newly_marked_state_preserves_displaced_file_until_recovery_retry() {
     fs::rename(&target, scratch.join(OLD)).unwrap();
 
     let marker = state.join("BACKUP-COMPLETE");
-    let error = with_recovery_state(&s.source, &state, |roots, dir, active| {
+    let error = with_recovery_state(&s.source, &state, |roots, _, dir, active| {
         let (name, transaction) = active.unwrap();
         let journal = Journal {
             state: dir,

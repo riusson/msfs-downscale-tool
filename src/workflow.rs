@@ -53,10 +53,15 @@ fn input(message: String) -> io::Error {
 }
 
 impl Selection {
-    pub(crate) fn sources(&self) -> io::Result<Vec<PathBuf>> {
+    fn validate_cap(&self) -> io::Result<()> {
         if !CAPS.contains(&self.cap) {
             return Err(input("expected 512, 1024, 2048 or 4096 pixels".into()));
         }
+        Ok(())
+    }
+
+    pub(crate) fn sources(&self) -> io::Result<Vec<PathBuf>> {
+        self.validate_cap()?;
         discover_packages(&self.source).map_err(|e| input(e.local_detail()))
     }
 
@@ -134,7 +139,16 @@ impl Selection {
     /// Reconstruct the expected plan from the sources and verify the existing pack,
     /// including full source hashes. This does not activate the pack in the simulator.
     pub fn verify(&self, cancelled: impl Fn() -> bool) -> io::Result<BuildReport> {
-        let sources = self.sources()?;
+        self.validate_cap()?;
+        let selected = std::path::absolute(&self.source)?;
+        let sources = if crate::inventory::secondary_fenix_member(&selected)
+            && let Some(id) = selected.file_name().and_then(|n| n.to_str())
+            && crate::validation::standalone_overlay(&self.output, id, self.cap)?
+        {
+            vec![self.source.clone()]
+        } else {
+            discover_packages(&self.source).map_err(|e| input(e.local_detail()))?
+        };
         validate_roots(&sources, std::slice::from_ref(&self.output))
             .map_err(|e| input(format!("check source/output paths: {}", e.local_detail())))?;
         let (plan, inventory) = verification_snapshot(&sources, self.cap, &cancelled)

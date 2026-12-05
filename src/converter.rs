@@ -100,12 +100,18 @@ impl ConverterInput {
             }
             #[cfg(windows)]
             Self::Installed(file) => Converter::prepare_native(_sources, _guard, |workspace| {
-                _space(&workspace.dir, file.metadata()?.len())?;
+                _space(
+                    &workspace.dir,
+                    file.metadata()?.len() + windows::runtime_bytes(),
+                )?;
                 workspace.install(file)
             }),
             #[cfg(all(windows, feature = "bundled-texconv"))]
             Self::Bundled => Converter::prepare_native(_sources, _guard, |workspace| {
-                _space(&workspace.dir, windows::IMAGE.len() as u64)?;
+                _space(
+                    &workspace.dir,
+                    windows::IMAGE.len() as u64 + windows::runtime_bytes(),
+                )?;
                 workspace.install(windows::IMAGE)
             }),
         }

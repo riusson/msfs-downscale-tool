@@ -1,6 +1,42 @@
 # Code-only Windows release checklist
 
-## Shipped: v1.0.0 Windows x64 GUI · 5 December 2026
+## Windows x64 GUI 1.0.0, build 2
+
+The application version remains **1.0.0**. The [build tag `v1.0.0+build.2`](https://github.com/riusson/msfs-downscale-tool/tree/v1.0.0%2Bbuild.2) identifies the exact checkout; the original `v1.0.0` tag was not moved.
+
+| Build record | Value |
+| --- | --- |
+| Source | [`2f870fec73fd17215700af84c67b5bb9402db828`](https://github.com/riusson/msfs-downscale-tool/commit/2f870fec73fd17215700af84c67b5bb9402db828); Git tree `5c3124bb331cd85b77cb3902306901277cf5d156` |
+| Windows build | [Run 47571069193, attempt 1, `windows-conversion`](https://github.com/riusson/msfs-downscale-tool/actions/runs/47571069193/job/145833770146); Rust 1.100.1, `x86_64-pc-windows-msvc`, locked release, `gui,bundled-texconv`, static CRT |
+| ZIP | Original [Actions artifact 15954203407](https://github.com/riusson/msfs-downscale-tool/actions/runs/47571069193/artifacts/15954203407); its EXE and checksum are the standalone assets |
+
+| Build 2 asset | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `msfs-downscale-gui-v1.0.0-windows-x64.exe` | 12,465,664 | `e5d943b3d74cd2baddb183e712cf256ce4518061d6c8358c536706866e800129` |
+| `msfs-downscale-gui-v1.0.0-windows-x64.exe.sha256` | 109 | `70ec084ada656e195476ffd8c0a293a51235875af4206f9080815acf57c0ba35` |
+| `msfs-downscale-gui-v1.0.0-windows-x64.zip` | 4,539,473 | `798de40d60b0be3ac3fa7c2dd35063575d320c292dda0352292bb360fe0a02b6` |
+
+**Artifact checks:** The downloaded ZIP matched the Actions digest, passed CRC checks and contained exactly the two standalone files. The checksum named and matched the EXE. The tagged job checked the embedded notices and Microsoft signatures on the four x64 runtime DLLs (14.44.35112). The converter bytes matched the DirectXTex `may2026` pin, and all four embedded DLL hashes matched the job log. The project licence and four font files matched the EXE. Checks for KTX2/DDS headers and common credential patterns found no matches; no aircraft files are packaging inputs.
+
+**Test scope:** Windows packaged conversion tests passed with synthetic inputs. Local Linux formatting, Clippy and workspace tests passed. The two portable jobs and the Windows 11 collection job stopped before compilation: their sparse checkouts omitted the root `.gitignore` that Cargo needed to enumerate the package. The clean standard-user keyboard, overlay and replacement/restore checks in [#72](https://github.com/riusson/msfs-downscale-tool/issues/72) remain pending. No simulator result is claimed for this build.
+
+**Public verification:** Downloaded all three files from the [immutable release](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0%2Bbuild.2). Each matched the audited artifact bytes. `gh release verify 'v1.0.0+build.2'` confirmed GitHub's attestation for the commit and all three hashes above. The sparse-checkout failure is tracked in [#79](https://github.com/riusson/msfs-downscale-tool/issues/79).
+
+**Fixes after build 2:** The source changes in [PR #80](https://github.com/riusson/msfs-downscale-tool/pull/80) protect sibling package folders during recovery of an interrupted standalone replacement and restore verification of older standalone common/expansion overlays. The build 2 download does not contain these fixes.
+
+## Historical download: replacement under `v1.0.0`
+
+GitHub hosted three replacement assets under the [original release](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0) without a change to the source tag. The saved Windows build input `source.zip` had SHA-256 `c338775e637b3bad6b72e027991a2f8a17e25250ede95321ee48df107354d934`. Its complete list of 74 files and their bytes matched the build 2 source commit above. The Windows build's recorded EXE hash and retained EXE both matched the replacement download. Build 2 is a fresh build of that recovered source and has its own digest.
+
+| Replacement asset | Bytes | SHA-256 |
+| --- | ---: | --- |
+| EXE | 12,598,272 | `7086685949a2fef479cc6a0524ab9536a6da2c9a2d1540bc6312c05d9e3cf0e1` |
+| EXE checksum | 108 | `0fd6aa511fe744a2ff438cafccb9745957caaaab649038ae870ca8a56a8c5a42` |
+| ZIP | 4,509,489 | `50f70852b370ad045610acd5f39e685b040e9c11b92cd556a267b20f037022ff` |
+
+The replacement downloads matched GitHub's sizes and digests. Both ZIP entries passed CRC and matched the standalone files. The following earlier content audit applies only to the `be052b7c…` executable.
+
+## Historical audit: earlier v1.0.0 Windows x64 GUI · 5 December 2026
 
 The [owner-authorized release](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0) is a portable Windows x64 application. It runs locally on the user's own MSFS 2024 add-ons and requires the x64 Microsoft Visual C++ runtime and an OpenGL 2.0+ driver. The download includes the converter and offline notices. No aircraft content, installer or separate CLI is distributed in the Windows ZIP.
 
@@ -8,7 +44,7 @@ The [owner-authorized release](https://github.com/riusson/msfs-downscale-tool/re
 - **Output and rollback:** The default builds a separate, inactive overlay that can be verified before enabling it. The optional **Replace installed textures** workflow requires confirmation and a verified whole-package backup before it changes installed files; the app can restore from that backup.
 - **Desktop:** Overview distinguishes ready and skipped add-ons, Textures lists planned changes per package, and Logs retains recent job output. A progress strip reports completed writes. The three-plane logo appears in the EXE and title bar.
 
-### Identify the published download
+### Identify the earlier download
 
 The branded build supersedes earlier uploads under the same `v1.0.0` filenames. Identify it by SHA-256. The [tagged source](https://github.com/riusson/msfs-downscale-tool/commit/03971d732f5d0a8cb3d5ad445d2219603281f1e8) has the same Git tree as build commit `745ffa001e253608228a941bad2e67f4674dad68`. The [packaging script](https://github.com/riusson/msfs-downscale-tool/blob/745ffa001e253608228a941bad2e67f4674dad68/scripts/package-windows.ps1) ran with `-Gui` on the local Windows VM, using Rust `1.100.1`, target `x86_64-pc-windows-msvc`, a locked release build and features `gui,bundled-texconv`. There is no Actions run or artifact ID for this build.
 

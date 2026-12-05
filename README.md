@@ -4,7 +4,7 @@
 
 Downscale standalone DDS and KTX2 textures in your local MSFS 2024 add-on packages. The tool uses your own files and includes no add-on content.
 
-**[Download the Windows x64 app](https://github.com/riusson/msfs-downscale-tool/releases/download/v1.0.0/msfs-downscale-gui-v1.0.0-windows-x64.exe)** · [Requirements and checksum](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0)
+**[Download the Windows x64 app · 1.0.0 (build 2)](https://github.com/riusson/msfs-downscale-tool/releases/download/v1.0.0%2Bbuild.2/msfs-downscale-gui-v1.0.0-windows-x64.exe)** · [Requirements, source and checksums](https://github.com/riusson/msfs-downscale-tool/releases/tag/v1.0.0%2Bbuild.2)
 
 ## Quick start
 
@@ -15,6 +15,14 @@ Downscale standalone DDS and KTX2 textures in your local MSFS 2024 add-on packag
 **Replace installed textures** is optional. It changes installed files after confirmation and a verified backup. See [replacement and restore](docs/development.md#desktop-interface) before using it.
 
 Check the rules of any service you use with modified files; using this tool does not guarantee that your account will remain in good standing.
+
+## What the Windows executable does
+
+The download includes the Visual C++ runtime. You need an OpenGL 2.0+ graphics driver, but no separate runtime installer.
+
+Opening the app or previewing a package does not start a converter. When a build needs to resize a texture or generate mipmaps, the app unpacks Microsoft’s `texconv.exe` and its four runtime DLLs into a temporary, private folder under your Windows Local AppData (or your local user profile if Local AppData is on a network drive). It verifies the files, runs the converter there, and removes the folder when the job ends. It does not install these files into Windows or your add-on. If cleanup fails, the error shows the remaining folder’s path. A forced shutdown can also leave temporary files behind.
+
+The texture pack you chose to create and the app’s logs are separate from these temporary files. You can read about the bundled Microsoft components offline under **Third-party notices** in the app.
 
 [Build from source](docs/development.md#rust-bootstrap-linux-and-windows) · [CLI usage](docs/development.md#resolution-cap-cli) · [Release audit](docs/release-checklist.md)
 
