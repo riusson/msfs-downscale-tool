@@ -312,10 +312,7 @@ impl Preparation {
             #[cfg(target_os = "linux")]
             validate_retention(roots, &writes, protected)?;
             protect_backups(state, &writes, roots)?;
-            if !recover {
-                return Ok(());
-            }
-            platform::publish(&child, package, &parent.dir, name.as_ref(), || {
+            let check_rename = || {
                 check()?;
                 let [target, stage, records] = &writable;
                 platform::check_directory(&parent.dir, target)?;
@@ -324,7 +321,11 @@ impl Preparation {
                 self.check_rename_source(&work.dir, &child)?;
                 crate::workflow::collection::reject_backup_writes(&writable[1..])?;
                 check_backup_destination(&dest.path)
-            })?;
+            };
+            if !recover {
+                return check_rename();
+            }
+            platform::publish(&child, package, &parent.dir, name.as_ref(), check_rename)?;
             sync_dir(&child)?;
         }
         let published = directory(&parent.dir, name)?;

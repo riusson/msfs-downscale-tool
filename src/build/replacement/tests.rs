@@ -502,6 +502,24 @@ fn publication_checks_live_paths_at_each_phase_and_again_on_recovery() {
         assert!(child.join("textures/aircraft/panel.ktx2").is_file());
         assert_eq!(fs::read(&path).unwrap(), record);
         assert_eq!(fs::read(s.source.join("panel.ktx2")).unwrap(), original);
+        if boundary == "child" {
+            let archive = |id: Option<&str>| retire::retirement(&s.source, &state, id, &|| Ok(()));
+            let staged = child.join("textures/aircraft/panel.ktx2");
+            let reduced = fs::read(&staged).unwrap();
+            let review = archive(None).unwrap();
+            assert!(review.summary.contains("retained backup"));
+            archive(Some(&review.id)).unwrap();
+            let archived = state.join(format!("{}.archived-preparation", review.id));
+            assert_eq!(fs::read(archived).unwrap(), record);
+            assert!(!path.exists() && !s.output.exists());
+            assert_eq!(fs::read(marker).unwrap(), b"preserve");
+            assert_eq!(fs::read(staged).unwrap(), reduced);
+            assert_eq!(
+                fs::read(child.join("package/originals/aircraft/panel.ktx2")).unwrap(),
+                original
+            );
+            continue;
+        }
         fs::remove_file(marker).unwrap();
         assert!(matches!(
             restore_with_state(&s.source, || false, &state).unwrap(),
